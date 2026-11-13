@@ -53,35 +53,65 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
             // exceeded, further bad attempts get 429 + Retry-After instead
             // of 401. Valid tokens never touch the limiter (arm above), and
             // with no api_key configured this arm is unreachable.
+            //
+            // The envelope shape follows the route the client called: the
+            // OpenAI Responses route answers with the OpenAI error
+            // envelope, every other route with the Anthropic one. The
+            // status codes, the limiter and the Retry-After header are
+            // identical on both.
+            let openai_shape = is_openai_route(req.uri().path());
             let now = Instant::now();
             if state.auth_limiter.register_failure(now) {
                 let retry = state.auth_limiter.retry_after_secs(now);
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [(header::RETRY_AFTER, retry.to_string())],
-                    axum::Json(serde_json::json!({
+                let body = if openai_shape {
+                    crate::error::openai_error_envelope(
+                        "too many failed authentication attempts; retry later",
+                        "rate_limit_error",
+                        Some("rate_limit_exceeded"),
+                    )
+                } else {
+                    serde_json::json!({
                         "type": "error",
                         "error": {
                             "type": "rate_limit_error",
                             "message": "too many failed authentication attempts; retry later"
                         }
-                    })),
+                    })
+                };
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, retry.to_string())],
+                    axum::Json(body),
                 )
                     .into_response();
             }
-            (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({
+            let body = if openai_shape {
+                crate::error::openai_error_envelope(
+                    "missing or invalid API key",
+                    "invalid_request_error",
+                    Some("invalid_api_key"),
+                )
+            } else {
+                serde_json::json!({
                     "type": "error",
                     "error": {
                         "type": "authentication_error",
                         "message": "missing or invalid API key"
                     }
-                })),
-            )
-                .into_response()
+                })
+            };
+            (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
         }
     }
+}
+
+/// Whether a request path belongs to the client-facing OpenAI route.
+///
+/// The Responses route renders OpenAI-shaped errors; every other route
+/// keeps the Anthropic shape. `/v1/responses` is the only OpenAI-named
+/// prefix the proxy serves.
+fn is_openai_route(path: &str) -> bool {
+    path.starts_with("/v1/responses")
 }
 
 /// Per-process fixed-window counter of failed authentication attempts.
