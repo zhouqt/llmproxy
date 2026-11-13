@@ -18,13 +18,27 @@ use std::sync::Arc;
 
 use crate::anthropic::MessagesRequest;
 use crate::config::ProviderConfig;
-use crate::error::Result;
+use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
+use crate::responses::ResponsesRequest;
 
 /// Output of a Provider call. Either a complete JSON response body or a
 /// byte stream of SSE-encoded Anthropic events.
 pub enum ProviderOutput {
     Json(serde_json::Value),
+    Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
+}
+
+/// Output of a provider call on the client-facing OpenAI Responses path.
+///
+/// Deliberately a separate type from [`ProviderOutput`]: that type's
+/// stream contract is *Anthropic* SSE bytes, and mixing the two
+/// protocols in one enum would let a Responses stream leak out of a
+/// Messages handler (or the other way round) without a type error.
+pub enum ResponsesOutput {
+    /// A complete Responses-shaped JSON body.
+    Json(serde_json::Value),
+    /// A byte stream of Responses-shaped SSE events.
     Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
 }
 
@@ -41,6 +55,39 @@ pub trait Provider: Send + Sync {
         req: &MessagesRequest,
         model_rewrite: &std::collections::HashMap<String, String>,
     ) -> Result<ProviderOutput>;
+    /// Serve a client-facing OpenAI Responses request
+    /// (`POST /v1/responses`).
+    ///
+    /// `req` is the typed request — what a provider that *converts*
+    /// (Chat Completions) works from — and `raw` the untouched client
+    /// body, which a provider that *forwards* it (Responses-native
+    /// upstreams) patches and sends verbatim. Both are handed over so a
+    /// provider can pick the cheaper of the two without the router
+    /// having to know the provider's protocol.
+    ///
+    /// The default implementation reports that this provider does not
+    /// speak the Responses protocol. The router turns that into a
+    /// protocol skip: the provider is healthy, it just speaks another
+    /// dialect, so the chain moves on without a cooldown and without
+    /// spending retry budget.
+    async fn responses_complete(
+        &self,
+        _req: &ResponsesRequest,
+        _raw: &serde_json::Value,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        Err(ProxyError::ResponsesProtocolUnsupported)
+    }
+    /// Streaming counterpart of [`Provider::responses_complete`]. Same
+    /// default (protocol skip).
+    async fn responses_stream(
+        &self,
+        _req: &ResponsesRequest,
+        _raw: &serde_json::Value,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        Err(ProxyError::ResponsesProtocolUnsupported)
+    }
     /// Whether this provider can serve `model` without the proxy sending an
     /// unmapped name upstream. Providers with an empty rewrite table accept
     /// any model name verbatim (they expose a model catalog of their own);
