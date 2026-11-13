@@ -1365,6 +1365,7 @@ mod tests {
             code: Some("server_error".into()),
             message: Some("upstream is overloaded".into()),
             param: None,
+            sequence_number: 0,
             extra: serde_json::Value::default(),
         };
         let events = t.push_event(&ev);

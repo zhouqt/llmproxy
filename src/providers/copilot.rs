@@ -1845,7 +1845,7 @@ mod tests {
         use serde_json::Value;
         let mut req = crate::responses::ResponsesRequest {
             model: "gpt-5".into(),
-            input: vec![],
+            input: crate::responses::ResponseInput::Items(vec![]),
             instructions: None,
             max_output_tokens: None,
             temperature: None,

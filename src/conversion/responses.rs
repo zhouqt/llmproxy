@@ -28,8 +28,9 @@ use crate::conversion::derive_cache_hints;
 use crate::conversion::util::{build_usage, strictify_schema};
 use crate::error::{ProxyError, Result};
 use crate::responses::{
-    OutputContentPart, OutputItem, ReasoningConfig, ReasoningSummary, ResponseInputContent,
-    ResponseInputItem, ResponseInputPart, ResponsesRequest, ResponsesResponse, ResponsesTool,
+    KnownInputItem, KnownInputPart, OutputContentPart, OutputItem, ReasoningConfig,
+    ReasoningSummary, ResponseInput, ResponseInputContent, ResponseInputItem, ResponseInputPart,
+    ResponsesRequest, ResponsesResponse, ResponsesTool,
 };
 
 /// Smallest `max_output_tokens` the Responses API accepts.
@@ -77,7 +78,7 @@ pub fn anthropic_to_responses_request(
         .cloned()
         .unwrap_or_else(|| req.model.clone());
 
-    let mut input: Vec<ResponseInputItem> = Vec::new();
+    let mut input: Vec<KnownInputItem> = Vec::new();
 
     // Anthropic messages → flat Responses input items. System prompts
     // are dropped here because Anthropic's `system` maps to the
@@ -188,7 +189,7 @@ pub fn anthropic_to_responses_request(
 
     Ok(ResponsesRequest {
         model,
-        input,
+        input: ResponseInput::Items(input.into_iter().map(ResponseInputItem::Known).collect()),
         instructions,
         max_output_tokens: Some(req.max_tokens.max(MIN_MAX_OUTPUT_TOKENS)),
         temperature: req.temperature,
@@ -294,10 +295,10 @@ fn ensure_json_schema_name(
     Ok(Value::Object(out))
 }
 
-fn convert_message(m: &crate::anthropic::Message) -> Vec<ResponseInputItem> {
+fn convert_message(m: &crate::anthropic::Message) -> Vec<KnownInputItem> {
     match &m.content {
         MessageContent::Text(s) => {
-            vec![ResponseInputItem::Message {
+            vec![KnownInputItem::Message {
                 role: m.role.clone(),
                 content: ResponseInputContent::Text(s.clone()),
             }]
@@ -306,24 +307,24 @@ fn convert_message(m: &crate::anthropic::Message) -> Vec<ResponseInputItem> {
     }
 }
 
-fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ResponseInputItem> {
-    let mut out: Vec<ResponseInputItem> = Vec::new();
+fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
+    let mut out: Vec<KnownInputItem> = Vec::new();
 
     match role {
         "user" => {
             // Tool results become function_call_output items. Text/image
             // blocks merge into a single user message with Parts content.
-            let mut parts: Vec<ResponseInputPart> = Vec::new();
+            let mut parts: Vec<KnownInputPart> = Vec::new();
             for b in blocks {
                 match b {
                     ContentBlock::Text { text, .. } => {
-                        parts.push(crate::responses::ResponseInputPart::InputText {
+                        parts.push(KnownInputPart::InputText {
                             text: text.clone(),
                         });
                     }
                     ContentBlock::Image { source, .. } => {
                         let url = format!("data:{};base64,{}", source.media_type, source.data);
-                        parts.push(ResponseInputPart::InputImage {
+                        parts.push(KnownInputPart::InputImage {
                             image_url: url,
                             detail: None,
                         });
@@ -334,7 +335,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ResponseInputItem>
                         ..
                     } => {
                         // Tool results are siblings, not children, in Responses input[].
-                        out.push(ResponseInputItem::FunctionCallOutput {
+                        out.push(KnownInputItem::FunctionCallOutput {
                             call_id: tool_use_id.clone(),
                             output: tool_result_to_string(content),
                         });
@@ -360,15 +361,19 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ResponseInputItem>
             }
             if !parts.is_empty() {
                 let content = if parts.len() == 1 {
-                    if let ResponseInputPart::InputText { text } = &parts[0] {
+                    if let KnownInputPart::InputText { text } = &parts[0] {
                         ResponseInputContent::Text(text.clone())
                     } else {
-                        ResponseInputContent::Parts(parts)
+                        ResponseInputContent::Parts(
+                            parts.into_iter().map(ResponseInputPart::Known).collect(),
+                        )
                     }
                 } else {
-                    ResponseInputContent::Parts(parts)
+                    ResponseInputContent::Parts(
+                        parts.into_iter().map(ResponseInputPart::Known).collect(),
+                    )
                 };
-                out.push(ResponseInputItem::Message {
+                out.push(KnownInputItem::Message {
                     role: "user".into(),
                     content,
                 });
@@ -418,13 +423,13 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ResponseInputItem>
                 }
             }
             if !text_acc.is_empty() {
-                out.push(ResponseInputItem::Message {
+                out.push(KnownInputItem::Message {
                     role: "assistant".into(),
                     content: ResponseInputContent::Text(text_acc),
                 });
             }
             for (call_id, name, args) in tool_calls {
-                out.push(ResponseInputItem::FunctionCall {
+                out.push(KnownInputItem::FunctionCall {
                     call_id,
                     name,
                     arguments: args,
@@ -557,7 +562,7 @@ pub fn responses_to_anthropic_response(
                 has_tool_calls = true;
             }
             // PR-5: OutputItem::Reasoning is the response-side mirror of
-            // ResponseInputItem::Reasoning. We don't fold reasoning into
+            // KnownInputItem::Reasoning. We don't fold reasoning into
             // Anthropic `ContentBlock::Thinking` here (the streaming
             // translator owns that surface; non-streaming responses that
             // arrive with a `reasoning` item but no text/tool blocks are
@@ -683,9 +688,10 @@ mod tests {
         assert_eq!(out.model, "gpt-5");
         assert_eq!(out.instructions.as_deref(), Some("be brief"));
         assert_eq!(out.max_output_tokens, Some(256));
-        assert_eq!(out.input.len(), 1);
-        match &out.input[0] {
-            ResponseInputItem::Message { role, content } => {
+        let items = out.input.to_items();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            ResponseInputItem::Known(KnownInputItem::Message { role, content }) => {
                 assert_eq!(role, "user");
                 match content {
                     ResponseInputContent::Text(t) => assert_eq!(t, "hi"),
@@ -736,13 +742,14 @@ mod tests {
         .unwrap();
         let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
         // user msg → assistant function_call → user tool_result (function_call_output)
-        assert_eq!(out.input.len(), 3);
-        match &out.input[1] {
-            ResponseInputItem::FunctionCall {
+        let items = out.input.to_items();
+        assert_eq!(items.len(), 3);
+        match &items[1] {
+            ResponseInputItem::Known(KnownInputItem::FunctionCall {
                 call_id,
                 name,
                 arguments,
-            } => {
+            }) => {
                 assert_eq!(call_id, "t1");
                 assert_eq!(name, "get_weather");
                 let parsed: Value = serde_json::from_str(arguments).unwrap();
@@ -750,8 +757,8 @@ mod tests {
             }
             _ => panic!("expected function_call at input[1]"),
         }
-        match &out.input[2] {
-            ResponseInputItem::FunctionCallOutput { call_id, output } => {
+        match &items[2] {
+            ResponseInputItem::Known(KnownInputItem::FunctionCallOutput { call_id, output }) => {
                 assert_eq!(call_id, "t1");
                 assert_eq!(output, "72F sunny");
             }
@@ -1163,7 +1170,7 @@ mod tests {
         }))
         .unwrap();
         let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
-        assert_eq!(out.input.len(), 1);
+        assert_eq!(out.input.to_items().len(), 1);
         // Note: this only drops when there's no top-level system — we
         // accept the silent drop as the lesser evil (no instruction
         // duplication).
@@ -1193,7 +1200,7 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::Message { content, .. } => match content {
+            KnownInputItem::Message { content, .. } => match content {
                 ResponseInputContent::Text(t) => assert_eq!(t, "before"),
                 _ => panic!("expected text"),
             },
@@ -1220,7 +1227,7 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::Message { content, .. } => match content {
+            KnownInputItem::Message { content, .. } => match content {
                 ResponseInputContent::Text(t) => assert_eq!(t, "final"),
                 _ => panic!("expected text"),
             },
@@ -1245,15 +1252,19 @@ mod tests {
         }))
         .unwrap();
         let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
-        assert_eq!(out.input.len(), 1);
-        match &out.input[0] {
-            ResponseInputItem::Message { role, content } => {
+        let items = out.input.to_items();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            ResponseInputItem::Known(KnownInputItem::Message { role, content }) => {
                 assert_eq!(role, "user");
                 match content {
                     ResponseInputContent::Parts(parts) => {
                         assert_eq!(parts.len(), 2);
                         match &parts[1] {
-                            ResponseInputPart::InputImage { image_url, .. } => {
+                            ResponseInputPart::Known(KnownInputPart::InputImage {
+                                image_url,
+                                ..
+                            }) => {
                                 assert_eq!(image_url, "data:image/png;base64,AAAA");
                             }
                             _ => panic!("expected input_image"),
@@ -1368,7 +1379,7 @@ mod tests {
         rewrite.insert("claude-sonnet-4.6".to_string(), "gpt-5-mini".to_string());
         let out = anthropic_to_responses_request(&req, &rewrite).unwrap();
         assert_eq!(out.model, "gpt-5-mini");
-        assert_eq!(out.input.len(), 1);
+        assert_eq!(out.input.to_items().len(), 1);
     }
 
     #[test]
@@ -1459,7 +1470,8 @@ mod tests {
         }))
         .unwrap();
         let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
-        assert!(out.input.is_empty());
+        let items = out.input.as_items().expect("array form");
+        assert!(items.is_empty());
     }
 
     #[test]
@@ -1729,10 +1741,13 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::Message { content, .. } => match content {
+            KnownInputItem::Message { content, .. } => match content {
                 ResponseInputContent::Parts(parts) => {
                     assert_eq!(parts.len(), 1);
-                    assert!(matches!(parts[0], ResponseInputPart::InputImage { .. }));
+                    assert!(matches!(
+                        parts[0],
+                        ResponseInputPart::Known(KnownInputPart::InputImage { .. })
+                    ));
                 }
                 _ => panic!("single image must serialize as Parts, not Text"),
             },
@@ -1762,7 +1777,7 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::Message { content, .. } => match content {
+            KnownInputItem::Message { content, .. } => match content {
                 ResponseInputContent::Text(t) => assert_eq!(t, "line one\nline two"),
                 _ => panic!("expected joined text"),
             },
@@ -1803,7 +1818,7 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::Message { content, .. } => match content {
+            KnownInputItem::Message { content, .. } => match content {
                 ResponseInputContent::Text(t) => assert_eq!(t, "keep me"),
                 _ => panic!("expected text"),
             },
@@ -1848,7 +1863,7 @@ mod tests {
         let out = convert_message(&msg);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            ResponseInputItem::FunctionCallOutput { call_id, output } => {
+            KnownInputItem::FunctionCallOutput { call_id, output } => {
                 assert_eq!(call_id, "t9");
                 assert_eq!(output, "first\nsecond");
             }

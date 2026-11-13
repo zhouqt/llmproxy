@@ -1899,6 +1899,7 @@ mod tests {
                     name: "f".to_string(),
                     description: String::new(),
                     parameters: json!({"type": "object"}),
+                    strict: None,
                 },
             }]),
             tool_choice: None,

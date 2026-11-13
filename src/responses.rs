@@ -4,7 +4,8 @@
 //! Streaming events: <https://platform.openai.com/docs/guides/streaming-responses>
 //!
 //! The Responses API differs structurally from Chat Completions:
-//! - Single `input: Vec<ResponseInputItem>` instead of `messages: Vec<ChatMessage>`
+//! - Single `input` (string shorthand or `Vec<ResponseInputItem>`) instead of
+//!   `messages: Vec<ChatMessage>`
 //! - Typed `output: Vec<OutputItem>` instead of `choices[].message`
 //! - Tools are flattened (no nested `function` wrapper)
 //! - SSE events use the `response.*` namespace
@@ -21,7 +22,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesRequest {
     pub model: String,
-    pub input: Vec<ResponseInputItem>,
+    /// `input` accepts the string shorthand (a single user prompt) or the
+    /// array of typed items — see `ResponseInput`.
+    pub input: ResponseInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,9 +75,90 @@ pub struct ResponsesRequest {
     pub extra: Value,
 }
 
+/// The Responses-API `input` field: either the string shorthand (a single
+/// user prompt, equivalent to one `user` message item) or the array of
+/// typed items.
+///
+/// Untagged so both wire shapes decode into the same request struct.
+/// Serialization preserves the client's original choice: `Text` emits the
+/// bare string, `Items` the array — a converted/forwarded request must not
+/// silently change from one form to the other (strict upstreams and
+/// conversation cache keys both see the difference).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponseInput {
+    Text(String),
+    Items(Vec<ResponseInputItem>),
+}
+
+impl ResponseInput {
+    /// Normalize into the item-list form (clones). The string shorthand
+    /// becomes a single `user` message item, exactly as the spec defines
+    /// the shorthand to behave.
+    pub fn to_items(&self) -> Vec<ResponseInputItem> {
+        match self {
+            ResponseInput::Text(s) => vec![ResponseInputItem::Known(KnownInputItem::Message {
+                role: "user".to_string(),
+                content: ResponseInputContent::Text(s.clone()),
+            })],
+            ResponseInput::Items(items) => items.clone(),
+        }
+    }
+
+    /// Borrow the item list when the request used the array form; `None`
+    /// for the string shorthand.
+    pub fn as_items(&self) -> Option<&[ResponseInputItem]> {
+        match self {
+            ResponseInput::Text(_) => None,
+            ResponseInput::Items(items) => Some(items),
+        }
+    }
+}
+
+impl From<Vec<ResponseInputItem>> for ResponseInput {
+    fn from(items: Vec<ResponseInputItem>) -> Self {
+        ResponseInput::Items(items)
+    }
+}
+
+impl From<String> for ResponseInput {
+    fn from(text: String) -> Self {
+        ResponseInput::Text(text)
+    }
+}
+
+impl From<&str> for ResponseInput {
+    fn from(text: &str) -> Self {
+        ResponseInput::Text(text.to_string())
+    }
+}
+
+/// One `input[]` entry. Known shapes decode into `KnownInputItem`;
+/// anything else is captured raw in `Unknown` so a request carrying a
+/// future (or compat-backend-specific) item type still round-trips
+/// losslessly — a typed-only enum would reject the whole request. The
+/// inbound passthrough forwards `Unknown` verbatim; the Chat conversion
+/// path treats it as not convertible (`RequestNotConvertible`).
+///
+/// Untagged (not a catch-all `#[serde(other)]` variant) because a unit
+/// catch-all reduces the payload to `{"type":"unknown"}` — the raw fields
+/// would be lost on the way back to the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponseInputItem {
+    Known(KnownInputItem),
+    Unknown(Value),
+}
+
+impl From<KnownInputItem> for ResponseInputItem {
+    fn from(known: KnownInputItem) -> Self {
+        ResponseInputItem::Known(known)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ResponseInputItem {
+pub enum KnownInputItem {
     Message {
         role: String, // "user" | "assistant" | "system" | "developer"
         content: ResponseInputContent,
@@ -117,15 +201,46 @@ pub enum ResponseInputContent {
     Parts(Vec<ResponseInputPart>),
 }
 
+/// One entry of a `message` item's `content` array. Known shapes decode
+/// into `KnownInputPart`; anything else (e.g. `input_file`) is captured
+/// raw in `Unknown` so the request still round-trips losslessly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResponseInputPart {
+    Known(KnownInputPart),
+    Unknown(Value),
+}
+
+impl From<KnownInputPart> for ResponseInputPart {
+    fn from(known: KnownInputPart) -> Self {
+        ResponseInputPart::Known(known)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ResponseInputPart {
+pub enum KnownInputPart {
     InputText {
         text: String,
     },
     InputImage {
         image_url: String,
         detail: Option<String>,
+    },
+    /// An assistant message's replayed model output part
+    /// (`{"type":"output_text","text":...}`). The OpenAI SDK's multi-turn
+    /// pattern appends a previous `response.output` straight into the next
+    /// request's `input[]`, so assistant message items carry output-text
+    /// parts — not `input_text` ones. Modeled so that pattern stays a
+    /// known shape instead of falling into `Unknown`.
+    OutputText {
+        text: String,
+    },
+    /// An assistant message's replayed refusal part
+    /// (`{"type":"refusal","refusal":...}`). Same replay situation as
+    /// `OutputText`.
+    Refusal {
+        refusal: String,
     },
 }
 
@@ -208,7 +323,7 @@ pub struct ResponsesResponse {
     pub output: Vec<OutputItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_details: Option<IncompleteDetails>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ResponsesUsage>,
     /// Forward-compat for fields we don't model.
     #[serde(default, flatten)]
@@ -344,43 +459,89 @@ pub enum OutputContentPart {
 /// the upstream event names contain dots (e.g. `response.created`),
 /// which `snake_case` rewrites can't produce. Each variant carries
 /// its own `#[serde(rename = "...")]` matching the upstream literal.
+///
+/// `sequence_number`: every event the spec defines carries one (it is a
+/// required field), so all modeled variants have a plain
+/// `#[serde(default)] sequence_number: u64` — **no**
+/// `skip_serializing_if`: the emit path (the Chat-SSE→Responses
+/// translator) must always write it, while the parse path tolerates
+/// compat backends that omit it (default 0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ResponsesStreamEvent {
     #[serde(rename = "response.created")]
-    ResponseCreated { response: Box<ResponsesResponse> },
+    ResponseCreated {
+        response: Box<ResponsesResponse>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.in_progress")]
-    ResponseInProgress { response: Box<ResponsesResponse> },
+    ResponseInProgress {
+        response: Box<ResponsesResponse>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.completed")]
-    ResponseCompleted { response: Box<ResponsesResponse> },
+    ResponseCompleted {
+        response: Box<ResponsesResponse>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.failed")]
-    ResponseFailed { response: Box<ResponsesResponse> },
+    ResponseFailed {
+        response: Box<ResponsesResponse>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.incomplete")]
-    ResponseIncomplete { response: Box<ResponsesResponse> },
+    ResponseIncomplete {
+        response: Box<ResponsesResponse>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.output_item.added")]
-    ResponseOutputItemAdded { output_index: u32, item: OutputItem },
+    ResponseOutputItemAdded {
+        output_index: u32,
+        item: OutputItem,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.output_item.done")]
-    ResponseOutputItemDone { output_index: u32, item: OutputItem },
+    ResponseOutputItemDone {
+        output_index: u32,
+        item: OutputItem,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     #[serde(rename = "response.content_part.added")]
     ResponseContentPartAdded {
         item_id: String,
         output_index: u32,
+        #[serde(default)]
         content_index: u32,
         part: OutputContentPart,
+        #[serde(default)]
+        sequence_number: u64,
     },
     #[serde(rename = "response.content_part.done")]
     ResponseContentPartDone {
         item_id: String,
         output_index: u32,
+        #[serde(default)]
         content_index: u32,
         part: OutputContentPart,
+        #[serde(default)]
+        sequence_number: u64,
     },
     #[serde(rename = "response.output_text.delta")]
     ResponseOutputTextDelta {
         item_id: String,
         output_index: u32,
+        #[serde(default)]
         content_index: u32,
         delta: String,
+        #[serde(default)]
+        sequence_number: u64,
     },
     /// SSE event carrying a reasoning-text delta (the model's chain of
     /// thought). Mapped to an Anthropic `thinking` content block. Official
@@ -434,6 +595,34 @@ pub enum ResponsesStreamEvent {
         #[serde(default)]
         sequence_number: u64,
     },
+    /// SSE event opening a reasoning-summary part. Spec fields:
+    /// `item_id`/`output_index`/`summary_index`/`part` (a
+    /// `summary_text` content object) /`sequence_number`. Emitted by the
+    /// Chat-SSE→Responses translator ahead of summary-text deltas.
+    #[serde(rename = "response.reasoning_summary_part.added")]
+    ResponseReasoningSummaryPartAdded {
+        item_id: String,
+        output_index: u32,
+        #[serde(default)]
+        summary_index: u32,
+        part: SummaryTextContent,
+        #[serde(default)]
+        sequence_number: u64,
+    },
+    /// SSE event closing a reasoning-summary part. Spec also carries an
+    /// optional `status`; tolerated via `#[serde(default)]`.
+    #[serde(rename = "response.reasoning_summary_part.done")]
+    ResponseReasoningSummaryPartDone {
+        item_id: String,
+        output_index: u32,
+        #[serde(default)]
+        summary_index: u32,
+        part: SummaryTextContent,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     /// SSE event carrying a refusal delta. Mapped to a text delta on a
     /// text block (the Anthropic wire has no refusal delta primitive;
     /// the client sees the refusal as a text block, with `stop_reason`
@@ -448,9 +637,21 @@ pub enum ResponsesStreamEvent {
         #[serde(default)]
         sequence_number: u64,
     },
-    /// SSE event closing a refusal part with its full text.
+    /// SSE event closing a refusal part with its full text. Spec field
+    /// name is `refusal` (not `text` — v0.12 audit correction, see
+    /// `docs/openai-api-spec.json`).
     #[serde(rename = "response.refusal.done")]
     ResponseRefusalDone {
+        item_id: String,
+        output_index: u32,
+        #[serde(default)]
+        content_index: u32,
+        refusal: String,
+        #[serde(default)]
+        sequence_number: u64,
+    },
+    #[serde(rename = "response.output_text.done")]
+    ResponseOutputTextDone {
         item_id: String,
         output_index: u32,
         #[serde(default)]
@@ -459,35 +660,49 @@ pub enum ResponsesStreamEvent {
         #[serde(default)]
         sequence_number: u64,
     },
-    #[serde(rename = "response.output_text.done")]
-    ResponseOutputTextDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        text: String,
-    },
+    /// Spec fields: `item_id`/`output_index`/`delta`/`sequence_number`
+    /// (no `content_index` — v0.12 audit).
     #[serde(rename = "response.function_call_arguments.delta")]
     ResponseFunctionCallArgumentsDelta {
         item_id: String,
         output_index: u32,
         delta: String,
+        #[serde(default)]
+        sequence_number: u64,
     },
     #[serde(rename = "response.function_call_arguments.done")]
     ResponseFunctionCallArgumentsDone {
         item_id: String,
         output_index: u32,
         arguments: String,
+        #[serde(default)]
+        sequence_number: u64,
     },
     /// SSE event indicating a web search call is in progress (hosted
     /// tool provider has started the search).
     #[serde(rename = "response.web_search_call.in_progress")]
-    ResponseWebSearchCallInProgress { output_index: u32, item_id: String },
+    ResponseWebSearchCallInProgress {
+        output_index: u32,
+        item_id: String,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     /// SSE event indicating the web search provider is actively searching.
     #[serde(rename = "response.web_search_call.searching")]
-    ResponseWebSearchCallSearching { output_index: u32, item_id: String },
+    ResponseWebSearchCallSearching {
+        output_index: u32,
+        item_id: String,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     /// SSE event indicating the web search has completed.
     #[serde(rename = "response.web_search_call.completed")]
-    ResponseWebSearchCallCompleted { output_index: u32, item_id: String },
+    ResponseWebSearchCallCompleted {
+        output_index: u32,
+        item_id: String,
+        #[serde(default)]
+        sequence_number: u64,
+    },
     /// Upstream SSE error event. OpenAI send these inline during a
     /// stream when something goes wrong mid-response (e.g. model
     /// overload, internal error).
@@ -499,6 +714,8 @@ pub enum ResponsesStreamEvent {
         message: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         param: Option<String>,
+        #[serde(default)]
+        sequence_number: u64,
         #[serde(default, flatten)]
         extra: Value,
     },
@@ -515,10 +732,12 @@ mod tests {
     fn request_round_trip_minimal() {
         let req = ResponsesRequest {
             model: "gpt-5".into(),
-            input: vec![ResponseInputItem::Message {
-                role: "user".into(),
-                content: ResponseInputContent::Text("hello".into()),
-            }],
+            input: ResponseInput::Items(vec![ResponseInputItem::Known(
+                KnownInputItem::Message {
+                    role: "user".into(),
+                    content: ResponseInputContent::Text("hello".into()),
+                },
+            )]),
             instructions: None,
             max_output_tokens: Some(1024),
             temperature: None,
@@ -567,10 +786,12 @@ mod tests {
     fn base_request_with_store(store: Option<bool>) -> ResponsesRequest {
         ResponsesRequest {
             model: "gpt-5".into(),
-            input: vec![ResponseInputItem::Message {
-                role: "user".into(),
-                content: ResponseInputContent::Text("hello".into()),
-            }],
+            input: ResponseInput::Items(vec![ResponseInputItem::Known(
+                KnownInputItem::Message {
+                    role: "user".into(),
+                    content: ResponseInputContent::Text("hello".into()),
+                },
+            )]),
             instructions: None,
             max_output_tokens: Some(1024),
             temperature: None,
@@ -626,7 +847,7 @@ mod tests {
         });
         let ev: ResponsesStreamEvent = serde_json::from_value(raw).unwrap();
         match ev {
-            ResponsesStreamEvent::ResponseCreated { response } => {
+            ResponsesStreamEvent::ResponseCreated { response, .. } => {
                 assert_eq!(response.id, "resp_1");
             }
             _ => panic!("expected response.created"),
@@ -841,14 +1062,14 @@ mod tests {
     /// missing `summary` and `content` default to empty Vec.
     #[test]
     fn response_input_reasoning_round_trip() {
-        let item = ResponseInputItem::Reasoning {
+        let item = ResponseInputItem::Known(KnownInputItem::Reasoning {
             id: "rsn_1".into(),
             summary: vec![],
             content: vec![ReasoningTextContent::ReasoningText {
                 text: "thought".into(),
             }],
             status: Some("completed".into()),
-        };
+        });
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "reasoning");
         assert_eq!(v["id"], "rsn_1");
@@ -856,7 +1077,7 @@ mod tests {
         assert_eq!(v["content"][0]["text"], "thought");
         let back: ResponseInputItem = serde_json::from_value(v).unwrap();
         match back {
-            ResponseInputItem::Reasoning { id, status, .. } => {
+            ResponseInputItem::Known(KnownInputItem::Reasoning { id, status, .. }) => {
                 assert_eq!(id, "rsn_1");
                 assert_eq!(status.as_deref(), Some("completed"));
             }
@@ -872,12 +1093,12 @@ mod tests {
         let raw = json!({"type": "reasoning", "id": "rsn_min"});
         let item: ResponseInputItem = serde_json::from_value(raw).unwrap();
         match item {
-            ResponseInputItem::Reasoning {
+            ResponseInputItem::Known(KnownInputItem::Reasoning {
                 id,
                 summary,
                 content,
                 status,
-            } => {
+            }) => {
                 assert_eq!(id, "rsn_min");
                 assert!(summary.is_empty());
                 assert!(content.is_empty());
@@ -891,13 +1112,15 @@ mod tests {
     /// not `reference`.
     #[test]
     fn response_input_item_reference_round_trip() {
-        let item = ResponseInputItem::ItemReference { id: "msg_x".into() };
+        let item = ResponseInputItem::Known(KnownInputItem::ItemReference { id: "msg_x".into() });
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "item_reference");
         assert_eq!(v["id"], "msg_x");
         let back: ResponseInputItem = serde_json::from_value(v).unwrap();
         match back {
-            ResponseInputItem::ItemReference { id } => assert_eq!(id, "msg_x"),
+            ResponseInputItem::Known(KnownInputItem::ItemReference { id }) => {
+                assert_eq!(id, "msg_x")
+            }
             other => panic!("expected ItemReference, got {other:?}"),
         }
     }
@@ -1024,18 +1247,389 @@ mod tests {
 
     #[test]
     fn refusal_done_event_decodes() {
+        // Spec field name is `refusal` (v0.12 audit correction — the
+        // event previously modeled `text`, which made real
+        // `response.refusal.done` frames fall to `Unknown`).
         let raw = json!({
             "type": "response.refusal.done",
             "item_id": "msg_r",
             "output_index": 0,
             "content_index": 0,
-            "text": "no thanks",
+            "refusal": "no thanks",
             "sequence_number": 2
         });
         let ev: ResponsesStreamEvent = serde_json::from_value(raw).unwrap();
         match ev {
-            ResponsesStreamEvent::ResponseRefusalDone { text, .. } => assert_eq!(text, "no thanks"),
+            ResponsesStreamEvent::ResponseRefusalDone { refusal, .. } => {
+                assert_eq!(refusal, "no thanks")
+            }
             other => panic!("expected refusal.done, got {other:?}"),
         }
+    }
+
+    // ── v0.12 · inbound /v1/responses wire-type hardening (D10) ────────
+
+    /// D10(a): the string shorthand decodes as `ResponseInput::Text` and
+    /// serializes back as the bare string — a forwarded request must keep
+    /// the client's original form.
+    #[test]
+    fn input_string_shorthand_round_trips_as_bare_string() {
+        let raw = json!({
+            "model": "gpt-5",
+            "input": "explain rust ownership",
+        });
+        let req: ResponsesRequest = serde_json::from_value(raw).unwrap();
+        match &req.input {
+            ResponseInput::Text(s) => assert_eq!(s, "explain rust ownership"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            v["input"],
+            json!("explain rust ownership"),
+            "string shorthand must serialize as a bare string, got {v}"
+        );
+    }
+
+    /// D10(a): `to_items` normalizes the shorthand to a single user
+    /// message; the array form round-trips through the same helper.
+    #[test]
+    fn input_to_items_normalizes_shorthand_and_keeps_array() {
+        let text_input = ResponseInput::from("hello");
+        let items = text_input.to_items();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            ResponseInputItem::Known(KnownInputItem::Message { role, .. })
+                if role == "user"
+        ));
+
+        let array_input = ResponseInput::from(vec![ResponseInputItem::Known(
+            KnownInputItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: "ok".into(),
+            },
+        )]);
+        let arr = array_input.as_items().expect("array form has items");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(array_input.to_items().len(), 1);
+
+        let text_input2 = ResponseInput::from(String::from("x"));
+        assert!(text_input2.as_items().is_none());
+    }
+
+    /// D10(b): an item type we don't model (future / compat-backend
+    /// specific) must NOT reject the request — it lands in `Unknown` with
+    /// the raw payload intact and serializes back verbatim.
+    #[test]
+    fn unknown_input_item_round_trips_losslessly() {
+        let raw = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "shell_call", "action": {"type": "exec", "command": ["ls"]}, "status": "completed"},
+                {"type": "mcp_call", "server_label": "srv", "arguments": "{}"}
+            ],
+        });
+        let req: ResponsesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let items = req.input.as_items().unwrap();
+        assert!(matches!(items[0], ResponseInputItem::Known(_)));
+        match &items[1] {
+            ResponseInputItem::Unknown(v) => {
+                assert_eq!(v["type"], "shell_call");
+                assert_eq!(v["action"]["command"][0], "ls");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        match &items[2] {
+            ResponseInputItem::Unknown(v) => assert_eq!(v["type"], "mcp_call"),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        // Round-trip: serialization reproduces the original array verbatim
+        // (the unknown payloads keep every field).
+        let back = serde_json::to_value(&req).unwrap();
+        assert_eq!(back["input"], raw["input"]);
+    }
+
+    /// D10(b): a known-shaped item with a malformed field (message
+    /// without `content`) falls to `Unknown` instead of failing the whole
+    /// request parse.
+    #[test]
+    fn known_item_with_bad_shape_falls_to_unknown() {
+        let raw = json!({
+            "model": "gpt-5",
+            "input": [{"type": "message", "role": "user"}],
+        });
+        let req: ResponsesRequest = serde_json::from_value(raw).unwrap();
+        let items = req.input.as_items().unwrap();
+        match &items[0] {
+            ResponseInputItem::Unknown(v) => assert_eq!(v["type"], "message"),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    /// D10(b): `input_file` content parts (unmodeled) land in
+    /// `ResponseInputPart::Unknown` with the raw payload preserved.
+    #[test]
+    fn unknown_input_part_round_trips_losslessly() {
+        let raw = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "read this"},
+                    {"type": "input_file", "file_id": "file-1"}
+                ]
+            }],
+        });
+        let req: ResponsesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let items = req.input.as_items().unwrap();
+        match items {
+            [ResponseInputItem::Known(KnownInputItem::Message {
+                content: ResponseInputContent::Parts(parts),
+                ..
+            })] => {
+                assert!(matches!(
+                    &parts[0],
+                    ResponseInputPart::Known(KnownInputPart::InputText { .. })
+                ));
+                match &parts[1] {
+                    ResponseInputPart::Unknown(v) => assert_eq!(v["file_id"], "file-1"),
+                    other => panic!("expected Unknown part, got {other:?}"),
+                }
+            }
+            _ => panic!("expected message item with parts, got {items:?}"),
+        }
+        let back = serde_json::to_value(&req).unwrap();
+        assert_eq!(back["input"], raw["input"]);
+    }
+
+    /// D10(b): the empty array is a legal `input`; the string shorthand
+    /// decode must not swallow it (untagged tries `Text` first).
+    #[test]
+    fn input_empty_array_and_text_regressions() {
+        let req: ResponsesRequest =
+            serde_json::from_value(json!({"model": "gpt-5", "input": []})).unwrap();
+        assert!(matches!(req.input, ResponseInput::Items(ref v) if v.is_empty()));
+
+        let req: ResponsesRequest =
+            serde_json::from_value(json!({"model": "gpt-5", "input": ""})).unwrap();
+        assert!(matches!(req.input, ResponseInput::Text(ref s) if s.is_empty()));
+    }
+
+    /// D10(c): BUG-R3-1 — `content_index` may be omitted by compat
+    /// backends; all four delta/done text/content-part variants must
+    /// decode without it.
+    #[test]
+    fn content_index_defaults_tolerate_missing_field() {
+        let cases = [
+            json!({
+                "type": "response.content_part.added",
+                "item_id": "msg_1", "output_index": 0,
+                "part": {"type": "output_text", "text": ""}
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "item_id": "msg_1", "output_index": 0,
+                "part": {"type": "output_text", "text": "done"}
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1", "output_index": 0, "delta": "x"
+            }),
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_1", "output_index": 0, "text": "full"
+            }),
+        ];
+        for raw in cases {
+            let ev: ResponsesStreamEvent = serde_json::from_value(raw).unwrap();
+            assert!(
+                !matches!(ev, ResponsesStreamEvent::Unknown),
+                "missing content_index must still decode the typed variant: {ev:?}"
+            );
+        }
+    }
+
+    /// D10(d): `sequence_number` is spec-required — the emit path must
+    /// always write it (no `skip_serializing_if`), even when the value is
+    /// the default 0.
+    #[test]
+    fn sequence_number_always_serializes() {
+        let ev = ResponsesStreamEvent::ResponseOutputTextDelta {
+            item_id: "msg_1".into(),
+            output_index: 0,
+            content_index: 0,
+            delta: "hi".into(),
+            sequence_number: 0,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert!(
+            v.get("sequence_number").is_some(),
+            "sequence_number must be present even at default; got {v}"
+        );
+
+        let ev = ResponsesStreamEvent::ResponseContentPartAdded {
+            item_id: "msg_1".into(),
+            output_index: 0,
+            content_index: 0,
+            part: OutputContentPart::OutputText {
+                text: String::new(),
+                annotations: None,
+            },
+            sequence_number: 4,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["sequence_number"], 4);
+        assert_eq!(v["content_index"], 0);
+    }
+
+    /// D10(c): the new `response.reasoning_summary_part.added/done`
+    /// variants decode (and `done` tolerates the optional `status`).
+    #[test]
+    fn reasoning_summary_part_added_and_done_decode() {
+        let added = json!({
+            "type": "response.reasoning_summary_part.added",
+            "item_id": "rsn_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": ""},
+            "sequence_number": 3
+        });
+        let ev: ResponsesStreamEvent = serde_json::from_value(added).unwrap();
+        match ev {
+            ResponsesStreamEvent::ResponseReasoningSummaryPartAdded {
+                item_id,
+                summary_index,
+                part,
+                sequence_number,
+                ..
+            } => {
+                assert_eq!(item_id, "rsn_1");
+                assert_eq!(summary_index, 0);
+                assert_eq!(sequence_number, 3);
+                assert!(matches!(part, SummaryTextContent::SummaryText { ref text } if text.is_empty()));
+            }
+            other => panic!("expected summary_part.added, got {other:?}"),
+        }
+
+        let done = json!({
+            "type": "response.reasoning_summary_part.done",
+            "item_id": "rsn_1",
+            "output_index": 0,
+            "summary_index": 0,
+            "part": {"type": "summary_text", "text": "the summary"},
+            "status": "done",
+            "sequence_number": 9
+        });
+        let ev: ResponsesStreamEvent = serde_json::from_value(done).unwrap();
+        match ev {
+            ResponsesStreamEvent::ResponseReasoningSummaryPartDone {
+                part, status, ..
+            } => {
+                assert!(matches!(part, SummaryTextContent::SummaryText { ref text } if text == "the summary"));
+                assert_eq!(status.as_deref(), Some("done"));
+            }
+            other => panic!("expected summary_part.done, got {other:?}"),
+        }
+    }
+
+    /// D10(d): `response.created` tolerates a missing sequence_number on
+    /// parse (default 0) but a present one decodes.
+    #[test]
+    fn response_created_sequence_number_parse() {
+        let base = json!({
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "model": "gpt-5",
+                "status": "in_progress",
+                "output": [],
+                "usage": {}
+            }
+        });
+        let mut with_seq = base.clone();
+        with_seq["type"] = json!("response.created");
+        with_seq["sequence_number"] = json!(12);
+        let ev: ResponsesStreamEvent = serde_json::from_value(with_seq).unwrap();
+        match ev {
+            ResponsesStreamEvent::ResponseCreated {
+                sequence_number, ..
+            } => assert_eq!(sequence_number, 12),
+            other => panic!("expected response.created, got {other:?}"),
+        }
+
+        let mut no_seq = base;
+        no_seq["type"] = json!("response.in_progress");
+        let ev: ResponsesStreamEvent = serde_json::from_value(no_seq).unwrap();
+        match ev {
+            ResponsesStreamEvent::ResponseInProgress {
+                sequence_number, ..
+            } => assert_eq!(sequence_number, 0),
+            other => panic!("expected response.in_progress, got {other:?}"),
+        }
+    }
+
+    /// D10(c) audit: a minimal spec-valid response body parses. Pins
+    /// that the required-field set (id/object/model/status) matches the
+    /// spec — valid upstream shapes must not 500 in the server's typed
+    /// parse.
+    #[test]
+    fn responses_response_minimal_spec_shape_parses() {
+        let raw = json!({
+            "id": "resp_abc",
+            "object": "response",
+            "created_at": 1760000000,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": []
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        assert_eq!(resp.id, "resp_abc");
+        assert_eq!(resp.status, "completed");
+        assert!(resp.usage.is_none());
+        assert!(resp.incomplete_details.is_none());
+    }
+
+    /// SDK multi-turn replay: a previous `response.output` message item
+    /// (assistant role, `output_text` part) fed back into `input[]` stays
+    /// a known shape and round-trips losslessly.
+    #[test]
+    fn replayed_output_text_part_is_known_and_round_trips() {
+        let raw = json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "prior answer", "annotations": []}]
+            }]
+        });
+        let req: ResponsesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let ResponseInput::Items(items) = &req.input else {
+            panic!("expected item list");
+        };
+        match &items[0] {
+            ResponseInputItem::Known(KnownInputItem::Message { role, content }) => {
+                assert_eq!(role, "assistant");
+                match content {
+                    ResponseInputContent::Parts(parts) => match &parts[0] {
+                        ResponseInputPart::Known(KnownInputPart::OutputText { text }) => {
+                            assert_eq!(text, "prior answer");
+                        }
+                        other => panic!("expected Known(OutputText), got {other:?}"),
+                    },
+                    other => panic!("expected parts, got {other:?}"),
+                }
+            }
+            other => panic!("expected Known(Message), got {other:?}"),
+        }
+        // Serialization keeps the part on the wire as an `output_text`
+        // part; the extra `annotations` key is not modeled on input parts
+        // and is dropped (input items never carry annotations upstream).
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["input"][0]["content"][0]["type"], "output_text");
+        assert_eq!(out["input"][0]["content"][0]["text"], "prior answer");
     }
 }

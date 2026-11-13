@@ -109,6 +109,30 @@ pub enum ProxyError {
     #[error(transparent)]
     Schema(#[from] SchemaError),
 
+    /// The provider does not implement the OpenAI Responses protocol
+    /// (it only speaks Anthropic Messages). The provider trait's default
+    /// `responses_complete`/`responses_stream` return this so every
+    /// provider that does not override them is skipped automatically.
+    ///
+    /// This never reaches a client on its own: the router turns it into a
+    /// `LocalSkip` (protocol skip), moves to the next provider in the
+    /// chain, and records no cooldown — the provider is healthy, it just
+    /// speaks a different protocol.
+    #[error("provider does not support the OpenAI Responses protocol")]
+    ResponsesProtocolUnsupported,
+
+    /// The inbound request cannot be expressed in the target provider's
+    /// protocol (e.g. an OpenAI Responses request carrying
+    /// `previous_response_id` or an input item the Chat Completions
+    /// conversion cannot represent).
+    ///
+    /// A skip, not a failure: the router moves to the next provider,
+    /// records no cooldown and spends no retry budget — the provider did
+    /// nothing wrong. The `detail` names the unsupported piece (never
+    /// any credential material).
+    #[error("request cannot be converted to the provider's protocol: {detail}")]
+    RequestNotConvertible { detail: String },
+
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -151,6 +175,9 @@ impl ProxyError {
             // said, not what status it answered with.
             ProxyError::UpstreamText { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::Schema(_) => StatusCode::BAD_REQUEST,
+            // Defensive only: the router consumes this as a protocol skip
+            // before any response is built.
+            ProxyError::RequestNotConvertible { .. } => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
