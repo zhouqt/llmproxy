@@ -4334,3 +4334,631 @@ async fn the_body_limit_is_the_configured_one() {
     drop(small);
     drop(large);
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// `/v1/responses` — the client-facing OpenAI Responses route.
+//
+// `TestProvider` deliberately keeps the trait's default `responses_*`
+// implementations (a protocol skip), so every pre-existing test still
+// exercises the Messages route untouched. These tests use a dedicated
+// provider that speaks Responses.
+// ─────────────────────────────────────────────────────────────────────────
+
+enum ResponsesBehavior {
+    Json(Value),
+    /// One canned SSE body, forwarded verbatim.
+    Stream(&'static str),
+    /// Emits the canned SSE body, then fails the transport — the case
+    /// the synthesized `error` frame exists for.
+    StreamThenItemError(&'static str),
+    Error(u16),
+}
+
+struct ResponsesProvider {
+    name: String,
+    behavior: ResponsesBehavior,
+}
+
+#[async_trait]
+impl Provider for ResponsesProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn complete(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/responses route must never call complete()")
+    }
+
+    async fn stream(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/responses route must never call stream()")
+    }
+
+    async fn responses_complete(
+        &self,
+        _req: &llmproxy::responses::ResponsesRequest,
+        _raw: &Value,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<llmproxy::providers::ResponsesOutput> {
+        match &self.behavior {
+            ResponsesBehavior::Json(value) => {
+                Ok(llmproxy::providers::ResponsesOutput::Json(value.clone()))
+            }
+            // A JSON answer to a streaming request / a stream answer to
+            // a JSON request — the contract-violation cases.
+            ResponsesBehavior::Stream(_) | ResponsesBehavior::StreamThenItemError(_) => {
+                Ok(llmproxy::providers::ResponsesOutput::Stream(Box::new(
+                    stream::empty(),
+                )))
+            }
+            ResponsesBehavior::Error(status) => Err(ProxyError::Upstream {
+                status: *status,
+                body: "responses upstream failed".to_string(),
+            }),
+        }
+    }
+
+    async fn responses_stream(
+        &self,
+        _req: &llmproxy::responses::ResponsesRequest,
+        _raw: &Value,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<llmproxy::providers::ResponsesOutput> {
+        match &self.behavior {
+            ResponsesBehavior::Json(value) => {
+                Ok(llmproxy::providers::ResponsesOutput::Json(value.clone()))
+            }
+            ResponsesBehavior::Stream(body) => {
+                Ok(llmproxy::providers::ResponsesOutput::Stream(Box::new(
+                    stream::iter([Ok(Bytes::from_static(body.as_bytes()))]),
+                )))
+            }
+            ResponsesBehavior::StreamThenItemError(body) => {
+                Ok(llmproxy::providers::ResponsesOutput::Stream(Box::new(
+                    stream::iter([
+                        Ok(Bytes::from_static(body.as_bytes())),
+                        Err(ProxyError::Internal("stream item failed".to_string())),
+                    ]),
+                )))
+            }
+            ResponsesBehavior::Error(status) => Err(ProxyError::Upstream {
+                status: *status,
+                body: "responses upstream failed".to_string(),
+            }),
+        }
+    }
+}
+
+fn responses_provider(name: &str, behavior: ResponsesBehavior) -> SharedProvider {
+    Arc::new(ResponsesProvider {
+        name: name.to_string(),
+        behavior,
+    })
+}
+
+fn responses_request(stream: bool) -> Value {
+    json!({"model": "claude-test", "input": "hello", "stream": stream})
+}
+
+fn responses_json_body() -> Value {
+    json!({
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "upstream-model",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }],
+        "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12},
+    })
+}
+
+const RESPONSES_SSE: &str = concat!(
+    "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,",
+    "\"response\":{\"id\":\"resp_1\",\"model\":\"upstream-model\"}}\n\n",
+    "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,",
+    "\"response\":{\"id\":\"resp_1\",\"model\":\"upstream-model\",\"status\":\"completed\",",
+    "\"usage\":{\"input_tokens\":5,\"output_tokens\":7,\"total_tokens\":12}}}\n\n",
+);
+
+async fn usage_records(app: &axum::Router) -> Vec<Value> {
+    let body = body_json(
+        app.clone()
+            .oneshot(test_request(Method::GET, "/admin/usage", None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    body["records"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn responses_route_echoes_the_client_model_and_records_usage() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::Json(responses_json_body()),
+        ),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("x-llmproxy-failed-providers").is_none(),
+        "the happy path carries no failed-provider header"
+    );
+    let body = body_json(resp).await;
+    // Model echo: the client sees the name it asked for, not the
+    // upstream's rewritten one.
+    assert_eq!(body["model"], "claude-test");
+    // Everything else is the upstream's own JSON, untouched.
+    assert_eq!(body["id"], "resp_1");
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hi");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["model"], "claude-test");
+    assert_eq!(recs[0]["provider"], "primary");
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["stream"], false);
+    assert_eq!(recs[0]["total_tokens"], 12);
+    assert_eq!(recs[0]["input_tokens"], 5);
+    assert_eq!(recs[0]["output_tokens"], 7);
+}
+
+#[tokio::test]
+async fn responses_route_forwards_the_sse_bytes_and_lifts_usage() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider("primary", ResponsesBehavior::Stream(RESPONSES_SSE)),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/event-stream; charset=utf-8"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], RESPONSES_SSE.as_bytes(), "SSE bytes are verbatim");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1, "the terminal event closes the row");
+    assert_eq!(recs[0]["stream"], true);
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["total_tokens"], 12);
+}
+
+#[tokio::test]
+async fn responses_route_unknown_model_uses_the_openai_envelope_and_records_a_row() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::Json(responses_json_body()),
+        ),
+        None,
+        usage,
+    );
+
+    let mut body = responses_request(false);
+    body["model"] = json!("no-such-model");
+    let resp = app
+        .clone()
+        .oneshot(test_request(Method::POST, "/v1/responses", Some(body)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no-such-model"),
+        "got {body}"
+    );
+    assert!(body.get("type").is_none(), "not the Anthropic envelope");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["model"], "no-such-model");
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn responses_route_renders_extractor_rejections_in_the_openai_envelope() {
+    let app = build_app(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::Json(responses_json_body()),
+        ),
+        None,
+    );
+
+    // Malformed JSON.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"claude-test","input":"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body["error"]["message"].is_string(), "got {body}");
+
+    // Missing Content-Type.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .body(Body::from(responses_request(false).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("application/json"));
+}
+
+#[tokio::test]
+async fn responses_route_rejects_an_oversize_body_with_the_openai_envelope() {
+    let (app, _cooldown) = build_app_full_with_limit(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::Json(responses_json_body()),
+        ),
+        None,
+        UsageStats::new(0),
+        true,
+        64,
+    );
+    let big = json!({
+        "model": "claude-test",
+        "input": "x".repeat(4096),
+    });
+    let resp = app
+        .oneshot(test_request(Method::POST, "/v1/responses", Some(big)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "request_too_large");
+}
+
+#[tokio::test]
+async fn responses_route_hides_upstream_wording_when_details_are_hidden() {
+    let (app, _cooldown) = build_app_full(
+        None,
+        responses_provider("primary", ResponsesBehavior::Error(500)),
+        None,
+        UsageStats::new(8),
+        false,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert!(
+        !body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("responses upstream failed"),
+        "upstream wording must not reach the client: {body}"
+    );
+}
+
+#[tokio::test]
+async fn responses_route_drops_the_failed_providers_header_when_details_are_hidden() {
+    // The header names the backends that failed — topology the deployment
+    // chose not to show. The Messages route strips it in
+    // `without_upstream_details`; this route must do the same.
+    let (app, _cooldown) = build_app_full(
+        None,
+        responses_provider("primary", ResponsesBehavior::Error(500)),
+        None,
+        UsageStats::new(8),
+        false,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        resp.headers().get("x-llmproxy-failed-providers").is_none(),
+        "a hidden-details deployment must not expose the provider topology"
+    );
+}
+
+#[tokio::test]
+async fn responses_route_keeps_the_internal_500_when_details_are_hidden() {
+    // Plan D5: the Responses route must not reuse the Anthropic-shaped
+    // `without_upstream_details`, which rewrites `Internal` into an
+    // `UpstreamText` (502). A 500 stays a 500; only the wording changes.
+    let usage = UsageStats::new(8);
+    let (app, _cooldown) = build_app_full(
+        None,
+        responses_provider("primary", ResponsesBehavior::Stream(RESPONSES_SSE)),
+        None,
+        usage.clone(),
+        false,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "server_error");
+    assert!(!body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("non-streaming provider returned a stream"));
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn responses_route_does_not_synthesize_an_error_after_the_terminal_event() {
+    // The terminal event already reached the client; a transport reset
+    // afterwards is not a second failure. Emitting `event: error` here
+    // would give the client two terminal frames and mark a successful
+    // response as errored.
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::StreamThenItemError(RESPONSES_SSE),
+        ),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("response.completed"), "{body}");
+    assert!(
+        !body.contains("event: error"),
+        "no second terminal frame: {body}"
+    );
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "success");
+}
+
+#[tokio::test]
+async fn responses_route_synthesizes_an_error_frame_that_continues_the_sequence() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::StreamThenItemError(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":7,\"response\":{\"id\":\"resp_1\"}}\n\n",
+            ),
+        ),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let frame = body
+        .split("event: error\ndata: ")
+        .nth(1)
+        .expect("a synthesized error frame must follow the truncation");
+    let payload: Value = serde_json::from_str(frame.trim_end()).unwrap();
+    assert_eq!(payload["type"], "error");
+    assert_eq!(
+        payload["sequence_number"], 8,
+        "the synthesized frame continues the upstream numbering"
+    );
+    assert!(payload["message"].is_string());
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+    assert_eq!(recs[0]["stream"], true);
+}
+
+#[tokio::test]
+async fn responses_route_flags_a_stream_for_a_non_streaming_request() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider("primary", ResponsesBehavior::Stream(RESPONSES_SSE)),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "server_error");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn responses_route_flags_json_for_a_streaming_request() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider(
+            "primary",
+            ResponsesBehavior::Json(responses_json_body()),
+        ),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "server_error");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+    assert_eq!(recs[0]["stream"], true);
+}
+
+#[tokio::test]
+async fn responses_route_falls_back_and_reports_the_failed_provider_in_the_header() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        responses_provider("primary", ResponsesBehavior::Error(500)),
+        Some(responses_provider(
+            "backup",
+            ResponsesBehavior::Json(responses_json_body()),
+        )),
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmproxy-failed-providers")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "primary:500"
+    );
+    let body = body_json(resp).await;
+    assert_eq!(body["model"], "claude-test");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs[0]["provider"], "backup");
+    assert_eq!(recs[0]["failed_providers"][0], "primary:500");
+}

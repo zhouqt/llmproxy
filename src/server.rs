@@ -1,5 +1,6 @@
-//! Axum server: routes for /v1/messages, /v1/models, /health, /v1/messages/count_tokens,
-//! and /admin/copilot/auth (Copilot OAuth bootstrap trigger).
+//! Axum server: routes for /v1/messages, /v1/responses, /v1/models, /health,
+//! /v1/messages/count_tokens, and /admin/copilot/auth (Copilot OAuth bootstrap
+//! trigger).
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -17,15 +18,17 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::anthropic::{MessagesRequest, MessagesResponse};
-use crate::error::{ProxyError, Result};
-use crate::extractor::{AppJson, AppMessages, AppQuery, InboundBodyLimit};
-use crate::providers::ProviderOutput;
+use crate::error::{OpenAiError, ProxyError, Result};
+use crate::extractor::{AppJson, AppMessages, AppQuery, InboundBodyLimit, OpenAiJson};
+use crate::providers::{ProviderOutput, ResponsesOutput};
 use crate::rate_limit::RateTicket;
+use crate::responses::{ResponsesRequest, ResponsesResponse};
 use crate::state::AppState;
 use crate::timestamp::Timestamp;
 use crate::tokenize::estimate_request_tokens;
 use crate::usage::{
-    Outcome, StreamUsage, UsageRecord, UsageScanner, UsageStats, DEFAULT_LIMIT, MAX_LIMIT,
+    Outcome, ResponsesUsageScanner, StreamUsage, UsageRecord, UsageScanner, UsageStats, DEFAULT_LIMIT,
+    MAX_LIMIT,
 };
 
 pub fn build_router(state: AppState) -> AxumRouter {
@@ -40,6 +43,10 @@ pub fn build_router(state: AppState) -> AxumRouter {
     let max_body = state.config.server.max_request_bytes;
     let api = AxumRouter::new()
         .route("/v1/messages", post(messages_handler))
+        // The OpenAI Responses route lives in the same sub-router so it
+        // inherits the body limit, the `InboundBodyLimit` extension and
+        // the shared bearer-token auth — all three are protocol-neutral.
+        .route("/v1/responses", post(responses_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/models", get(list_models_handler))
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
@@ -302,69 +309,15 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         failed_providers: failed_providers.clone(),
         total_tokens,
     });
-    // Commit 6 Option-absent: only emit `failed_providers=` when the
-    // fallback chain actually recorded something. On the happy path
-    // (no fallback, no retries against the same provider) the field
-    // is absent rather than empty — operators grepping for
-    // `failed_providers=cp:429` would otherwise catch every line.
-    //
-    // `last_error` pairs with a non-empty chain: it carries the
-    // sanitized body of the last real upstream failure so the
-    // completion line reads as a closed loop ("fell back to backup
-    // because primary returned THIS"). Absent when the fallback was
-    // entirely local skips (plan §Phase 1 §2 schema).
-    //
-    // Hot-path short-circuit (code-review finding #1/#2/#9): when no
-    // fallback happened, `attempts` is empty and BOTH `format_attempts`
-    // (allocates a Vec<String> + join) and `last_failed_body`
-    // (sanitize scan over the body) would produce values that two of
-    // the three match arms discard. Skip them and the header builder
-    // entirely — this is the dominant happy-path traffic shape.
-    if attempts.is_empty() {
-        tracing::info!(
-            model = req.model.as_str(),
-            provider = %provider_label,
-            stream = req.stream,
-            elapsed_ms,
-            "request completed"
-        );
-    } else {
-        let summary = format_attempts(&attempts);
-        let last_error = crate::router::last_failed_body(&attempts)
-            .map(|body| crate::util::summarize_for_log(body, "<empty error message>"));
-        match (summary, last_error) {
-            (Some(s), Some(err)) => {
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %provider_label,
-                    stream = req.stream,
-                    elapsed_ms,
-                    failed_providers = %s,
-                    last_error = %err,
-                    "request completed"
-                );
-            }
-            (Some(s), None) => {
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %provider_label,
-                    stream = req.stream,
-                    elapsed_ms,
-                    failed_providers = %s,
-                    "request completed"
-                );
-            }
-            (None, _) => {
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %provider_label,
-                    stream = req.stream,
-                    elapsed_ms,
-                    "request completed"
-                );
-            }
-        }
-    }
+    // Commit 6 Option-absent: `failed_providers=` only when the chain
+    // recorded something, `last_error=` only when a real upstream fired.
+    log_request_completed(
+        req.model.as_str(),
+        &provider_label,
+        req.stream,
+        elapsed_ms,
+        &attempts,
+    );
 
     let mut headers = HeaderMap::new();
     // The `x-llmproxy-failed-providers` header is the upstream-only
@@ -377,10 +330,10 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     // when every step is a LocalSkip, which means the header is
     // absent for the all-cooldown / all-unmappable fallbacks —
     // exactly the schema lock in plan §Phase 1 §2. With the
-    // `attempts.is_empty()` short-circuit above, the header path
-    // is also dead on the happy path (the function still iterates
-    // the empty slice and returns None, but skipping it costs a
-    // single branch on the hot path).
+    // happy-path short-circuit in `log_request_completed`, this
+    // branch is also dead on the happy path (the function still
+    // iterates the empty slice and returns None, but skipping it
+    // costs a single check on the hot path).
     if state.expose_upstream_details && !attempts.is_empty() {
         if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
             if let Ok(v) = s.parse() {
@@ -390,6 +343,240 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     }
 
     Ok((StatusCode::OK, headers, Json(resp)).into_response())
+}
+
+/// The client-facing OpenAI Responses route (`POST /v1/responses`).
+///
+/// Same split as [`messages_handler`]: the inner handler works with
+/// [`ProxyError`], and this wrapper is the one place that decides what a
+/// client sees when the deployment hides upstream details. The error is
+/// rendered through [`OpenAiError`] — this route's clients parse the
+/// OpenAI envelope, not the Anthropic one.
+async fn responses_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OpenAiJson(raw): OpenAiJson<serde_json::Value>,
+) -> std::result::Result<Response, OpenAiError> {
+    let client_session = crate::extractor::client_session_of(&headers);
+    responses_inner(&state, raw, client_session)
+        .await
+        .map_err(|e| OpenAiError::new(e, state.expose_upstream_details))
+}
+
+/// Serve one `/v1/responses` request.
+///
+/// The body travels as **two views of the same JSON**: the raw
+/// [`serde_json::Value`] (what a passthrough provider forwards, patched
+/// only where the plan says so) and the typed [`ResponsesRequest`] (what
+/// the router's model lookup and the conversion path work from). Neither
+/// is derived from the other on the way out: the non-streaming body
+/// returned to the client is the upstream's own JSON with `model`
+/// patched, never a re-serialization of our types.
+async fn responses_inner(
+    state: &AppState,
+    raw: serde_json::Value,
+    client_session: Option<String>,
+) -> Result<Response> {
+    let start = StartedAt::now();
+
+    // Typed parse of the same body. The wire types were hardened for
+    // exactly this (string-shorthand `input`, `Unknown` item/part
+    // fallbacks), so a legal Responses body practically never fails
+    // here; anything that does is a client-side problem.
+    let mut req: ResponsesRequest = serde_json::from_value(raw.clone())
+        .map_err(|e| ProxyError::BadRequest(format!("invalid request body: {e}")))?;
+    req.client_session = client_session;
+
+    let model_cfg = match state.router.find_model(&req.model) {
+        Some(c) => c.clone(),
+        None => {
+            tracing::info!(
+                model = %req.model,
+                provider = "unknown",
+                stream = req.stream,
+                "request started"
+            );
+            record_errored(
+                &state.usage,
+                &start,
+                "<router>",
+                &req.model,
+                &[],
+                req.stream,
+                false,
+                format!("unknown model: {}", req.model),
+            );
+            return Err(ProxyError::BadRequest(format!(
+                "unknown model: {}",
+                req.model
+            )));
+        }
+    };
+
+    tracing::info!(
+        model = %req.model,
+        provider = %model_cfg.primary,
+        stream = req.stream,
+        "request started"
+    );
+
+    if req.stream {
+        let (provider, output, attempts) = match state
+            .router
+            .responses_stream(&model_cfg, &req, &raw)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                let failed = extract_failed_providers(&e);
+                let is_all_providers_failed = matches!(
+                    e,
+                    ProxyError::AllProvidersFailed { .. }
+                        | ProxyError::AllProvidersCoolingDown { .. }
+                        | ProxyError::RouterBadRequest { .. }
+                );
+                emit_all_providers_failed_warn(&e, &req.model, true);
+                record_errored(
+                    &state.usage,
+                    &start,
+                    &extract_provider_label(&e),
+                    &req.model,
+                    &failed,
+                    true,
+                    is_all_providers_failed,
+                    format!("router.responses_stream failed: {e}"),
+                );
+                return Err(e);
+            }
+        };
+        return responses_stream_response(
+            provider.name(),
+            req.model.as_str(),
+            output,
+            attempts,
+            start,
+            state.usage.clone(),
+            state.expose_upstream_details,
+        );
+    }
+
+    let (output, attempts, served_by) =
+        match state.router.responses_complete(&model_cfg, &req, &raw).await {
+            Ok(t) => t,
+            Err(e) => {
+                let failed = extract_failed_providers(&e);
+                let is_all_providers_failed = matches!(
+                    e,
+                    ProxyError::AllProvidersFailed { .. }
+                        | ProxyError::AllProvidersCoolingDown { .. }
+                        | ProxyError::RouterBadRequest { .. }
+                );
+                emit_all_providers_failed_warn(&e, &req.model, false);
+                record_errored(
+                    &state.usage,
+                    &start,
+                    &extract_provider_label(&e),
+                    &req.model,
+                    &failed,
+                    false,
+                    is_all_providers_failed,
+                    format!("router.responses_complete failed: {e}"),
+                );
+                return Err(e);
+            }
+        };
+    let provider_label = served_by.unwrap_or_else(|| model_cfg.primary.clone());
+    let failed_providers = filter_failed_providers_for(&attempts, &provider_label);
+
+    let mut value = match output {
+        ResponsesOutput::Json(v) => v,
+        ResponsesOutput::Stream(_) => {
+            record_errored(
+                &state.usage,
+                &start,
+                &provider_label,
+                &req.model,
+                &failed_providers,
+                false,
+                false,
+                "non-streaming provider returned a stream".into(),
+            );
+            return Err(ProxyError::Internal(
+                "non-streaming provider returned a stream".into(),
+            ));
+        }
+    };
+    // Model echo, mirroring the Messages path (`r.model = req.model`):
+    // the client asked for a client-facing name, the upstream answered
+    // with whatever its `model_rewrite` produced.
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(req.model.clone()),
+        );
+    }
+    // Typed parse doubles as the contract check — a body that is not a
+    // Responses response must not reach an OpenAI SDK as a 200. The
+    // patched `value` (not this struct) is what goes on the wire.
+    let resp: ResponsesResponse = match serde_json::from_value(value.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            record_errored(
+                &state.usage,
+                &start,
+                &provider_label,
+                &req.model,
+                &failed_providers,
+                false,
+                false,
+                format!("ResponsesResponse parse failed: {e}"),
+            );
+            return Err(ProxyError::Internal(format!(
+                "failed to parse provider response: {e}"
+            )));
+        }
+    };
+
+    let usage = resp
+        .usage
+        .as_ref()
+        .map(StreamUsage::from_responses_usage)
+        .unwrap_or_default();
+    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+    let elapsed_ms = start.elapsed_ms();
+    state.usage.record(UsageRecord {
+        started_at: start.started_at(),
+        ended_at: Timestamp::now(),
+        elapsed_ms,
+        provider: provider_label.clone(),
+        model: req.model.clone(),
+        stream: false,
+        outcome: Outcome::Success,
+        usage: Some(usage),
+        failed_providers: failed_providers.clone(),
+        total_tokens,
+    });
+    log_request_completed(
+        req.model.as_str(),
+        &provider_label,
+        false,
+        elapsed_ms,
+        &attempts,
+    );
+
+    let mut headers = HeaderMap::new();
+    // Upstream-only view of the chain, same asymmetry as the Messages
+    // route: a JSON answer carries real upstream failures only, a
+    // stream carries the full history minus the serving provider.
+    if state.expose_upstream_details && !attempts.is_empty() {
+        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
+            if let Ok(v) = s.parse() {
+                headers.insert("x-llmproxy-failed-providers", v);
+            }
+        }
+    }
+
+    Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 
 /// Pair a monotonic `Instant` (for elapsed math) with the
@@ -706,6 +893,76 @@ pub fn format_attempts(attempts: &[crate::router::RouteStep]) -> Option<String> 
             .collect::<Vec<_>>()
             .join(","),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Non-streaming terminal log line — shared by the Messages and Responses
+// routes so the operator vocabulary stays identical regardless of which
+// client protocol the request came in on.
+//
+// Commit 6 Option-absent convention: `failed_providers=` appears only when
+// the chain recorded something (a fallback that didn't happen must leave no
+// line-wide noise), and `last_error=` only when a real upstream fired — it
+// carries the sanitized body of the last upstream failure so the completion
+// line reads as a closed loop ("fell back to backup because primary returned
+// THIS"). A chain made only of local skips has no body to quote.
+//
+// Hot-path short-circuit (code-review finding #1/#2/#9): on the dominant
+// traffic shape `attempts` is empty, and both `format_attempts` (a
+// Vec<String> + join) and `last_failed_body` (a sanitize scan) would produce
+// values the empty-chain arm discards. Skip them.
+fn log_request_completed(
+    model: &str,
+    provider: &str,
+    stream: bool,
+    elapsed_ms: u64,
+    attempts: &[crate::router::RouteStep],
+) {
+    if attempts.is_empty() {
+        tracing::info!(
+            model,
+            provider = %provider,
+            stream,
+            elapsed_ms,
+            "request completed"
+        );
+        return;
+    }
+    let summary = format_attempts(attempts);
+    let last_error = crate::router::last_failed_body(attempts)
+        .map(|body| crate::util::summarize_for_log(body, "<empty error message>"));
+    match (summary, last_error) {
+        (Some(s), Some(err)) => {
+            tracing::info!(
+                model,
+                provider = %provider,
+                stream,
+                elapsed_ms,
+                failed_providers = %s,
+                last_error = %err,
+                "request completed"
+            );
+        }
+        (Some(s), None) => {
+            tracing::info!(
+                model,
+                provider = %provider,
+                stream,
+                elapsed_ms,
+                failed_providers = %s,
+                "request completed"
+            );
+        }
+        (None, _) => {
+            tracing::info!(
+                model,
+                provider = %provider,
+                stream,
+                elapsed_ms,
+                "request completed"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1214,6 +1471,262 @@ fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes
         }
     });
     let _ = write!(&mut buf, "{inner}");
+    buf.extend_from_slice(b"\n\n");
+    buf.freeze()
+}
+
+/// Build the SSE response for a `/v1/responses` stream.
+///
+/// The Responses twin of [`stream_response`]: same header construction,
+/// same `x-llmproxy-failed-providers` view (full history minus the
+/// serving provider), same contract-violation guard when a provider
+/// returns JSON for a `stream: true` request.
+fn responses_stream_response(
+    provider_name: &str,
+    model: &str,
+    output: ResponsesOutput,
+    attempts: Vec<crate::router::RouteStep>,
+    start: StartedAt,
+    stats: UsageStats,
+    expose_upstream_details: bool,
+) -> Result<Response> {
+    let failed_providers = filter_failed_providers_for(&attempts, provider_name);
+    let ResponsesOutput::Stream(stream) = output else {
+        log_streaming_aborted(
+            model,
+            provider_name,
+            start.elapsed_ms(),
+            crate::router::AbortReason::ContractViolation,
+        );
+        tracing::error!(
+            provider = %provider_name,
+            model = %model,
+            elapsed_ms = start.elapsed_ms(),
+            "streaming request returned non-stream output"
+        );
+        record_errored(
+            &stats,
+            &start,
+            provider_name,
+            model,
+            &failed_providers,
+            true,
+            false,
+            "responses_stream_response: provider returned non-Stream output".to_string(),
+        );
+        return Err(ProxyError::Internal("expected stream output".into()));
+    };
+
+    let inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>> =
+        Box::into_pin(stream);
+
+    log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
+
+    let mut resp_headers = HeaderMap::new();
+    if expose_upstream_details && !failed_providers.is_empty() {
+        if let Ok(v) = failed_providers.join(",").parse() {
+            resp_headers.insert("x-llmproxy-failed-providers", v);
+        }
+    }
+
+    let body = Body::from_stream(ResponsesMappedStream::new(
+        provider_name,
+        model,
+        inner,
+        start,
+        stats,
+        failed_providers,
+        expose_upstream_details,
+    ));
+
+    let mut resp = Response::new(body);
+    let h = resp.headers_mut();
+    h.insert(
+        "content-type",
+        "text/event-stream; charset=utf-8".parse().unwrap(),
+    );
+    h.insert("cache-control", "no-cache".parse().unwrap());
+    h.insert("x-accel-buffering", "no".parse().unwrap());
+    h.extend(resp_headers);
+    Ok(resp)
+}
+
+/// The `/v1/responses` twin of [`MappedStream`]: same lifecycle (usage
+/// row on clean EOF, errored row plus a synthetic terminal frame on an
+/// upstream failure, nothing on client disconnect), a
+/// [`ResponsesUsageScanner`] instead of the Anthropic one, and a
+/// Responses-shaped synthetic error frame.
+struct ResponsesMappedStream {
+    provider: String,
+    model: String,
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+    done: bool,
+    start: StartedAt,
+    stats: UsageStats,
+    failed_providers: Vec<String>,
+    /// `Some` while the stream is being driven; taken by
+    /// `finalize_and_record`.
+    scanner: Option<ResponsesUsageScanner>,
+    errored: bool,
+    expose_upstream_details: bool,
+}
+
+impl ResponsesMappedStream {
+    fn new(
+        provider: &str,
+        model: &str,
+        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+        start: StartedAt,
+        stats: UsageStats,
+        failed_providers: Vec<String>,
+        expose_upstream_details: bool,
+    ) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            inner,
+            done: false,
+            start,
+            stats,
+            failed_providers,
+            scanner: Some(ResponsesUsageScanner::new()),
+            errored: false,
+            expose_upstream_details,
+        }
+    }
+
+    fn finalize_and_record(&mut self) {
+        let Some(scanner) = self.scanner.take() else {
+            return;
+        };
+        let ended_at = Timestamp::now();
+        let saw_error = scanner.saw_error();
+        let usage = scanner.finalize();
+        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+        let stats = self.stats.clone();
+        let elapsed_ms = self.start.elapsed_ms();
+        let provider = std::mem::take(&mut self.provider);
+        let model = std::mem::take(&mut self.model);
+        let was_errored = self.errored || saw_error;
+        let record = UsageRecord {
+            started_at: self.start.started_at(),
+            ended_at,
+            elapsed_ms,
+            provider: provider.clone(),
+            model: model.clone(),
+            stream: true,
+            outcome: if was_errored {
+                Outcome::Errored
+            } else {
+                Outcome::Success
+            },
+            usage: if usage == StreamUsage::default() {
+                None
+            } else {
+                Some(usage)
+            },
+            failed_providers: std::mem::take(&mut self.failed_providers),
+            total_tokens,
+        };
+        stats.record(record);
+        if was_errored {
+            log_streaming_aborted(
+                &model,
+                &provider,
+                elapsed_ms,
+                crate::router::AbortReason::UpstreamError,
+            );
+        } else {
+            log_streaming_completed(&model, &provider, elapsed_ms);
+        }
+    }
+}
+
+impl Drop for ResponsesMappedStream {
+    /// A stream dropped before `Ready(None)` is a client disconnect (or
+    /// axum tearing the body down). Same policy as [`MappedStream`]:
+    /// record nothing, log nothing — we cannot tell whether upstream
+    /// tokens were billed for bytes the client never saw.
+    fn drop(&mut self) {
+        let _ = self.scanner.take();
+    }
+}
+
+impl Stream for ResponsesMappedStream {
+    type Item = std::result::Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(b))) => {
+                if let Some(s) = self.scanner.as_mut() {
+                    s.observe(&b);
+                }
+                Poll::Ready(Some(Ok(b)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                let status = e.status_code().as_u16();
+                let detail =
+                    crate::util::summarize_for_log(&e.to_string(), "<empty error message>");
+                tracing::error!(
+                    provider = %self.provider,
+                    model = %self.model,
+                    status = %status,
+                    error = %detail,
+                    "upstream stream error"
+                );
+                // Continue the upstream's own event numbering so a spec
+                // client sees a monotonic `sequence_number` across the
+                // synthesized frame. Read before `finalize_and_record`
+                // takes the scanner.
+                let sequence_number = self
+                    .scanner
+                    .as_ref()
+                    .map(ResponsesUsageScanner::next_sequence_number)
+                    .unwrap_or(0);
+                self.errored = true;
+                self.finalize_and_record();
+                self.done = true;
+                Poll::Ready(Some(Ok(format_responses_stream_error(
+                    &e,
+                    self.expose_upstream_details,
+                    sequence_number,
+                ))))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                self.finalize_and_record();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Encode a [`ProxyError`] as a Responses SSE `error` frame.
+///
+/// The Responses API has no `message_stop` analogue: a healthy stream
+/// ends after its `response.completed` / `response.incomplete` /
+/// `response.failed` terminal event. An upstream failure mid-stream
+/// therefore has to surface as an `error` event, otherwise the client
+/// sees a truncated 200 with no terminal event at all.
+fn format_responses_stream_error(
+    err: &ProxyError,
+    expose_upstream_details: bool,
+    sequence_number: u64,
+) -> Bytes {
+    let payload = json!({
+        "type": "error",
+        "code": serde_json::Value::Null,
+        "message": err.client_message(expose_upstream_details),
+        "param": serde_json::Value::Null,
+        "sequence_number": sequence_number,
+    });
+    let mut buf = bytes::BytesMut::with_capacity(96 + err.to_string().len());
+    buf.extend_from_slice(b"event: error\ndata: ");
+    buf.extend_from_slice(payload.to_string().as_bytes());
     buf.extend_from_slice(b"\n\n");
     buf.freeze()
 }
