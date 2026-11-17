@@ -11,12 +11,8 @@
 //! provider type instead.
 
 use std::collections::HashMap;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures_util::stream::Stream;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
 
@@ -24,7 +20,7 @@ use crate::anthropic::{ContentBlock, MessageContent, MessagesRequest};
 use crate::config::{ProviderRouting, ThinkingWhenAbsent};
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
-use crate::providers::{Provider, ProviderOutput};
+use crate::providers::{PassthroughSse, Provider, ProviderOutput};
 
 /// Value of the `x-app` header the real Claude Code client sends to
 /// Anthropic-format gateways (verified by pointing a mock server at the
@@ -783,27 +779,6 @@ fn build_body(
     Ok(body)
 }
 
-/// Pass-through SSE stream (provider already speaks Anthropic SSE).
-pub struct PassthroughSse<S> {
-    inner: S,
-}
-
-impl<S> Stream for PassthroughSse<S>
-where
-    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
-{
-    type Item = Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(ProxyError::Http(e)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,7 +789,8 @@ mod tests {
     use crate::expect_variant;
     use crate::secrets::secret_string;
     use crate::test_support::JsonFieldAbsent;
-    use futures_util::StreamExt;
+    use bytes::Bytes;
+    use futures_util::{Stream, StreamExt};
     use serde_json::json;
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

@@ -7,7 +7,7 @@
 //! Field decisions: `plans/feat-openai-responses-inbound.md` (non-stream
 //! mapping table).
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{ProxyError, Result};
 use crate::openai::{ChatResponse, ChatUsage};
@@ -26,10 +26,13 @@ use crate::responses::{
 /// function calls. Every item carries a synthesized id and
 /// `status: "completed"`: the Responses schema requires both.
 pub fn chat_to_responses_response(resp: &ChatResponse, model: &str) -> Result<ResponsesResponse> {
-    let choice = resp
-        .choices
-        .first()
-        .ok_or_else(|| ProxyError::BadRequest("upstream returned no choices".into()))?;
+    let choice = resp.choices.first().ok_or_else(|| ProxyError::Upstream {
+        // A 200 with no choices is an upstream contract violation, not
+        // a client mistake: make it a cooldownable 502 so the chain
+        // falls back instead of aborting the request with a 400.
+        status: 502,
+        body: format!("upstream returned no choices (chat id: {})", resp.id),
+    })?;
     let message = &choice.message;
 
     let (status, incomplete_details) = terminal_status(choice.finish_reason.as_deref());
@@ -88,6 +91,7 @@ pub fn chat_to_responses_response(resp: &ChatResponse, model: &str) -> Result<Re
         });
     }
 
+    let extra = required_null_defaults(incomplete_details.as_ref());
     Ok(ResponsesResponse {
         id: format!("resp_{}", resp.id),
         object: "response".to_string(),
@@ -97,8 +101,44 @@ pub fn chat_to_responses_response(resp: &ChatResponse, model: &str) -> Result<Re
         output,
         incomplete_details,
         usage: resp.usage.as_ref().map(responses_usage),
-        extra: json!({}),
+        extra,
     })
+}
+
+/// The `Response` object fields the spec marks **required** whose values
+/// a Chat conversion cannot know: they go out as spec-shaped defaults
+/// rather than being omitted.
+///
+/// Why `extra` and not typed fields: `ResponsesResponse` is shared with
+/// the Messages→Responses translator, whose outbound body must keep its
+/// existing shape (absence is correctness there). Only the converted
+/// Responses bodies need the full object, and strict SDK models decode
+/// `Response` with those keys present.
+pub(crate) fn required_null_defaults(
+    incomplete_details: Option<&IncompleteDetails>,
+) -> Value {
+    let mut defaults = json!({
+        "error": null,
+        "instructions": null,
+        "tools": [],
+        "parallel_tool_calls": true,
+        "metadata": {},
+        "tool_choice": "auto",
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "access_programs": null,
+    });
+    // `incomplete_details` is required by the spec even when null, and
+    // the typed field is omitted when `None` — so the default lives
+    // here. When the response *is* incomplete the typed field and this
+    // entry carry the same value.
+    if let Some(obj) = defaults.as_object_mut() {
+        obj.insert(
+            "incomplete_details".to_string(),
+            serde_json::to_value(incomplete_details).unwrap_or(Value::Null),
+        );
+    }
+    defaults
 }
 
 /// `finish_reason` → Responses `status` (+ `incomplete_details`).
@@ -163,6 +203,25 @@ mod tests {
         serde_json::to_value(convert(value)).unwrap()
     }
 
+    #[test]
+    fn a_converted_body_carries_the_spec_required_fields() {
+        let v = wire(base("stop"));
+        for key in [
+            "error",
+            "incomplete_details",
+            "instructions",
+            "tools",
+            "parallel_tool_calls",
+            "metadata",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "access_programs",
+        ] {
+            assert!(v.get(key).is_some(), "missing required field {key}: {v}");
+        }
+    }
+
     fn base(finish_reason: &str) -> Value {
         json!({
             "id": "chatcmpl-1",
@@ -192,7 +251,9 @@ mod tests {
         assert_eq!(v["created_at"], 1760000000);
         assert_eq!(v["model"], "client-model");
         assert_eq!(v["status"], "completed");
-        assert!(v.get("incomplete_details").is_none());
+        // Required by the spec even when there is no incompletion: null,
+        // not absent.
+        assert_eq!(v["incomplete_details"], serde_json::Value::Null);
         assert_eq!(
             v["output"],
             json!([{
@@ -347,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn no_choices_is_a_bad_request() {
+    fn no_choices_is_an_upstream_failure_so_the_chain_can_fall_back() {
         let raw = chat_response(json!({
             "id": "chatcmpl-6",
             "created": 1,
@@ -356,8 +417,11 @@ mod tests {
         }));
         let err = chat_to_responses_response(&raw, "m").unwrap_err();
         match err {
-            ProxyError::BadRequest(message) => assert!(message.contains("no choices")),
-            other => panic!("expected BadRequest, got {other:?}"),
+            ProxyError::Upstream { status, body } => {
+                assert_eq!(status, 502);
+                assert!(body.contains("chatcmpl-6"), "{body}");
+            }
+            other => panic!("expected Upstream, got {other:?}"),
         }
     }
 }

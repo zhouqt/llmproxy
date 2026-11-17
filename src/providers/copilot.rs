@@ -1348,7 +1348,10 @@ impl CopilotProvider {
         Ok(resp)
     }
 
-    /// Complete path via the Responses API.
+    /// Complete path via the Responses API. Reached when
+    /// [`endpoint_for_model`](Self::endpoint_for_model) selects `/responses`
+    /// — either because the `/models` cache advertises only `/responses` for
+    /// the model, or as the cold-cache fallback for `gpt-5*`.
     async fn complete_responses(
         &self,
         req: &MessagesRequest,
@@ -1391,7 +1394,7 @@ impl CopilotProvider {
         Ok(ProviderOutput::Json(serde_json::to_value(anthropic)?))
     }
 
-    /// Streaming twin of `complete_responses`.
+    /// Streaming twin of `complete_via_responses_api`.
     async fn stream_responses(
         &self,
         req: &MessagesRequest,
@@ -1400,7 +1403,7 @@ impl CopilotProvider {
         let mut responses_req = crate::conversion::anthropic_to_responses_request(req, merged)?;
         responses_req.stream = true;
         // PR-9: strip high-risk fields before serialization (see
-        // complete_responses for rationale).
+        // complete_via_responses_api for rationale).
         strip_high_risk_fields_responses(&mut responses_req);
         let body = serde_json::to_value(responses_req)?;
 
@@ -1522,6 +1525,31 @@ impl CopilotProvider {
             CopilotEndpoint::ChatCompletions => self.stream_chat(req, merged).await,
         }
     }
+
+    /// Clone the client's raw Responses body and apply the two Copilot
+    /// fixes the Messages path also applies: the model rewrite and the
+    /// PR-9 high-risk strip (raw form — the body is not re-serialized
+    /// through the typed struct, so unmodelled client fields survive).
+    fn responses_passthrough_body(
+        &self,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+        stream: bool,
+    ) -> Value {
+        let mut body = raw.clone();
+        let model = raw.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        let merged = self.merged_rewrite(model_rewrite);
+        let effective = merged
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| model.to_string());
+        body["model"] = Value::String(effective);
+        if stream {
+            body["stream"] = Value::Bool(true);
+        }
+        strip_high_risk_fields_responses_raw(&mut body);
+        body
+    }
 }
 
 /// Detect a 200 response that is really an OpenAI error envelope (Copilot
@@ -1639,6 +1667,21 @@ fn strip_high_risk_fields_chat(req: &mut crate::openai::ChatRequest) {
 /// to Copilot. The Responses path puts some fields under `extra.text`
 /// (verbosity), so we have to clear both the typed field and the
 /// nested text object.
+/// PR-9, raw form: same strip as
+/// [`strip_high_risk_fields_responses`] but on a `serde_json::Value`, for
+/// the passthrough path where the client's body is never round-tripped
+/// through the typed struct (D13 — the passthrough must still apply the
+/// provider's outbound fixes).
+fn strip_high_risk_fields_responses_raw(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    obj.remove("service_tier");
+    if let Some(text) = obj.get_mut("text").and_then(|v| v.as_object_mut()) {
+        text.remove("verbosity");
+    }
+}
+
 fn strip_high_risk_fields_responses(req: &mut crate::responses::ResponsesRequest) {
     req.service_tier = None;
     // verbosity lives under `extra.text.verbosity` on Responses; clear
@@ -1768,6 +1811,73 @@ impl Provider for CopilotProvider {
     fn as_any_copilot(self: Arc<Self>) -> Option<Arc<CopilotProvider>> {
         Some(self)
     }
+
+    /// Passthrough of a client-facing Responses request to Copilot's own
+    /// `/responses` endpoint.
+    ///
+    /// Deliberately **never** consults `endpoint_for_model`: the client
+    /// speaks the Responses protocol, so the only correct upstream is
+    /// `/responses`, whatever the model's chat-advertisement says.
+    ///
+    /// The provider's outbound fixes are kept: PR-9's strip is applied to
+    /// the raw body (`service_tier` and `text.verbosity` removed,
+    /// `text.format` preserved). Passthrough means "the client's fields
+    /// survive conversion", not "skip the provider's outbound fixes"
+    /// (D13). The token / 401-refresh mechanism comes for free through
+    /// [`Self::send_with_token`].
+    async fn responses_complete(
+        &self,
+        _req: &crate::responses::ResponsesRequest,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ResponsesOutput> {
+        let body = self.responses_passthrough_body(raw, model_rewrite, false);
+        let resp = self.send_with_token(&self.responses_url(), &body).await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        // Copilot answers unknown models with a 200 error envelope.
+        if value.get("error").is_some() && value.get("object").is_none() {
+            return Err(ProxyError::Upstream { status: 400, body: text });
+        }
+        Ok(crate::providers::ResponsesOutput::Json(value))
+    }
+
+    /// Streaming twin of the passthrough above. Bytes are forwarded
+    /// unchanged except for the `expose_upstream_details=false` scrub on
+    /// in-band error frames.
+    async fn responses_stream(
+        &self,
+        _req: &crate::responses::ResponsesRequest,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ResponsesOutput> {
+        let body = self.responses_passthrough_body(raw, model_rewrite, true);
+        let resp = self.send_with_token(&self.responses_url(), &body).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await?;
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        // Copilot documents a 200 JSON error envelope for unknown
+        // models — on the streaming call it must become an upstream
+        // error, not an empty "successful" stream.
+        let resp = crate::providers::reject_json_stream(resp).await?;
+        let stream = crate::providers::ResponsesPassthroughScrub::new(
+            resp.bytes_stream(),
+            self.expose_upstream_details,
+        );
+        Ok(crate::providers::ResponsesOutput::Stream(Box::new(stream)))
+    }
 }
 
 #[cfg(test)]
@@ -1860,6 +1970,7 @@ mod tests {
             reasoning: None,
             store: None,
             service_tier: Some("auto".into()),
+            client_session: None,
             extra: Value::Object({
                 let mut m = serde_json::Map::new();
                 m.insert(
@@ -6134,5 +6245,126 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             assert_eq!(status, 502);
             assert_eq!(body, "not json");
         });
+    }
+
+    // ── Client-facing Responses passthrough ─────────────────────────
+
+    fn typed_responses() -> crate::responses::ResponsesRequest {
+        serde_json::from_value(json!({"model": "m", "input": "hi"})).unwrap()
+    }
+
+    fn raw_responses() -> Value {
+        json!({
+            "model": "m",
+            "input": "hi",
+            "service_tier": "auto",
+            "text": {"verbosity": "high", "format": {"type": "json_schema"}},
+            "future_field": {"keep": true}
+        })
+    }
+
+    #[tokio::test]
+    async fn responses_complete_always_uses_the_responses_endpoint_and_strips_high_risk_fields() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        // The /models cache advertises chat for this model — the
+        // Messages path would route to /chat/completions from here. The
+        // Responses path must still hit /responses.
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        seed_chat_only_cache(&provider, "m").await;
+
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(header("authorization", "Bearer copilot-token"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "resp_1",
+                    "object": "response",
+                    "status": "completed",
+                    "output": []
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let out = provider
+            .responses_complete(&typed_responses(), &raw_responses(), &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, crate::providers::ResponsesOutput::Json(v) => {
+            assert_eq!(v["id"], "resp_1");
+        });
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["model"], "m");
+        assert!(
+            sent.get("service_tier").is_none(),
+            "PR-9 must still strip service_tier on the passthrough path: {sent}"
+        );
+        assert!(
+            sent["text"].get("verbosity").is_none(),
+            "PR-9 must still strip text.verbosity on the passthrough path: {sent}"
+        );
+        assert_eq!(
+            sent["text"]["format"]["type"], "json_schema",
+            "text.format must be preserved: {sent}"
+        );
+        assert_eq!(sent["future_field"]["keep"], true);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_uses_only_the_responses_endpoint() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        seed_chat_only_cache(&provider, "m").await;
+
+        let sse = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                   event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_partial_json(json!({"model": "m", "stream": true})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse.as_bytes(), "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let out = provider
+            .responses_stream(&typed_responses(), &raw_responses(), &HashMap::new())
+            .await
+            .unwrap();
+        let crate::providers::ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = Vec::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(String::from_utf8(body).unwrap(), sse);
     }
 }
