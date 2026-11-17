@@ -188,6 +188,48 @@ impl RateTicket {
         }
         // `_permit` drops here with `self`.
     }
+
+    /// Give the capacity back untouched: the request never reached the
+    /// upstream, so nothing was billed. Used when the router moves past
+    /// a provider without dispatching (a protocol / conversion skip) —
+    /// the opposite of [`RateTicket::settle`], whose zero-total case
+    /// deliberately *keeps* the estimate charged.
+    pub fn refund(self) {
+        let mut st = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        refund(&mut st, self.id, self.est_tokens);
+        // `_permit` drops here with `self`.
+    }
+}
+
+/// One admission's window charge, taken before the concurrency
+/// semaphore is awaited.
+///
+/// If the `acquire` future is cancelled at that await (the client
+/// disconnects while the request is queued), no [`RateTicket`] exists to
+/// refund it, so this guard does — a queued-but-unsent request must not
+/// eat the provider's quota for the rest of the window.
+struct WindowCharge<'a> {
+    limiter: &'a ProviderLimiter,
+    id: u64,
+    est_tokens: u64,
+    armed: bool,
+}
+
+impl Drop for WindowCharge<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = self
+                .limiter
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            refund(&mut st, self.id, self.est_tokens);
+        }
+    }
 }
 
 impl ProviderLimiter {
@@ -301,21 +343,27 @@ impl ProviderLimiter {
                     continue;
                 }
             };
+            // The windows are charged now; the guard below returns the
+            // charge if this future is dropped before a ticket exists
+            // (cancellation at the semaphore await).
+            let mut charge = WindowCharge {
+                limiter: self.as_ref(),
+                id,
+                est_tokens,
+                armed: true,
+            };
             let permit = match &self.permits {
                 None => None,
                 Some(sem) => {
                     match tokio::time::timeout_at(deadline, sem.clone().acquire_owned()).await {
                         Ok(permit) => Some(permit.expect("semaphore is never closed")),
                         Err(_) => {
-                            // Semaphore timed out: undo the window charge
-                            // so a queued-but-unsent request costs nothing.
-                            let mut st =
-                                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            refund(&mut st, id, est_tokens);
                             // The whole budget was consumed waiting on a
                             // concurrency slot; report the wait we paid —
                             // a ~0 remainder would hide from the log that
-                            // the slot was the binding constraint.
+                            // the slot was the binding constraint. The
+                            // guard refunds the window charge on the way
+                            // out.
                             return Err(Throttled {
                                 eta: self.max_wait,
                             });
@@ -323,6 +371,7 @@ impl ProviderLimiter {
                     }
                 }
             };
+            charge.armed = false;
             return Ok(RateTicket {
                 limiter: self.clone(),
                 id,
@@ -598,6 +647,45 @@ mod tests {
         let t0 = Instant::now();
         lim.acquire(200).await.expect("waits for the settled entry to expire");
         assert!(Instant::now() - t0 >= WINDOW - Duration::from_millis(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refund_returns_the_window_capacity() {
+        // A skipped dispatch never reached the upstream: both windows
+        // must be exactly as they were before `acquire`.
+        let lim = limiter(Some(1), Some(1000), None, Some(0));
+        let ticket = lim.acquire(400).await.expect("fits");
+        assert_eq!(lim.charged_tokens(), 400);
+        ticket.refund();
+        assert_eq!(lim.charged_tokens(), 0);
+        // The rpm entry is gone too — the next request is admitted
+        // without waiting for the window to slide.
+        lim.acquire(400)
+            .await
+            .expect("refund frees the single rpm slot");
+    }
+
+    /// A client that disconnects while queued on the concurrency
+    /// semaphore drops the `acquire` future at its await point — before
+    /// any ticket exists. The window charge must be returned anyway.
+    #[tokio::test]
+    async fn a_cancelled_acquire_refunds_the_window_charge() {
+        let lim = limiter(Some(10), Some(1000), Some(1), Some(10_000));
+        let held = lim.acquire(10).await.expect("first request admitted");
+        assert_eq!(lim.charged_tokens(), 10);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            lim.acquire(500),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the second acquire must still be queued");
+        assert_eq!(
+            lim.charged_tokens(),
+            10,
+            "a cancelled wait must not keep its estimate charged"
+        );
+        drop(held);
     }
 
     #[tokio::test(start_paused = true)]
