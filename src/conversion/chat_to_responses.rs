@@ -105,7 +105,9 @@ pub fn chat_to_responses_response(resp: &ChatResponse, model: &str) -> Result<Re
 ///
 /// Only truncation and content filtering are incompletions; every other
 /// reason (stop, tool_calls, absent) is a completed response.
-fn terminal_status(finish_reason: Option<&str>) -> (String, Option<IncompleteDetails>) {
+pub(crate) fn terminal_status(
+    finish_reason: Option<&str>,
+) -> (String, Option<IncompleteDetails>) {
     match finish_reason {
         Some("length") => (
             "incomplete".to_string(),
@@ -123,7 +125,7 @@ fn terminal_status(finish_reason: Option<&str>) -> (String, Option<IncompleteDet
     }
 }
 
-fn responses_usage(usage: &ChatUsage) -> ResponsesUsage {
+pub(crate) fn responses_usage(usage: &ChatUsage) -> ResponsesUsage {
     ResponsesUsage {
         input_tokens: usage.prompt_tokens,
         output_tokens: usage.completion_tokens,
