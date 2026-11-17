@@ -24,6 +24,13 @@ pub struct ResponsesRequest {
     pub model: String,
     /// `input` accepts the string shorthand (a single user prompt) or the
     /// array of typed items — see `ResponseInput`.
+    ///
+    /// `#[serde(default)]` (an empty item list): the spec has **no
+    /// required fields**, and a continuation request
+    /// (`{model, previous_response_id}`) legitimately carries no `input`.
+    /// Rejecting it at the typed parse would turn a passthrough request
+    /// the upstream understands into a local 400.
+    #[serde(default)]
     pub input: ResponseInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -33,7 +40,10 @@ pub struct ResponsesRequest {
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
-    #[serde(default)]
+    /// `stream` is `boolean | null` in the spec; a client that
+    /// serializes optional fields emits `null`. `de_bool_or_null`
+    /// reads both (and an absent key) as `false`.
+    #[serde(default, deserialize_with = "de_bool_or_null")]
     pub stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ResponsesTool>>,
@@ -70,9 +80,26 @@ pub struct ResponsesRequest {
     /// (auto→auto same-value passthrough; standard_only dropped).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// The inbound client's conversation id, lifted from the request
+    /// headers by the extractor and consumed only by the
+    /// `headers: "client-session"` sentinel in `identity.rs`.
+    ///
+    /// `#[serde(skip)]` for the same reason as
+    /// [`crate::anthropic::MessagesRequest::client_session`]: it is never
+    /// part of a request body, on the passthrough path included.
+    #[serde(skip)]
+    pub client_session: Option<String>,
     /// Anything we don't model explicitly passes through. Defaults to {}.
     #[serde(default, flatten)]
     pub extra: Value,
+}
+
+/// Read `true`, `false`, `null` or an absent key as a bool.
+fn de_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 /// The Responses-API `input` field: either the string shorthand (a single
@@ -89,6 +116,15 @@ pub struct ResponsesRequest {
 pub enum ResponseInput {
     Text(String),
     Items(Vec<ResponseInputItem>),
+}
+
+impl Default for ResponseInput {
+    /// An absent `input` — the continuation-request case. Empty, not a
+    /// placeholder prompt: an empty item list cannot be mistaken for
+    /// client content.
+    fn default() -> Self {
+        ResponseInput::Items(Vec::new())
+    }
 }
 
 impl ResponseInput {
@@ -143,11 +179,41 @@ impl From<&str> for ResponseInput {
 /// Untagged (not a catch-all `#[serde(other)]` variant) because a unit
 /// catch-all reduces the payload to `{"type":"unknown"}` — the raw fields
 /// would be lost on the way back to the wire.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ResponseInputItem {
     Known(KnownInputItem),
     Unknown(Value),
+}
+
+impl<'de> Deserialize<'de> for ResponseInputItem {
+    /// Untagged fallback, with one spec correction applied first: the
+    /// spec's `EasyInputMessage.type` is **optional**, and clients do
+    /// send `{role, content}` without it. `KnownInputItem` is tagged, so
+    /// such an item would land in `Unknown` and become
+    /// `RequestNotConvertible` on the Chat path. Inferring the tag from
+    /// the shape (`role` + `content`) keeps the item convertible.
+    ///
+    /// Everything else keeps the untagged semantics: try the known
+    /// shapes, fall back to the raw value.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut value = Value::deserialize(deserializer)?;
+        if let Some(obj) = value.as_object_mut() {
+            if !obj.contains_key("type")
+                && obj.contains_key("role")
+                && obj.contains_key("content")
+            {
+                obj.insert("type".to_string(), Value::String("message".to_string()));
+            }
+        }
+        match KnownInputItem::deserialize(&value) {
+            Ok(known) => Ok(ResponseInputItem::Known(known)),
+            Err(_) => Ok(ResponseInputItem::Unknown(value)),
+        }
+    }
 }
 
 impl From<KnownInputItem> for ResponseInputItem {
@@ -170,7 +236,11 @@ pub enum KnownInputItem {
     },
     FunctionCallOutput {
         call_id: String,
-        output: String,
+        /// `string | array` in the spec (an array of input content, e.g.
+        /// a text part plus an image). A typed `String` rejected the
+        /// array form, demoting a valid item to `Unknown` and losing the
+        /// tool result on the Chat path.
+        output: ToolOutputContent,
     },
     /// Past reasoning emitted by the model, replayed into a subsequent
     /// turn's `input[]`. Spec fields: `id` (required), `summary` array
@@ -199,6 +269,50 @@ pub enum KnownInputItem {
 pub enum ResponseInputContent {
     Text(String),
     Parts(Vec<ResponseInputPart>),
+}
+
+/// A `function_call_output`'s `output`: the string shorthand, or the
+/// array of content parts the spec also allows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolOutputContent {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+impl From<String> for ToolOutputContent {
+    fn from(text: String) -> Self {
+        ToolOutputContent::Text(text)
+    }
+}
+
+impl From<&str> for ToolOutputContent {
+    fn from(text: &str) -> Self {
+        ToolOutputContent::Text(text.to_string())
+    }
+}
+
+impl ToolOutputContent {
+    /// Flatten to the plain string a Chat `role: tool` message carries.
+    ///
+    /// Text parts join with a newline. A non-text part (an image, an
+    /// `input_file`) has no Chat representation in a tool message —
+    /// `None`, and the caller reports `RequestNotConvertible`.
+    pub fn to_chat_string(&self) -> Option<String> {
+        match self {
+            ToolOutputContent::Text(s) => Some(s.clone()),
+            ToolOutputContent::Parts(parts) => {
+                let mut texts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) != Some("input_text") {
+                        return None;
+                    }
+                    texts.push(part.get("text").and_then(Value::as_str)?.to_string());
+                }
+                Some(texts.join("\n"))
+            }
+        }
+    }
 }
 
 /// One entry of a `message` item's `content` array. Known shapes decode
@@ -318,6 +432,9 @@ pub struct ResponsesResponse {
     #[serde(default)]
     pub created_at: i64,
     pub model: String,
+    /// Optional in the spec (`Response.required` does not list it), so a
+    /// spec-valid upstream may omit it; parsing must not 500 on that.
+    #[serde(default)]
     pub status: String, // "completed" | "incomplete" | "failed"
     #[serde(default)]
     pub output: Vec<OutputItem>,
@@ -379,10 +496,16 @@ pub enum OutputItem {
         content: Vec<OutputContentPart>,
     },
     FunctionCall {
+        /// Optional in the spec (`FunctionToolCall.required` is only
+        /// `type`/`call_id`/`name`/`arguments`); defaulted so a
+        /// spec-valid upstream item parses instead of failing the whole
+        /// response.
+        #[serde(default)]
         id: String,
         call_id: String,
         name: String,
         arguments: String,
+        #[serde(default)]
         status: String,
     },
     /// Hosted web search call produced by a `web_search_preview` tool.
@@ -729,6 +852,74 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_continuation_request_without_input_parses() {
+        // The spec has no required fields: `{model, previous_response_id}`
+        // is a valid continuation, and passthrough providers understand
+        // it. The typed parse must not turn it into a local 400.
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5",
+            "previous_response_id": "resp_1"
+        }))
+        .expect("a continuation request is valid");
+        assert_eq!(req.input.as_items().map(<[_]>::len), Some(0));
+        assert!(!req.stream);
+    }
+
+    #[test]
+    fn a_null_stream_field_reads_as_non_streaming() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "hi",
+            "stream": null
+        }))
+        .expect("stream is boolean | null in the spec");
+        assert!(!req.stream);
+    }
+
+    #[test]
+    fn an_easy_input_message_without_a_type_is_known_not_unknown() {
+        // `EasyInputMessage.type` is optional in the spec.
+        let item: ResponseInputItem = serde_json::from_value(json!({
+            "role": "user",
+            "content": "hello"
+        }))
+        .expect("valid input item");
+        match item {
+            ResponseInputItem::Known(KnownInputItem::Message { role, content }) => {
+                assert_eq!(role, "user");
+                assert!(matches!(content, ResponseInputContent::Text(ref t) if t == "hello"));
+            }
+            _ => panic!("expected a known message item"),
+        }
+    }
+
+    #[test]
+    fn an_array_tool_output_is_kept_and_flattened_for_chat() {
+        let item: ResponseInputItem = serde_json::from_value(json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": [
+                {"type": "input_text", "text": "a"},
+                {"type": "input_text", "text": "b"}
+            ]
+        }))
+        .expect("the spec allows an array output");
+        match item {
+            ResponseInputItem::Known(KnownInputItem::FunctionCallOutput { output, .. }) => {
+                assert_eq!(output.to_chat_string().as_deref(), Some("a\nb"));
+            }
+            _ => panic!("expected a known function_call_output"),
+        }
+
+        // A non-text part has no Chat representation.
+        let image = ToolOutputContent::Parts(vec![json!({
+            "type": "input_image",
+            "image_url": "https://example.test/x.png"
+        })]);
+        assert_eq!(image.to_chat_string(), None);
+    }
+
+    #[test]
     fn request_round_trip_minimal() {
         let req = ResponsesRequest {
             model: "gpt-5".into(),
@@ -752,6 +943,7 @@ mod tests {
             reasoning: None,
             store: None,
             service_tier: None,
+            client_session: None,
             extra: json!({}),
         };
         let v = serde_json::to_value(&req).unwrap();
@@ -806,6 +998,7 @@ mod tests {
             reasoning: None,
             store,
             service_tier: None,
+            client_session: None,
             extra: json!({}),
         }
     }

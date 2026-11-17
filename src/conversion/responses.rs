@@ -247,6 +247,7 @@ pub fn anthropic_to_responses_request(
             "auto" => Some("auto".to_string()),
             _ => None,
         }),
+        client_session: None,
         extra: {
             let mut e = Value::Object(Map::new());
             // PR-8: Responses API carries verbosity under
@@ -337,7 +338,9 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                         // Tool results are siblings, not children, in Responses input[].
                         out.push(KnownInputItem::FunctionCallOutput {
                             call_id: tool_use_id.clone(),
-                            output: tool_result_to_string(content),
+                            output: crate::responses::ToolOutputContent::Text(
+                                tool_result_to_string(content),
+                            ),
                         });
                     }
                     ContentBlock::ToolUse { .. }
@@ -760,7 +763,7 @@ mod tests {
         match &items[2] {
             ResponseInputItem::Known(KnownInputItem::FunctionCallOutput { call_id, output }) => {
                 assert_eq!(call_id, "t1");
-                assert_eq!(output, "72F sunny");
+                assert_eq!(*output, crate::responses::ToolOutputContent::Text("72F sunny".into()));
             }
             _ => panic!("expected function_call_output at input[2]"),
         }
@@ -1865,7 +1868,7 @@ mod tests {
         match &out[0] {
             KnownInputItem::FunctionCallOutput { call_id, output } => {
                 assert_eq!(call_id, "t9");
-                assert_eq!(output, "first\nsecond");
+                assert_eq!(*output, crate::responses::ToolOutputContent::Text("first\nsecond".into()));
             }
             _ => panic!("expected function_call_output"),
         }

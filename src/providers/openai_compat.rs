@@ -597,6 +597,186 @@ impl Provider for OpenAiCompatProvider {
             });
         }
     }
+
+    /// Serve a client-facing Responses request by converting it to Chat
+    /// Completions and translating the answer back.
+    ///
+    /// The outbound fixes the Messages path applies are all preserved
+    /// because the converted request goes through the same machinery:
+    /// `inject_provider_routing` (OpenRouter `provider:{only,ignore}`),
+    /// the GPT-5 family switches (inside `responses_to_chat_request`),
+    /// the `response_format` downgrade retry below, and the per-request
+    /// outbound identity. The reasoning-echo strip does not apply: a
+    /// Responses request has no assistant `reasoning_content` history to
+    /// strip (D13).
+    async fn responses_complete(
+        &self,
+        req: &crate::responses::ResponsesRequest,
+        _raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ResponsesOutput> {
+        let merged = self.merged_rewrite(model_rewrite);
+        let mut chat_req = crate::conversion::responses_to_chat_request(req, &merged)?;
+        chat_req.stream = false;
+        chat_req.stream_options = None;
+        self.inject_provider_routing(&mut chat_req);
+
+        // Same single-step downgrade as the Messages path: a 400 that
+        // blames `response_format` json_schema is retried once as
+        // json_object. The retry reuses the mutated request.
+        let mut format_downgraded = false;
+        loop {
+            let rb = self
+                .http
+                .post(self.chat_url())
+                .bearer_auth(self.api_key.expose_secret())
+                .header("content-type", "application/json")
+                .json(&chat_req);
+            let resp = self
+                .identity
+                .apply_with_session(rb, req.client_session.as_deref())
+                .send()
+                .await?;
+
+            let status = resp.status();
+            let body = resp.text().await?;
+            if !status.is_success() {
+                if status.as_u16() == 400
+                    && !format_downgraded
+                    && has_response_format_error(&body)
+                    && downgrade_response_format(&mut chat_req)
+                {
+                    tracing::info!(
+                        provider = %self.name,
+                        client_model = %req.model,
+                        "downgrading response_format json_schema -> json_object and retrying"
+                    );
+                    format_downgraded = true;
+                    continue;
+                }
+                return Err(ProxyError::Upstream {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+
+            let parsed: Value = serde_json::from_str(&body)?;
+            if looks_like_error_envelope(&parsed) {
+                return Err(ProxyError::Upstream { status: 400, body });
+            }
+            if format_downgraded {
+                tracing::info!(
+                    provider = %self.name,
+                    client_model = %req.model,
+                    "recovered by downgrading response_format json_schema -> json_object after upstream 400"
+                );
+            }
+            let chat: crate::openai::ChatResponse =
+                serde_json::from_value(parsed).map_err(|e| {
+                    // A 200 body that is not a Chat response is an
+                    // upstream contract violation: a 502 (cooldownable,
+                    // falls back), not the 500 an internal parse error
+                    // would produce.
+                    tracing::warn!(
+                        provider = %self.name,
+                        error = %e,
+                        "upstream Chat response failed to parse; treating it as a gateway failure"
+                    );
+                    ProxyError::Upstream {
+                        status: 502,
+                        body: body.clone(),
+                    }
+                })?;
+            let response = crate::conversion::chat_to_responses_response(&chat, &req.model)?;
+            return Ok(crate::providers::ResponsesOutput::Json(
+                serde_json::to_value(response)?,
+            ));
+        }
+    }
+
+    /// Streaming twin of [`Provider::responses_complete`]: Chat SSE from
+    /// the upstream is translated into Responses SSE by
+    /// [`ChatSseToResponses`].
+    ///
+    /// Retry policy mirrors the Messages streaming path: a synchronous
+    /// 400 (which precedes every SSE byte) may be retried once after the
+    /// `response_format` downgrade; nothing is retried once bytes flow.
+    async fn responses_stream(
+        &self,
+        req: &crate::responses::ResponsesRequest,
+        _raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ResponsesOutput> {
+        let merged = self.merged_rewrite(model_rewrite);
+        let mut chat_req = crate::conversion::responses_to_chat_request(req, &merged)?;
+        chat_req.stream = true;
+        // Usage must ride the stream: it is the only source for the
+        // terminal event's usage object (and for /admin/usage).
+        chat_req.stream_options = Some(crate::openai::StreamOptions {
+            include_usage: true,
+            include_obfuscation: None,
+        });
+        self.inject_provider_routing(&mut chat_req);
+
+        let mut attempt: u32 = 0;
+        let mut format_downgraded = false;
+        loop {
+            attempt += 1;
+            let rb = self
+                .http
+                .post(self.chat_url())
+                .bearer_auth(self.api_key.expose_secret())
+                .header("content-type", "application/json")
+                .json(&chat_req);
+            let resp = self
+                .identity
+                .apply_with_session(rb, req.client_session.as_deref())
+                .send()
+                .await?;
+
+            let status = resp.status();
+            if status.is_success() {
+                // A 200 `application/json` body is not a stream (some
+                // backends report an unknown model that way). Laundering
+                // it through the SSE translator would fabricate an empty
+                // successful response; make it an upstream error so the
+                // chain falls back, exactly as the non-streaming twin
+                // does for a 200 error envelope.
+                let resp = crate::providers::reject_json_stream(resp).await?;
+                let stream = ChatSseToResponses::new(resp.bytes_stream(), &req.model)
+                    .with_expose_upstream_details(self.expose_upstream_details);
+                if format_downgraded {
+                    tracing::info!(
+                        provider = %self.name,
+                        client_model = %req.model,
+                        "recovered by downgrading response_format json_schema -> json_object after upstream 400"
+                    );
+                }
+                return Ok(crate::providers::ResponsesOutput::Stream(Box::new(stream)));
+            }
+
+            let text = resp.text().await?;
+            if status.as_u16() == 400
+                && attempt < 2
+                && !format_downgraded
+                && has_response_format_error(&text)
+                && downgrade_response_format(&mut chat_req)
+            {
+                tracing::info!(
+                    provider = %self.name,
+                    client_model = %req.model,
+                    attempt = attempt,
+                    "downgrading response_format json_schema -> json_object and retrying"
+                );
+                format_downgraded = true;
+                continue;
+            }
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+    }
 }
 
 /// Adapter: reads an OpenAI SSE byte stream and emits Anthropic SSE byte stream.
@@ -797,6 +977,218 @@ fn event_name(ev: &StreamEvent) -> &'static str {
     }
 }
 
+/// Interpret one SSE payload as an upstream error.
+///
+/// `looks_like_error_envelope` deliberately requires an object-valued
+/// `error` (it also runs on non-streaming assistant payloads that may
+/// mention the word). In a *stream*, a string `{"error":"..."}` or a
+/// bare `{"type":"error",...}` is unambiguously a failure — letting it
+/// fall through to `ChatChunk` (every field defaults) would absorb it
+/// as an empty chunk and finish with a successful, empty response.
+fn chat_stream_error(v: &Value) -> Option<(String, Option<String>)> {
+    fn text(v: &Value, key: &str) -> Option<String> {
+        v.get(key).and_then(Value::as_str).map(str::to_string)
+    }
+    fn obj_text(err: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+        err.get(key).and_then(Value::as_str).map(str::to_string)
+    }
+    if v.get("type").and_then(Value::as_str) == Some("error") {
+        let inner = v.get("error");
+        let message = inner
+            .and_then(|e| text(e, "message"))
+            .or_else(|| text(v, "message"))
+            .unwrap_or_else(|| "upstream error".to_string());
+        let code = inner
+            .and_then(|e| text(e, "code"))
+            .or_else(|| text(v, "code"));
+        return Some((message, code));
+    }
+    match v.get("error") {
+        Some(Value::Object(err)) => Some((
+            obj_text(err, "message").unwrap_or_else(|| "upstream error".to_string()),
+            obj_text(err, "code"),
+        )),
+        Some(Value::String(s)) if !s.is_empty() => Some((s.clone(), None)),
+        _ => None,
+    }
+}
+
+/// Adapter: reads an OpenAI Chat Completions SSE byte stream and emits a
+/// Responses API SSE byte stream.
+///
+/// The event choreography lives in
+/// [`crate::conversion::ResponsesFromChatTranslator`]; this type owns the
+/// byte framing (lines in, complete SSE frames out) exactly like
+/// [`OpenAiSseToAnthropic`] does for the Anthropic direction.
+///
+/// An upstream `{"error":{...}}` envelope inside a 200 stream becomes a
+/// terminal `response.failed` frame. That frame is `Ok(bytes)`, so the
+/// server-level exposure handling never sees it — the
+/// `expose_upstream_details` switch is therefore applied here, replacing
+/// the message with the generic wording and dropping the upstream code.
+pub struct ChatSseToResponses<S> {
+    inner: S,
+    translator: Option<crate::conversion::ResponsesFromChatTranslator>,
+    pending: BytesMut,
+    finished: bool,
+    output_buffer: VecDeque<Bytes>,
+    expose_upstream_details: bool,
+}
+
+impl<S> ChatSseToResponses<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    pub fn new(inner: S, model: &str) -> Self {
+        Self {
+            inner,
+            translator: Some(crate::conversion::ResponsesFromChatTranslator::new(model)),
+            pending: BytesMut::new(),
+            finished: false,
+            output_buffer: VecDeque::new(),
+            expose_upstream_details: true,
+        }
+    }
+
+    /// Sets `server.expose_upstream_details` (see
+    /// [`OpenAiSseToAnthropic::with_expose_upstream_details`]).
+    pub fn with_expose_upstream_details(mut self, expose: bool) -> Self {
+        self.expose_upstream_details = expose;
+        self
+    }
+
+    fn encode(ev: &crate::responses::ResponsesStreamEvent) -> Bytes {
+        let value = serde_json::to_value(ev).unwrap_or(Value::Null);
+        let name = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        Bytes::from(format!("event: {name}\ndata: {value}\n\n"))
+    }
+
+    fn emit(&mut self, events: Vec<crate::responses::ResponsesStreamEvent>) {
+        for ev in events {
+            self.output_buffer.push_back(Self::encode(&ev));
+        }
+    }
+
+    fn finalize(&mut self) {
+        if let Some(mut t) = self.translator.take() {
+            self.emit(t.finalize());
+        }
+    }
+
+    fn process_lines(&mut self) {
+        loop {
+            let Some(pos) = self.pending.iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let line_bytes = self.pending.split_to(pos);
+            self.pending.advance(1); // consume the '\n'
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim_end_matches('\r');
+            let Some(rest) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = rest.trim();
+            if payload.is_empty() {
+                continue;
+            }
+            if payload == "[DONE]" {
+                self.finalize();
+                self.finished = true;
+                return;
+            }
+            let parsed = match serde_json::from_str::<Value>(payload) {
+                Ok(value) => value,
+                Err(e) => {
+                    tracing::debug!(
+                        "skipping malformed SSE line: {} ({e})",
+                        crate::util::summarize_for_log(payload, "<empty payload>")
+                    );
+                    continue;
+                }
+            };
+            if let Some((message, code)) = chat_stream_error(&parsed) {
+                let (message, code) = if self.expose_upstream_details {
+                    (message, code)
+                } else {
+                    (
+                        crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string(),
+                        None,
+                    )
+                };
+                if let Some(mut t) = self.translator.take() {
+                    self.emit(t.push_error(&message, code.as_deref()));
+                }
+                self.finished = true;
+                return;
+            }
+            match serde_json::from_value::<crate::openai::ChatChunk>(parsed) {
+                Ok(chunk) => {
+                    if let Some(t) = self.translator.as_mut() {
+                        let events = t.push_chunk(&chunk);
+                        self.emit(events);
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "skipping malformed SSE line: {} ({e})",
+                        crate::util::summarize_for_log(payload, "<empty payload>")
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl<S> Stream for ChatSseToResponses<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    type Item = Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(b) = self.output_buffer.pop_front() {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        if self.finished {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    self.pending.extend_from_slice(&chunk);
+                    self.process_lines();
+                    if let Some(b) = self.output_buffer.pop_front() {
+                        return Poll::Ready(Some(Ok(b)));
+                    }
+                    if self.finished {
+                        return Poll::Ready(None);
+                    }
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.finished = true;
+                    return Poll::Ready(Some(Err(ProxyError::Http(e))));
+                }
+                Poll::Ready(None) => {
+                    // EOF without `[DONE]`: close the response so the
+                    // client always receives exactly one terminal event.
+                    self.finalize();
+                    self.finished = true;
+                    if let Some(b) = self.output_buffer.pop_front() {
+                        return Poll::Ready(Some(Ok(b)));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +1218,47 @@ mod tests {
             only: (!only.is_empty()).then(|| only.iter().map(|s| s.to_string()).collect()),
             ..Default::default()
         })
+    }
+
+    /// Drive the Chat→Responses adapter over one in-memory SSE body.
+    async fn adapter_output(body: &'static [u8], expose: bool) -> String {
+        let inner = stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(body))]);
+        let chunks: Vec<Bytes> = ChatSseToResponses::new(inner, "m")
+            .with_expose_upstream_details(expose)
+            .map(|b| b.expect("adapter bytes"))
+            .collect()
+            .await;
+        String::from_utf8(chunks.concat()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_string_error_frame_fails_the_stream() {
+        // `{"error":"..."}` is not an object envelope, but in a stream it
+        // is unambiguously a failure: absorbing it as an empty ChatChunk
+        // would finish with a successful, empty response.
+        let text = adapter_output(
+            b"data: {\"error\":\"quota exceeded\"}\n\ndata: [DONE]\n\n",
+            true,
+        )
+        .await;
+        assert!(text.contains("response.failed"), "{text}");
+        assert!(!text.contains("response.completed"), "{text}");
+        assert!(text.contains("quota exceeded"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_bare_type_error_frame_fails_the_stream_and_respects_expose() {
+        let text = adapter_output(
+            b"data: {\"type\":\"error\",\"message\":\"secret upstream text\"}\n\n",
+            false,
+        )
+        .await;
+        assert!(text.contains("response.failed"), "{text}");
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(
+            text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE),
+            "{text}"
+        );
     }
 
     /// The user-reported upstream 400: OpenAI-style wording on the
@@ -4197,6 +4630,257 @@ mod tests {
             }
             ProviderOutput::Json(v) => panic!("expected Stream, got JSON: {v}"),
         }
+    }
+
+    // ── Client-facing Responses conversion ─────────────────────────
+
+    fn responses_provider(server: &MockServer) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(
+            "p".to_string(),
+            format!("{}/v1/", server.uri()),
+            secret_string("key"),
+            HashMap::new(),
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn typed_responses() -> crate::responses::ResponsesRequest {
+        serde_json::from_value(json!({
+            "model": "claude-model",
+            "instructions": "be brief",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_complete_converts_to_chat_and_back() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(chat_response())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = responses_provider(&server);
+        let out = provider
+            .responses_complete(&typed_responses(), &json!({}), &HashMap::new())
+            .await
+            .unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["messages"][0]["role"], "system");
+        assert_eq!(sent["messages"][0]["content"], "be brief");
+        assert_eq!(sent["messages"][1]["role"], "user");
+        assert_eq!(sent["stream"], false);
+        assert!(
+            sent.get("stream_options").is_none(),
+            "non-streaming requests must not carry stream_options: {sent}"
+        );
+
+        expect_variant!(out, crate::providers::ResponsesOutput::Json(v) => {
+            assert_eq!(v["object"], "response");
+            assert_eq!(v["id"], "resp_chatcmpl-1");
+            assert_eq!(v["model"], "claude-model", "the client's model is echoed");
+            assert_eq!(v["output"][0]["type"], "message");
+            assert_eq!(v["output"][0]["content"][0]["type"], "output_text");
+            assert_eq!(v["output"][0]["content"][0]["text"], "world");
+            assert_eq!(v["usage"]["input_tokens"], 3);
+            assert_eq!(v["usage"]["output_tokens"], 2);
+        });
+    }
+
+    #[tokio::test]
+    async fn responses_complete_treats_a_200_error_envelope_as_an_upstream_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": {"message": "model not found"}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = responses_provider(&server);
+        let err = provider
+            .responses_complete(&typed_responses(), &json!({}), &HashMap::new())
+            .await
+            .err()
+            .expect("a 200 error envelope must become an upstream failure");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+    }
+
+    const CHAT_SSE: &str = "\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"}}]}\n\n\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n\
+data: [DONE]\n\n";
+
+    #[tokio::test]
+    async fn responses_stream_translates_chat_sse_into_responses_sse() {
+        use std::sync::{Arc, Mutex};
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_raw(CHAT_SSE.as_bytes(), "text/event-stream")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = responses_provider(&server);
+        let out = provider
+            .responses_stream(&typed_responses(), &json!({}), &HashMap::new())
+            .await
+            .unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(
+            sent["stream_options"],
+            json!({"include_usage": true}),
+            "usage must ride the stream: it feeds the terminal event"
+        );
+
+        let crate::providers::ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = String::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        assert!(body.contains("event: response.created"), "{body}");
+        assert!(body.contains("event: response.output_text.delta"), "{body}");
+        assert!(body.contains("\"delta\":\"Hel\""), "{body}");
+        assert!(body.contains("\"delta\":\"lo\""), "{body}");
+        assert!(body.contains("event: response.completed"), "{body}");
+        assert!(body.contains("\"input_tokens\":5"), "{body}");
+        assert!(body.contains("\"output_tokens\":2"), "{body}");
+        // Exactly one terminal event.
+        assert_eq!(body.matches("event: response.completed").count(), 1, "{body}");
+    }
+
+    #[tokio::test]
+    async fn responses_stream_synthesizes_a_failed_frame_from_an_inline_error() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let sse = "data: {\"error\":{\"message\":\"upstream exploded\",\"code\":\"server_error\"}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse.as_bytes(), "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let provider = responses_provider(&server);
+        let out = provider
+            .responses_stream(&typed_responses(), &json!({}), &HashMap::new())
+            .await
+            .unwrap();
+        let crate::providers::ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = String::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        assert!(body.contains("event: response.failed"), "{body}");
+        assert!(body.contains("upstream exploded"), "{body}");
+        assert!(body.contains("\"code\":\"server_error\""), "{body}");
+        // The error response is terminal: no completed event after it.
+        assert!(!body.contains("response.completed"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn responses_stream_hides_inline_error_text_when_details_are_hidden() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let sse = "data: {\"error\":{\"message\":\"upstream exploded\",\"code\":\"server_error\"}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse.as_bytes(), "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let mut provider = responses_provider(&server);
+        provider.set_expose_upstream_details(false);
+        let out = provider
+            .responses_stream(&typed_responses(), &json!({}), &HashMap::new())
+            .await
+            .unwrap();
+        let crate::providers::ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = String::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        assert!(!body.contains("upstream exploded"), "{body}");
+        assert!(!body.contains("server_error"), "{body}");
+        assert!(body.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE), "{body}");
+    }
+
+    #[tokio::test]
+    async fn responses_stream_downgrades_response_format_on_a_400() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"response_format": {"type": "json_schema"}})))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                "{\"error\":{\"message\":\"response_format type is unavailable now\"}}",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"response_format": {"type": "json_object"}})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CHAT_SSE.as_bytes(), "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = responses_provider(&server);
+        let req: crate::responses::ResponsesRequest = serde_json::from_value(json!({
+            "model": "claude-model",
+            "input": "hi",
+            "text": {"format": {"type": "json_schema", "name": "x", "schema": {"type": "object"}}}
+        }))
+        .unwrap();
+        let out = provider
+            .responses_stream(&req, &json!({}), &HashMap::new())
+            .await
+            .unwrap();
+        let crate::providers::ResponsesOutput::Stream(mut stream) = out else {
+            panic!("expected a stream");
+        };
+        let _ = stream.next().await;
     }
 }
 

@@ -178,7 +178,15 @@ pub fn responses_to_chat_request(
     // D9: `previous_response_id` points at server-side stored state the
     // Chat upstream does not have. Dropping it silently would change the
     // conversation, so the whole request is not convertible.
-    if req.extra.get("previous_response_id").is_some() {
+    // The spec types the field `string | null`, and clients that
+    // serialize optional fields emit an explicit `null`: that request is
+    // semantically identical to omitting it, so only a real id makes it
+    // unconvertible.
+    if req
+        .extra
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+    {
         return Err(not_convertible(
             "previous_response_id (Chat Completions has no stored-response state)".to_string(),
         ));
@@ -330,8 +338,18 @@ fn convert_known_item(item: &KnownInputItem, messages: &mut Vec<ChatMessage>) ->
             Ok(())
         }
         KnownInputItem::FunctionCallOutput { call_id, output } => {
+            // Chat carries the tool result as a plain string. The array
+            // form flattens when every part is text; an image / file
+            // part has no Chat equivalent, so that request is not
+            // convertible (and the router moves to the next provider).
+            let content = output.to_chat_string().ok_or_else(|| {
+                not_convertible(
+                    "function_call_output.output carries a non-text part (Chat tool messages are text-only)"
+                        .to_string(),
+                )
+            })?;
             messages.push(ChatMessage::Tool {
-                content: output.clone(),
+                content,
                 tool_call_id: call_id.clone(),
             });
             Ok(())
@@ -523,6 +541,46 @@ mod tests {
             ProxyError::RequestNotConvertible { detail } => detail,
             other => panic!("expected RequestNotConvertible, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_null_previous_response_id_is_treated_as_absent() {
+        // `previous_response_id` is `string | null`; a client that
+        // serializes optional fields emits `null`, which is semantically
+        // the same as omitting the field.
+        let v = wire(json!({
+            "model": "m",
+            "input": "hi",
+            "previous_response_id": null
+        }));
+        assert_eq!(v["messages"], json!([{"role": "user", "content": "hi"}]));
+    }
+
+    #[test]
+    fn an_array_tool_output_becomes_a_tool_message() {
+        let v = wire(json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1",
+                 "output": [{"type": "input_text", "text": "a"},
+                            {"type": "input_text", "text": "b"}]}
+            ]
+        }));
+        assert_eq!(
+            v["messages"][1],
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a\nb"})
+        );
+    }
+
+    #[test]
+    fn a_non_text_tool_output_is_not_convertible() {
+        let err = convert_err(json!({
+            "model": "m",
+            "input": [{"type": "function_call_output", "call_id": "c1",
+                       "output": [{"type": "input_image", "image_url": "x"}]}]
+        }));
+        assert!(assert_not_convertible(err).contains("non-text"));
     }
 
     #[test]

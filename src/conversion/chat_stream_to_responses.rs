@@ -76,6 +76,10 @@ struct OpenFunctionCall {
     item_id: String,
     output_index: u32,
     call_id: String,
+    /// The id was synthesized because the first delta carried none; a
+    /// later delta that supplies the real id replaces it (keeping the
+    /// terminal item consistent with what the upstream issued).
+    call_id_synthesized: bool,
     name: String,
     /// Accumulated JSON argument text.
     arguments: String,
@@ -100,12 +104,31 @@ pub struct ResponsesFromChatTranslator {
     next_output_index: u32,
     /// Counter for `fc_<chat_id>_<k>` item ids.
     next_function_call: u32,
+    /// Counters for the reasoning / message item ids. A stream may close
+    /// and reopen either item (a tool call in the middle, late reasoning
+    /// after text), and output item ids must stay unique across the
+    /// response — the first segment keeps the plain id, later ones get a
+    /// suffix.
+    reasoning_segments: u32,
+    message_segments: u32,
     reasoning: Option<OpenReasoning>,
     message: Option<OpenMessage>,
     calls: Vec<OpenFunctionCall>,
-    /// Items already closed, in emission order — the terminal response's
-    /// `output` array.
-    done: Vec<OutputItem>,
+    /// Items already closed, keyed by their `output_index` — the
+    /// terminal response's `output` array is sorted by it, because a
+    /// stream can close a reopened prose item after a still-open tool
+    /// call and emission order alone would disagree with the indices.
+    done: Vec<(u32, OutputItem)>,
+}
+
+/// `prefix_<chat_id>` for the first segment, `prefix_<chat_id>_<n>` for
+/// every later one — ids must be unique within a response.
+fn segment_id(prefix: &str, chat_id: &str, segment: u32) -> String {
+    if segment <= 1 {
+        format!("{prefix}_{chat_id}")
+    } else {
+        format!("{prefix}_{chat_id}_{segment}")
+    }
 }
 
 impl ResponsesFromChatTranslator {
@@ -125,6 +148,8 @@ impl ResponsesFromChatTranslator {
             finish_reason: None,
             next_output_index: 0,
             next_function_call: 0,
+            reasoning_segments: 0,
+            message_segments: 0,
             reasoning: None,
             message: None,
             calls: Vec::new(),
@@ -189,7 +214,8 @@ impl ResponsesFromChatTranslator {
         }
 
         let (status, incomplete) = terminal_status(self.finish_reason.as_deref());
-        let response = Box::new(self.snapshot(&status, self.done.clone(), incomplete));
+        let output = self.done_items();
+        let response = Box::new(self.snapshot(&status, output, incomplete));
         self.finalized = true;
         if status == "incomplete" {
             out.push(ResponsesStreamEvent::ResponseIncomplete {
@@ -220,13 +246,17 @@ impl ResponsesFromChatTranslator {
             out.extend(self.start(None, 0));
         }
         self.saw_error = true;
-        let mut response = self.snapshot("failed", self.done.clone(), None);
-        response.extra = json!({
-            "error": {
-                "code": code,
-                "message": message,
-            }
+        let output = self.done_items();
+        let mut response = self.snapshot("failed", output, None);
+        // `snapshot` filled the spec-required defaults; the error object
+        // is added *beside* them, not instead of them (a strict SDK
+        // decodes `Response` on the failure event too).
+        let mut extra = response.extra;
+        extra["error"] = json!({
+            "code": code,
+            "message": message,
         });
+        response.extra = extra;
         self.finalized = true;
         out.push(ResponsesStreamEvent::ResponseFailed {
             response: Box::new(response),
@@ -280,6 +310,8 @@ impl ResponsesFromChatTranslator {
         output: Vec<OutputItem>,
         incomplete_details: Option<IncompleteDetails>,
     ) -> ResponsesResponse {
+        let extra =
+            crate::conversion::chat_to_responses::required_null_defaults(incomplete_details.as_ref());
         ResponsesResponse {
             id: self.response_id.clone(),
             object: "response".to_string(),
@@ -289,8 +321,15 @@ impl ResponsesFromChatTranslator {
             output,
             incomplete_details,
             usage: self.usage.clone(),
-            extra: json!({}),
+            extra,
         }
+    }
+
+    /// Closed items sorted by `output_index`.
+    fn done_items(&self) -> Vec<OutputItem> {
+        let mut items = self.done.clone();
+        items.sort_by_key(|(index, _)| *index);
+        items.into_iter().map(|(_, item)| item).collect()
     }
 
     fn push_delta(
@@ -327,7 +366,8 @@ impl ResponsesFromChatTranslator {
         out.extend(self.close_message());
         if self.reasoning.is_none() {
             let output_index = self.alloc_output_index();
-            let item_id = format!("rsn_{}", self.chat_id);
+            self.reasoning_segments += 1;
+            let item_id = segment_id("rsn", &self.chat_id, self.reasoning_segments);
             out.push(ResponsesStreamEvent::ResponseOutputItemAdded {
                 output_index,
                 item: OutputItem::Reasoning {
@@ -376,7 +416,8 @@ impl ResponsesFromChatTranslator {
         let mut out = Vec::new();
         if self.message.is_none() {
             let output_index = self.alloc_output_index();
-            let item_id = format!("msg_{}", self.chat_id);
+            self.message_segments += 1;
+            let item_id = segment_id("msg", &self.chat_id, self.message_segments);
             out.push(ResponsesStreamEvent::ResponseOutputItemAdded {
                 output_index,
                 item: OutputItem::Message {
@@ -546,6 +587,34 @@ impl ResponsesFromChatTranslator {
             .position(|c| c.chat_index == tc.index)
         {
             let call = &mut self.calls[pos];
+            // Some upstreams send the id in the first delta and the
+            // function name in a later one. The item was already
+            // announced (with the name we had, possibly empty), so the
+            // late name has to be captured for the terminal
+            // `output_item.done` / `response.completed` objects.
+            // `name` is a delta channel in the spec (fragments append),
+            // but some backends repeat the whole name on later deltas.
+            // Both shapes are handled: a repeated prefix is ignored, a
+            // longer whole name replaces, anything else appends.
+            if let Some(name) = tc.function.as_ref().and_then(|f| f.name.as_deref()) {
+                if !name.is_empty() {
+                    if call.name.is_empty() || name.starts_with(call.name.as_str()) {
+                        call.name = name.to_string();
+                    } else if !call.name.starts_with(name) {
+                        call.name.push_str(name);
+                    }
+                }
+            }
+            // Same for the call id: if the first delta lacked it we
+            // synthesized one. A real id arriving later must replace the
+            // placeholder, or the client echoes an id the upstream never
+            // issued.
+            if call.call_id_synthesized {
+                if let Some(id) = tc.id.as_deref().filter(|s| !s.is_empty()) {
+                    call.call_id = id.to_string();
+                    call.call_id_synthesized = false;
+                }
+            }
             call.arguments.push_str(&fragment);
             if fragment.is_empty() {
                 return Vec::new();
@@ -566,6 +635,7 @@ impl ResponsesFromChatTranslator {
         let output_index = self.alloc_output_index();
         let item_id = format!("fc_{}_{}", self.chat_id, self.next_function_call);
         self.next_function_call += 1;
+        let call_id_synthesized = tc.id.is_none();
         let call_id = tc
             .id
             .clone()
@@ -599,6 +669,7 @@ impl ResponsesFromChatTranslator {
             item_id,
             output_index,
             call_id,
+            call_id_synthesized,
             name,
             arguments: fragment,
         });
@@ -640,7 +711,7 @@ impl ResponsesFromChatTranslator {
             item: item.clone(),
             sequence_number: self.seq(),
         });
-        self.done.push(item);
+        self.done.push((reasoning.output_index, item));
         out
     }
 
@@ -661,7 +732,7 @@ impl ResponsesFromChatTranslator {
             item: item.clone(),
             sequence_number: self.seq(),
         });
-        self.done.push(item);
+        self.done.push((message.output_index, item));
         out
     }
 
@@ -686,7 +757,7 @@ impl ResponsesFromChatTranslator {
                 sequence_number: self.seq(),
             },
         ];
-        self.done.push(item);
+        self.done.push((call.output_index, item));
         out
     }
 }
@@ -738,6 +809,180 @@ mod tests {
             .iter()
             .map(|e| serde_json::to_value(e).unwrap()["sequence_number"].as_u64().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_function_name_arriving_late_reaches_the_terminal_item() {
+        // Some upstreams send the id first and the function name in a
+        // later delta. The item-added event cannot be revised, but the
+        // terminal item must carry the name or the client cannot
+        // dispatch the call.
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let mut events = t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0, "id": "call_1",
+                                   "function": {"arguments": ""}}]}),
+            None,
+        ));
+        events.extend(t.push_chunk(
+            &chunk_of(
+                json!({"tool_calls": [{"index": 0,
+                                       "function": {"name": "lookup", "arguments": ""}}]}),
+                None,
+            ),
+        ));
+        events.extend(t.push_chunk(
+            &chunk_of(
+                json!({"tool_calls": [{"index": 0,
+                                       "function": {"arguments": "{\"q\":1}"}}]}),
+                None,
+            ),
+        ));
+        events.extend(t.push_chunk(&chunk_of(json!({}), Some("tool_calls"))));
+        events.extend(t.finalize());
+
+        let done = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .find(|v| v["type"] == "response.output_item.done")
+            .expect("a tool call item is closed");
+        assert_eq!(done["item"]["name"], "lookup");
+        assert_eq!(done["item"]["arguments"], "{\"q\":1}");
+        assert_eq!(done["item"]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn a_function_name_split_across_deltas_is_accumulated() {
+        // `function.name` is a delta channel: "get_" + "weather" must
+        // reach the terminal item as "get_weather", not be truncated at
+        // the first non-empty fragment.
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let mut events = t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0, "id": "call_1",
+                                   "function": {"name": "get_", "arguments": ""}}]}),
+            None,
+        ));
+        events.extend(t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0, "function": {"name": "weather"}}]}),
+            None,
+        )));
+        events.extend(t.finalize());
+
+        let done = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .find(|v| v["type"] == "response.output_item.done")
+            .expect("a tool call item is closed");
+        assert_eq!(done["item"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn a_late_call_id_replaces_the_synthesized_one() {
+        // The first delta carries no id, so one is synthesized and
+        // announced. A real id arriving later must replace it on the
+        // terminal item — otherwise the client echoes an id the
+        // upstream never issued.
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let mut events = t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0,
+                                   "function": {"name": "f", "arguments": ""}}]}),
+            None,
+        ));
+        events.extend(t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0, "id": "call_real"}]}),
+            None,
+        )));
+        events.extend(t.finalize());
+
+        let done = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .find(|v| v["type"] == "response.output_item.done")
+            .expect("a tool call item is closed");
+        assert_eq!(done["item"]["call_id"], "call_real");
+    }
+
+    #[test]
+    fn output_is_sorted_by_output_index_when_prose_reopens_after_a_call() {
+        // text (index 0) → tool call (1) → more text (2). Finalize
+        // closes the live message before the still-open call, so the
+        // emission order is 0, 2, 1 — `response.output` must still be
+        // ordered by the indices it advertises.
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let mut events = t.push_chunk(&chunk_of(json!({"content": "a"}), None));
+        events.extend(t.push_chunk(&chunk_of(
+            json!({"tool_calls": [{"index": 0, "id": "call_1",
+                                   "function": {"name": "f", "arguments": "{}"}}]}),
+            None,
+        )));
+        events.extend(t.push_chunk(&chunk_of(json!({"content": "b"}), None)));
+        events.extend(t.finalize());
+
+        let terminal = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .find(|v| v["type"] == "response.completed")
+            .expect("completed");
+        let output = terminal["response"]["output"].as_array().unwrap();
+        let kinds: Vec<&str> = output
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["message", "function_call", "message"]);
+        assert_eq!(output[0]["id"], "msg_chatcmpl-1");
+        assert_eq!(output[2]["id"], "msg_chatcmpl-1_2");
+    }
+
+    #[test]
+    fn a_failed_terminal_event_keeps_the_required_response_fields() {
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let _ = t.push_chunk(&chunk_of(json!({"content": "x"}), None));
+        let events = t.push_error("boom", None);
+        let failed = serde_json::to_value(events.last().unwrap()).unwrap();
+        for key in [
+            "error",
+            "incomplete_details",
+            "instructions",
+            "tools",
+            "parallel_tool_calls",
+            "metadata",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "access_programs",
+        ] {
+            assert!(
+                failed["response"].get(key).is_some(),
+                "missing required field {key}: {failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn reopened_segments_get_unique_item_ids() {
+        // reasoning → text → late reasoning reopens the reasoning item.
+        // Output item ids must stay unique across the whole response.
+        let mut t = ResponsesFromChatTranslator::new("client-model");
+        let mut events = t.push_chunk(&chunk_of(json!({"reasoning_content": "a"}), None));
+        events.extend(t.push_chunk(&chunk_of(json!({"content": "b"}), None)));
+        events.extend(t.push_chunk(&chunk_of(json!({"reasoning_content": "c"}), None)));
+        events.extend(t.finalize());
+
+        let added: Vec<Value> = events
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .filter(|v| v["type"] == "response.output_item.added")
+            .collect();
+        let ids: Vec<&str> = added
+            .iter()
+            .map(|v| v["item"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3, "two reasoning segments and one message: {ids:?}");
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "duplicate item ids: {ids:?}");
+        assert_eq!(ids[0], "rsn_chatcmpl-1");
+        assert_eq!(ids[2], "rsn_chatcmpl-1_2");
     }
 
     #[test]
