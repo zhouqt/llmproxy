@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -2706,4 +2706,251 @@ async fn output_config_propagation_through_router() {
     let resp_body_json: Value = serde_json::from_slice(&resp_body).unwrap();
     assert_eq!(resp_body_json["type"], "message");
     assert_eq!(resp_body_json["content"][0]["text"], "structured answer");
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// Client-facing `/v1/responses` routing — real provider implementations
+// against real HTTP, exercising the cross-protocol chain.
+//
+// The point of these tests is the *skip* semantics: an Anthropic-only
+// provider is healthy but speaks another dialect, so the chain must move
+// past it without a cooldown and without spending retry budget, while a
+// provider that converts (OpenAI Chat Completions) serves the request.
+// ────────────────────────────────────────────────────────────────────────
+
+fn responses_req(model: &str) -> (llmproxy::responses::ResponsesRequest, Value) {
+    let raw = json!({"model": model, "input": "hello"});
+    let typed = serde_json::from_value(raw.clone()).unwrap();
+    (typed, raw)
+}
+
+/// Build a router whose chain is `chain` (in order), backed by real
+/// providers: every name starting with `ant` is a real
+/// `AnthropicProvider` (which speaks no Responses), the name `compat` is
+/// a real `OpenAiCompatProvider` pointed at `server`.
+fn responses_chain_router(
+    chain: &[&str],
+    server: &MockServer,
+    cooldown: CooldownCache,
+) -> Router {
+    let yaml = format!(
+        r#"
+server:
+  listen: "127.0.0.1:0"
+providers:
+  - name: ant
+    type: anthropic
+    api_key: k
+    api_base: "http://127.0.0.1:1"
+  - name: ant2
+    type: anthropic
+    api_key: k
+    api_base: "http://127.0.0.1:1"
+  - name: compat
+    type: openai_compat
+    api_key: k
+    api_base: "{}"
+models:
+  - name: claude-test
+    primary: "{}"
+    fallback_chain: [{}]
+    max_retries_per_provider: 1
+    max_retries_total: 2
+"#,
+        server.uri(),
+        chain[0],
+        chain[1..]
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let cfg = Arc::new(Config::parse(&yaml).expect("test config parses"));
+
+    let http = reqwest::Client::new();
+    let mut providers: HashMap<String, SharedProvider> = HashMap::new();
+    for name in chain {
+        if *name == "compat" {
+            providers.insert(
+                name.to_string(),
+                Arc::new(
+                    llmproxy::providers::openai_compat::OpenAiCompatProvider::new(
+                        name.to_string(),
+                        server.uri(),
+                        secret_string("k"),
+                        HashMap::new(),
+                        None,
+                        false,
+                        http.clone(),
+                    )
+                    .unwrap(),
+                ),
+            );
+        } else {
+            providers.insert(
+                name.to_string(),
+                Arc::new(
+                    llmproxy::providers::anthropic::AnthropicProvider::new(
+                        name.to_string(),
+                        secret_string("k"),
+                        "http://127.0.0.1:1".to_string(),
+                        HashMap::new(),
+                        None,
+                        llmproxy::config::ThinkingWhenAbsent::default(),
+                        http.clone(),
+                    )
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+    Router::new(cfg, providers, cooldown)
+}
+
+fn chat_completion_body() -> Value {
+    json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "upstream-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "hi there"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+    })
+}
+
+#[tokio::test]
+async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let router = responses_chain_router(&["ant", "compat"], &server, CooldownCache::new());
+    let model_cfg = router.find_model("claude-test").unwrap();
+    let (req, raw) = responses_req("claude-test");
+
+    let (out, attempts, served_by) = router
+        .responses_complete(model_cfg, &req, &raw)
+        .await
+        .expect("the compat provider must serve the request");
+    assert_eq!(served_by.as_deref(), Some("compat"));
+
+    // The skip is recorded as a local skip with the protocol reason, in
+    // front of the provider that served.
+    assert_eq!(attempts.len(), 1, "got {attempts:?}");
+    assert_eq!(attempts[0].provider(), "ant");
+    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+    assert!(
+        !attempts[0].is_upstream_failure(),
+        "a protocol skip is not an upstream failure"
+    );
+
+    let llmproxy::providers::ResponsesOutput::Json(body) = out else {
+        panic!("expected a JSON Responses body");
+    };
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hi there");
+}
+
+#[tokio::test]
+async fn responses_chain_with_every_provider_on_another_protocol_is_a_400() {
+    let server = MockServer::start().await;
+    // The compat provider must never be reached on this chain.
+    let router = responses_chain_router(&["ant", "ant2"], &server, CooldownCache::new());
+    let model_cfg = router.find_model("claude-test").unwrap();
+    let (req, raw) = responses_req("claude-test");
+
+    let err = match router.responses_complete(model_cfg, &req, &raw).await {
+        Ok(_) => panic!("no provider speaks Responses"),
+        Err(e) => e,
+    };
+    let ProxyError::RouterBadRequest { message, attempts } = &err else {
+        panic!("expected RouterBadRequest, got {err:?}");
+    };
+    assert!(message.contains("ant: protocol_skip"), "got {message}");
+    assert!(message.contains("ant2: protocol_skip"), "got {message}");
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|s| !s.is_upstream_failure()));
+}
+
+#[tokio::test]
+async fn responses_chain_records_cooldown_and_protocol_skip_side_by_side() {
+    let server = MockServer::start().await;
+    let cooldown = CooldownCache::new();
+    cooldown
+        .mark_cooldown("compat", Duration::from_secs(60), 429, "rate limited")
+        .await;
+    let router = responses_chain_router(&["ant", "compat"], &server, cooldown);
+    let model_cfg = router.find_model("claude-test").unwrap();
+    let (req, raw) = responses_req("claude-test");
+
+    let err = match router.responses_complete(model_cfg, &req, &raw).await {
+        Ok(_) => panic!("every provider is unusable"),
+        Err(e) => e,
+    };
+    let ProxyError::AllProvidersCoolingDown { attempts, .. } = &err else {
+        panic!("expected AllProvidersCoolingDown, got {err:?}");
+    };
+    assert_eq!(attempts.len(), 2, "got {attempts:?}");
+    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+    assert_eq!(attempts[1].render(), "compat:cooldown");
+}
+
+#[tokio::test]
+async fn responses_stream_falls_back_across_protocols() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+        "\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let router = responses_chain_router(&["ant", "compat"], &server, CooldownCache::new());
+    let model_cfg = router.find_model("claude-test").unwrap();
+    let (mut req, raw) = responses_req("claude-test");
+    req.stream = true;
+
+    let (served_by, out, attempts) = router
+        .responses_stream(model_cfg, &req, &raw)
+        .await
+        .expect("the compat provider must serve the stream");
+    assert_eq!(served_by.name(), "compat");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+
+    let llmproxy::providers::ResponsesOutput::Stream(stream) = out else {
+        panic!("expected a Responses stream");
+    };
+    let bytes: Vec<u8> = stream
+        .fold(Vec::new(), |mut acc, item| async move {
+            acc.extend_from_slice(&item.unwrap());
+            acc
+        })
+        .await;
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("event: response.created"), "got {text}");
+    assert!(text.contains("event: response.completed"), "got {text}");
+    assert!(text.contains("\"text\":\"hi\""), "got {text}");
 }
