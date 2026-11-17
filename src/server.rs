@@ -360,7 +360,15 @@ async fn responses_handler(
     let client_session = crate::extractor::client_session_of(&headers);
     responses_inner(&state, raw, client_session)
         .await
-        .map_err(|e| OpenAiError::new(e, state.expose_upstream_details))
+        .map_err(|e| {
+            // `OpenAiError` does the sanitization itself when
+            // `expose=false` (generic wording for the variants that
+            // carry upstream text, no topology header), so the
+            // Anthropic-shaped `without_upstream_details` — which also
+            // rewrites an `Internal` 500 into an `UpstreamText` 502 —
+            // must not run here (plan D5).
+            OpenAiError::new(e, state.expose_upstream_details)
+        })
 }
 
 /// Serve one `/v1/responses` request.
@@ -421,7 +429,7 @@ async fn responses_inner(
     );
 
     if req.stream {
-        let (provider, output, attempts) = match state
+        let (provider, output, attempts, ticket) = match state
             .router
             .responses_stream(&model_cfg, &req, &raw)
             .await
@@ -457,10 +465,14 @@ async fn responses_inner(
             start,
             state.usage.clone(),
             state.expose_upstream_details,
+            ticket,
         );
     }
 
-    let (output, attempts, served_by) =
+    // The router has already settled the rate-limit ticket for a JSON
+    // answer (it saw the upstream's usage block); dropping it here
+    // releases the concurrency slot.
+    let (output, attempts, served_by, _ticket) =
         match state.router.responses_complete(&model_cfg, &req, &raw).await {
             Ok(t) => t,
             Err(e) => {
@@ -1489,9 +1501,13 @@ fn responses_stream_response(
     start: StartedAt,
     stats: UsageStats,
     expose_upstream_details: bool,
+    ticket: Option<RateTicket>,
 ) -> Result<Response> {
     let failed_providers = filter_failed_providers_for(&attempts, provider_name);
     let ResponsesOutput::Stream(stream) = output else {
+        if let Some(t) = ticket {
+            t.settle(crate::router::Router::extract_responses_usage_total(&output));
+        }
         log_streaming_aborted(
             model,
             provider_name,
@@ -1537,6 +1553,7 @@ fn responses_stream_response(
         stats,
         failed_providers,
         expose_upstream_details,
+        ticket,
     ));
 
     let mut resp = Response::new(body);
@@ -1569,9 +1586,14 @@ struct ResponsesMappedStream {
     scanner: Option<ResponsesUsageScanner>,
     errored: bool,
     expose_upstream_details: bool,
+    /// Rate-limit ticket from the router's pacing gate. Settled with the
+    /// terminal event's usage; the concurrency permit returns when this
+    /// struct drops (including a client disconnect).
+    ticket: Option<RateTicket>,
 }
 
 impl ResponsesMappedStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         provider: &str,
         model: &str,
@@ -1580,6 +1602,7 @@ impl ResponsesMappedStream {
         stats: UsageStats,
         failed_providers: Vec<String>,
         expose_upstream_details: bool,
+        ticket: Option<RateTicket>,
     ) -> Self {
         Self {
             provider: provider.to_string(),
@@ -1592,6 +1615,7 @@ impl ResponsesMappedStream {
             scanner: Some(ResponsesUsageScanner::new()),
             errored: false,
             expose_upstream_details,
+            ticket,
         }
     }
 
@@ -1608,6 +1632,12 @@ impl ResponsesMappedStream {
         let provider = std::mem::take(&mut self.provider);
         let model = std::mem::take(&mut self.model);
         let was_errored = self.errored || saw_error;
+        // Replace the pre-charged window estimate with the terminal
+        // event's usage. A silent stream reports 0, which keeps the
+        // estimate charged (the conservative direction).
+        if let Some(t) = self.ticket.take() {
+            t.settle(total_tokens);
+        }
         let record = UsageRecord {
             started_at: self.start.started_at(),
             ended_at,
@@ -1667,6 +1697,27 @@ impl Stream for ResponsesMappedStream {
                 Poll::Ready(Some(Ok(b)))
             }
             Poll::Ready(Some(Err(e))) => {
+                // The upstream already delivered a terminal event to the
+                // client. A transport error after it (reset, timeout) is
+                // not a new failure: synthesizing an `event: error` here
+                // would give the client two terminal frames and record
+                // an otherwise successful response as errored. End
+                // cleanly instead.
+                if self
+                    .scanner
+                    .as_ref()
+                    .is_some_and(ResponsesUsageScanner::saw_terminal)
+                {
+                    tracing::debug!(
+                        provider = %self.provider,
+                        model = %self.model,
+                        error = %crate::util::summarize_for_log(&e.to_string(), "<empty error message>"),
+                        "transport error after the terminal event; ending the stream"
+                    );
+                    self.done = true;
+                    self.finalize_and_record();
+                    return Poll::Ready(None);
+                }
                 let status = e.status_code().as_u16();
                 let detail =
                     crate::util::summarize_for_log(&e.to_string(), "<empty error message>");

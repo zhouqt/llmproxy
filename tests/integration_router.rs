@@ -2836,7 +2836,7 @@ async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
     let model_cfg = router.find_model("claude-test").unwrap();
     let (req, raw) = responses_req("claude-test");
 
-    let (out, attempts, served_by) = router
+    let (out, attempts, served_by, _ticket) = router
         .responses_complete(model_cfg, &req, &raw)
         .await
         .expect("the compat provider must serve the request");
@@ -2874,8 +2874,8 @@ async fn responses_chain_with_every_provider_on_another_protocol_is_a_400() {
     let ProxyError::RouterBadRequest { message, attempts } = &err else {
         panic!("expected RouterBadRequest, got {err:?}");
     };
-    assert!(message.contains("ant: protocol_skip"), "got {message}");
-    assert!(message.contains("ant2: protocol_skip"), "got {message}");
+    assert!(message.contains("ant:protocol_skip"), "got {message}");
+    assert!(message.contains("ant2:protocol_skip"), "got {message}");
     assert_eq!(attempts.len(), 2);
     assert!(attempts.iter().all(|s| !s.is_upstream_failure()));
 }
@@ -2932,7 +2932,7 @@ async fn responses_stream_falls_back_across_protocols() {
     let (mut req, raw) = responses_req("claude-test");
     req.stream = true;
 
-    let (served_by, out, attempts) = router
+    let (served_by, out, attempts, _ticket) = router
         .responses_stream(model_cfg, &req, &raw)
         .await
         .expect("the compat provider must serve the stream");
