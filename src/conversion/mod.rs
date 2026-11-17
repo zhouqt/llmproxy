@@ -1,4 +1,5 @@
 pub mod cache_hint;
+pub mod chat_stream_to_responses;
 pub mod chat_to_responses;
 pub mod request;
 pub mod response;
@@ -9,6 +10,7 @@ pub mod stream;
 pub mod util;
 
 pub use cache_hint::{derive_cache_hints, CacheHints};
+pub use chat_stream_to_responses::ResponsesFromChatTranslator;
 pub use chat_to_responses::chat_to_responses_response;
 pub use request::anthropic_to_openai_request;
 pub use response::openai_to_anthropic_response;
