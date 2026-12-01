@@ -267,6 +267,28 @@ impl StreamUsage {
         }
     }
 
+    /// Lift from a Responses API `usage` block (`response.completed` /
+    /// `response.incomplete` terminal events, or a non-streaming body).
+    ///
+    /// Responses spells the cache counters differently: there is no
+    /// `cache_creation` line item, and the read/reasoning counts live
+    /// inside `*_tokens_details`. Those details are optional on the
+    /// wire, so an absent block yields `None` rather than a fabricated
+    /// zero.
+    pub fn from_responses_usage(u: &crate::responses::ResponsesUsage) -> Self {
+        Self {
+            input_tokens: Some(u.input_tokens),
+            output_tokens: Some(u.output_tokens),
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: u.input_tokens_details.as_ref().map(|d| d.cached_tokens),
+            thinking_tokens: u
+                .output_tokens_details
+                .as_ref()
+                .map(|d| d.reasoning_tokens),
+            server_tool_use: None,
+        }
+    }
+
     /// Merge `message_start` + `message_delta` payloads into a single
     /// `StreamUsage`. The merge rule:
     ///
@@ -942,44 +964,50 @@ pub const MAX_LIMIT: usize = 10_000;
 ///   record.
 #[derive(Debug, Default)]
 pub struct UsageScanner {
+    /// Byte framing is shared with [`ResponsesUsageScanner`]: both
+    /// consume SSE, they differ only in what they lift out of an event.
+    framer: SseFramer,
+    /// Split off into its own field so `process_event` can take a
+    /// mutable borrow of `state` while the framer holds the carry
+    /// buffer. This is the linchpin that lets us avoid the per-event
+    /// `to_vec()` that review #2 flagged.
+    state: ScannerState,
+}
+
+/// Bounded SSE byte framer shared by [`UsageScanner`] and
+/// [`ResponsesUsageScanner`].
+///
+/// Buffers bytes across `observe()` calls and hands every complete
+/// event block (terminated by a blank line) to a callback.
+///
+/// Review #2: the previous design used `self.carry.drain(..end)`
+/// after every event — O(M²) byte moves (drain memmoves the
+/// entire trailing slice, then the next drain memmoves again).
+/// The slice also got `to_vec()`'d into a fresh heap allocation
+/// per event (one malloc + one copy per SSE block). Under chatty
+/// streams (text deltas + pings in ~4-16 KiB reqwest chunks
+/// containing many events) this dominated the request-path CPU.
+///
+/// The current design uses a `carry_start` cursor: events are
+/// sliced zero-copy via `&self.carry[start..end]`, and the
+/// front of the buffer is only `drain(..cursor)`'d when the
+/// cursor crosses a 4 KiB threshold (or on overflow).
+#[derive(Debug, Default)]
+struct SseFramer {
     /// Bytes carried over from the previous `observe()` call that
     /// did not yet form a complete event (no terminating blank line).
     /// Bounded: if `observe()` is called with > 1 MiB of leftover
     /// bytes we discard them with a single warn to avoid letting one
     /// misbehaving upstream blow the request-path heap.
-    ///
-    /// Review #2: the previous design used `self.carry.drain(..end)`
-    /// after every event — O(M²) byte moves (drain memmoves the
-    /// entire trailing slice, then the next drain memmoves again).
-    /// The slice also got `to_vec()`'d into a fresh heap allocation
-    /// per event (one malloc + one copy per SSE block). Under chatty
-    /// streams (text deltas + pings in ~4-16 KiB reqwest chunks
-    /// containing many events) this dominated the request-path CPU.
-    ///
-    /// The current design uses a `carry_start` cursor: events are
-    /// sliced zero-copy via `&self.carry[start..end]`, and the
-    /// front of the buffer is only `drain(..cursor)`'d when the
-    /// cursor crosses a 4 KiB threshold (or on overflow). Per-event
-    /// `to_vec()` is gone — `process_event` reads from the carry
-    /// slice directly because the scanner state and the carry live
-    /// in disjoint fields (no borrow conflict).
     carry: Vec<u8>,
     /// Offset of the first *unprocessed* byte in `carry`. Range
     /// `[0, carry.len()]`. We slice as `&carry[cursor..]` so events
     /// span `[cursor, end)` without copying.
     carry_start: usize,
-    /// Split off into its own field so `process_event` can take a
-    /// mutable borrow of `state` while `observe` holds an immutable
-    /// borrow of `carry[range]`. This is the linchpin that lets us
-    /// avoid the per-event `to_vec()` that review #2 flagged.
-    state: ScannerState,
 }
 
 #[derive(Debug, Default)]
 struct ScannerState {
-    /// Last `event:` name we observed, applied to the next `data:`
-    /// line per the SSE spec.
-    last_event: String,
     /// Latest message_start payload observed.
     start: Option<MessageDeltaUsage>,
     /// Latest message_delta payload observed. Each `message_delta`
@@ -1021,14 +1049,10 @@ fn maybe_drain_carry(carry: &mut Vec<u8>, carry_start: &mut usize) {
     }
 }
 
-impl UsageScanner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl SseFramer {
     /// Feed the next chunk of SSE bytes. Splits events on `\n\n`
-    /// (or `\r\n\r\n`), processes each completed event, and stashes
-    /// the trailing partial event for the next call.
+    /// (or `\r\n\r\n`), hands each completed event to `on_event`, and
+    /// stashes the trailing partial event for the next call.
     ///
     /// Review #2 — hot-path discipline:
     /// 1. Slice events zero-copy from `&self.carry[start..end]` —
@@ -1037,7 +1061,7 @@ impl UsageScanner {
     ///    consumed bytes (the `CARRY_DRAIN_THRESHOLD` watermark),
     ///    so the cumulative cost is O(M) over M consumed bytes,
     ///    not O(M²) like the previous per-event drain.
-    pub fn observe(&mut self, bytes: &Bytes) {
+    fn observe(&mut self, bytes: &Bytes, mut on_event: impl FnMut(&[u8])) {
         if bytes.is_empty() {
             return;
         }
@@ -1082,24 +1106,14 @@ impl UsageScanner {
         // (handles both LF-LF and CRLF-CRLF correctly), so we
         // advance the cursor to that index without arithmetic on
         // the buffer itself. The slice `&carry[start..end]` is
-        // zero-copy; `process_event` reads from `&self.carry[range]`
-        // while holding `&mut self.state` for the scanner fields.
-        // The split into `carry` + `state` is what makes this
-        // borrow-checker-legal.
+        // zero-copy.
         loop {
             let Some(end) = find_event_boundary(&self.carry[self.carry_start..]) else {
                 break;
             };
             let event_end = self.carry_start + end;
-            // `process_event` takes `&mut self.state` (not `&mut self`)
-            // precisely so that the immutable borrow on `self.carry`
-            // here can coexist with the mutable borrow on the
-            // separate `state` field. The split into `carry` + `state`
-            // is what makes this borrow-checker-legal — at the
-            // field level the borrows are independent, even though
-            // `self` is whole.
             let event = &self.carry[self.carry_start..event_end];
-            UsageScanner::process_event(&mut self.state, event);
+            on_event(event);
             self.carry_start = event_end;
         }
         // After draining events, reclaim the now-prefix region if it
@@ -1107,118 +1121,111 @@ impl UsageScanner {
         // consumed bytes rather than O(M²) per-event.
         maybe_drain_carry(&mut self.carry, &mut self.carry_start);
     }
+}
 
-    fn process_event<'a>(state: &mut ScannerState, event: &'a [u8]) {
-        // Normalize CRLF to LF for line splitting. Skip the allocation
-        // entirely when the input has no `\r` bytes — the dominant
-        // case for Anthropic's LF-only SSE, where the previous
-        // implementation always paid for a `to_vec()` here.
-        let normalized: Cow<[u8]> = if event.contains(&b'\r') {
-            let mut v = Vec::with_capacity(event.len());
-            let mut i = 0;
-            while i < event.len() {
-                if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
-                    v.push(b'\n');
-                    i += 2;
-                } else {
-                    v.push(event[i]);
-                    i += 1;
-                }
-            }
-            Cow::Owned(v)
-        } else {
-            Cow::Borrowed(event)
-        };
-
-        let mut data_lines: Vec<&[u8]> = Vec::new();
-        for raw_line in normalized.split(|b| *b == b'\n') {
-            // Strip a single trailing CR (defensive, after the LF split).
-            let line = if raw_line.last() == Some(&b'\r') {
-                &raw_line[..raw_line.len() - 1]
+/// Parse one complete SSE event block into its dispatched event name
+/// and the joined `data:` payload (`None` when the block carried no
+/// data line).
+///
+/// Shared by [`UsageScanner`] and [`ResponsesUsageScanner`]: both need
+/// the same tolerant framing semantics, they differ only in what they
+/// lift out of the payload.
+///
+/// - CRLF is normalized to LF before line splitting, so `\r\n` and
+///   mixed line endings frame the same way.
+/// - Multi-line `data:` fields are joined with `\n` per the SSE spec.
+/// - `:`-prefixed lines are comments and are ignored.
+/// - A line without a colon is a field name with an empty value; since
+///   none of those names are recognized it can never clobber the event
+///   name (opus review #8).
+///
+/// The event name is bound to this block only — it starts empty, which
+/// is what makes a bare-`data:` frame unattributable to the previous
+/// block's type (C7).
+fn parse_sse_event(event: &[u8]) -> (String, Option<Vec<u8>>) {
+    // Normalize CRLF to LF for line splitting. Skip the allocation
+    // entirely when the input has no `\r` bytes — the dominant case
+    // for Anthropic's LF-only SSE.
+    let normalized: Cow<[u8]> = if event.contains(&b'\r') {
+        let mut v = Vec::with_capacity(event.len());
+        let mut i = 0;
+        while i < event.len() {
+            if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
+                v.push(b'\n');
+                i += 2;
             } else {
-                raw_line
-            };
-            if line.is_empty() {
-                continue;
-            }
-            // SSE comment: lines starting with `:` are ignored.
-            if line.first() == Some(&b':') {
-                continue;
-            }
-            // SSE field name:value — split on the FIRST `:` per spec,
-            // so a leading space after the colon is preserved (and
-            // stripped per spec).
-            let Some(colon) = line.iter().position(|b| *b == b':') else {
-                // No colon: per spec, the field name is the whole
-                // line and the value is empty. Unknown field names
-                // (which includes the case where no colon is
-                // present and the line is therefore not a real
-                // SSE field) must NOT clobber `last_event` —
-                // they're treated like `id:` / `retry:` and
-                // ignored. The earlier behaviour treated this as
-                // an `event:` override, which made any colon-less
-                // line tag the next data line as the wrong event
-                // type (opus review #8).
-                continue;
-            };
-            let field = &line[..colon];
-            let mut value = &line[colon + 1..];
-            // Spec: strip a single leading space from value.
-            if value.first() == Some(&b' ') {
-                value = &value[1..];
-            }
-            match field {
-                b"event" => {
-                    state.last_event = String::from_utf8_lossy(value).into_owned();
-                }
-                b"data" => {
-                    data_lines.push(value);
-                }
-                _ => {
-                    // id:, retry:, and any future field. Ignored for
-                    // usage purposes; do not update last_event.
-                }
+                v.push(event[i]);
+                i += 1;
             }
         }
+        Cow::Owned(v)
+    } else {
+        Cow::Borrowed(event)
+    };
 
-        if data_lines.is_empty() {
-            // SSE spec (WHATWG §6.4): the event type is the value of
-            // the LAST `event:` line within the dispatch, and only
-            // applies to the immediately-following data. Once the
-            // blank line closes the event, `last_event` must reset.
-            // Review C7: leaving it set would misattribute a bare
-            // `data:` line in the next event (where the upstream
-            // omitted the `event:` header) to the previous event's
-            // type — silently dropping usage from the wrong event.
-            state.last_event.clear();
-            return;
+    let mut last_event = String::new();
+    let mut data_lines: Vec<&[u8]> = Vec::new();
+    for raw_line in normalized.split(|b| *b == b'\n') {
+        // Strip a single trailing CR (defensive, after the LF split).
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() || line[0] == b':' {
+            continue;
         }
-        // Borrow `last_event` directly — no clone. The early return
-        // above guarantees `data_lines` is non-empty so we'll consume
-        // it within this scope.
-        let event_name: &str = &state.last_event;
-        // Spec: multiple data: lines are joined with `\n` then parsed
-        // as a single field value. Strip a trailing `\r` per line —
-        // the CRLF normalization earlier handles *interior* `\r\n`,
-        // but the very last byte of the event may still be `\r`
-        // (e.g. `...\r\n\r\n` collapses to `...\r` after the LF
-        // split, leaving a stray `\r` glued to the final data: line).
-        let mut joined = Vec::with_capacity(
-            data_lines.iter().map(|l| l.len()).sum::<usize>() + data_lines.len(),
-        );
+        let (field, value) = match line.iter().position(|b| *b == b':') {
+            Some(pos) => {
+                let value = line.get(pos + 1..).unwrap_or(&[]);
+                (&line[..pos], value.strip_prefix(b" ").unwrap_or(value))
+            }
+            None => (line, &[][..]),
+        };
+        match field {
+            b"event" => {
+                last_event = String::from_utf8_lossy(value).into_owned();
+            }
+            b"data" => data_lines.push(value),
+            // `id` and `retry` are spec fields we explicitly ignore.
+            _ => {}
+        }
+    }
+
+    if data_lines.is_empty() {
+        return (last_event, None);
+    }
+    let joined = if data_lines.len() == 1 {
+        data_lines[0].to_vec()
+    } else {
+        let mut v = Vec::new();
         for (i, line) in data_lines.iter().enumerate() {
             if i > 0 {
-                joined.push(b'\n');
+                v.push(b'\n');
             }
-            let end = if line.last() == Some(&b'\r') {
-                line.len() - 1
-            } else {
-                line.len()
-            };
-            joined.extend_from_slice(&line[..end]);
+            v.extend_from_slice(line);
         }
+        v
+    };
+    (last_event, Some(joined))
+}
 
-        match event_name {
+impl UsageScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the next chunk of SSE bytes. Framing is shared with
+    /// [`ResponsesUsageScanner`]; this scanner lifts
+    /// `message_start` / `message_delta` usage out of each event.
+    pub fn observe(&mut self, bytes: &Bytes) {
+        let state = &mut self.state;
+        self.framer
+            .observe(bytes, |event| Self::process_event(state, event));
+    }
+
+    fn process_event(state: &mut ScannerState, event: &[u8]) {
+        let (event_name, Some(joined)) = parse_sse_event(event) else {
+            return;
+        };
+
+        match event_name.as_str() {
             "message_start" => {
                 if !state.seen_start {
                     match serde_json::from_slice::<MessageDeltaUsageEnvelope>(&joined) {
@@ -1273,16 +1280,9 @@ impl UsageScanner {
             }
             _ => {
                 // Other events (ping, content_block_*, message_stop,
-                // etc.) are consumed for last_event tracking but
-                // never feed usage.
+                // etc.) never feed usage.
             }
         }
-        // SSE spec: the event type is bound to the just-dispatched
-        // event only. Reset to empty so a bare-`data:` event later
-        // (one whose upstream omitted the `event:` header) isn't
-        // attributed to the previous event's type. Mirrors the
-        // reset on the no-data early-return above (C7).
-        state.last_event.clear();
     }
 
     /// Produce the final `StreamUsage` from whatever was lifted.
@@ -1296,6 +1296,147 @@ impl UsageScanner {
     /// to Errored when a mid-stream upstream failure arrived in-band.
     pub(crate) fn saw_error(&self) -> bool {
         self.state.error_seen
+    }
+}
+
+/// Bounded SSE scanner for Responses API byte streams.
+///
+/// Same framing discipline as [`UsageScanner`] (shared [`SseFramer`]),
+/// different vocabulary: the Responses API reports usage on the terminal
+/// `response.completed` / `response.incomplete` event, surfaces a
+/// mid-stream upstream failure as `response.failed` (or a bare `error`
+/// event), and numbers every event with a monotonic `sequence_number`
+/// that synthesized error frames must continue from.
+///
+/// Fail-soft by construction: every field of the peek struct defaults,
+/// so a payload that does not look like a Responses event simply lifts
+/// nothing. A scanner must never break a healthy stream.
+#[derive(Debug, Default)]
+pub struct ResponsesUsageScanner {
+    framer: SseFramer,
+    state: ResponsesScannerState,
+}
+
+#[derive(Debug, Default)]
+struct ResponsesScannerState {
+    /// Usage lifted from the terminal event. The terminal event is
+    /// emitted exactly once, so first-wins vs. last-wins is moot; we
+    /// overwrite to be tolerant of a misbehaving upstream that repeats
+    /// it.
+    usage: Option<crate::responses::ResponsesUsage>,
+    /// Set on `response.failed` / `error`. Mirrors
+    /// [`UsageScanner::saw_error`]: an in-band failure over a healthy
+    /// transport must still record the row as errored.
+    error_seen: bool,
+    /// Highest `sequence_number` observed, so synthesized error frames
+    /// can continue the numbering instead of restarting it.
+    max_sequence: Option<u64>,
+    /// A terminal event (`response.completed` / `incomplete` / `failed`
+    /// / `error`) was forwarded. A transport error *after* one must not
+    /// make the server synthesize a second terminal frame.
+    terminal_seen: bool,
+}
+
+/// Lenient peek at a Responses SSE data payload. Only the fields the
+/// scanner cares about are typed; everything else is ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ResponsesPeek {
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    #[serde(default)]
+    sequence_number: Option<u64>,
+    #[serde(default)]
+    response: Option<ResponsesPeekInner>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ResponsesPeekInner {
+    #[serde(default)]
+    usage: Option<crate::responses::ResponsesUsage>,
+}
+
+impl ResponsesUsageScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the next chunk of Responses SSE bytes.
+    pub fn observe(&mut self, bytes: &Bytes) {
+        let state = &mut self.state;
+        self.framer
+            .observe(bytes, |event| Self::process_event(state, event));
+    }
+
+    fn process_event(state: &mut ResponsesScannerState, event: &[u8]) {
+        // A block with no data line carries nothing to lift. Unlike the
+        // Anthropic scanner we do not key off the `event:` name: the
+        // Responses API repeats the type inside the payload, and spec
+        // clients only read the payload. Falling back to the SSE name
+        // tolerates an upstream that omits `type` from the JSON.
+        let (event_name, Some(joined)) = parse_sse_event(event) else {
+            return;
+        };
+
+        let Ok(peek) = serde_json::from_slice::<ResponsesPeek>(&joined) else {
+            // Fail-soft: a payload we cannot parse is not a reason to
+            // fail the stream, and there is nothing to lift from it.
+            tracing::debug!("responses scanner: unparseable event payload; ignoring");
+            return;
+        };
+        if let Some(seq) = peek.sequence_number {
+            state.max_sequence = Some(match state.max_sequence {
+                Some(prev) => prev.max(seq),
+                None => seq,
+            });
+        }
+        let kind = peek.event_type.as_deref().unwrap_or(event_name.as_str());
+
+        match kind {
+            "response.completed" | "response.incomplete" => {
+                state.terminal_seen = true;
+                if let Some(inner) = peek.response {
+                    if let Some(u) = inner.usage {
+                        state.usage = Some(u);
+                    }
+                }
+            }
+            "response.failed" | "error" => {
+                state.terminal_seen = true;
+                state.error_seen = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Produce the final `StreamUsage`. No terminal event observed
+    /// leaves a default (all-`None`) usage, same as the Anthropic
+    /// scanner.
+    pub fn finalize(self) -> StreamUsage {
+        match self.state.usage.as_ref() {
+            Some(u) => StreamUsage::from_responses_usage(u),
+            None => StreamUsage::default(),
+        }
+    }
+
+    /// Whether an in-band failure frame was observed.
+    pub(crate) fn saw_error(&self) -> bool {
+        self.state.error_seen
+    }
+
+    /// Whether a terminal event was already forwarded to the client.
+    pub(crate) fn saw_terminal(&self) -> bool {
+        self.state.terminal_seen
+    }
+
+    /// Sequence number a synthesized frame should carry: one past the
+    /// highest observed, or 0 on a stream that never numbered anything.
+    pub(crate) fn next_sequence_number(&self) -> u64 {
+        match self.state.max_sequence {
+            Some(max) => max.saturating_add(1),
+            None => 0,
+        }
     }
 }
 
@@ -2121,9 +2262,9 @@ mod tests {
             // assert a generous 2× ceiling to catch any regression
             // where the cap path silently disappears.
             assert!(
-                s.carry.len() <= 2 * SCAN_MAX_CARRY,
+                s.framer.carry.len() <= 2 * SCAN_MAX_CARRY,
                 "carry buffer grew unbounded across overflows: len={}",
-                s.carry.len()
+                s.framer.carry.len()
             );
         }
         assert_eq!(s.finalize(), StreamUsage::default());
@@ -2771,5 +2912,153 @@ mod tests {
         // after the first eviction, then 2, then 3, then 4 — so the
         // final value should be 5 (next warn would be the 5th).
         assert_eq!(stats.evict_warn_at.load(Ordering::Relaxed), 5);
+    }
+    // ---- ResponsesUsageScanner ----
+
+    fn rscanner() -> ResponsesUsageScanner {
+        ResponsesUsageScanner::new()
+    }
+
+    const COMPLETED: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":5,\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"total_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens_details\":{\"reasoning_tokens\":6}}}}\n\n";
+
+    #[test]
+    fn responses_scanner_lifts_usage_from_completed() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(COMPLETED));
+        assert!(!s.saw_error());
+        assert!(s.saw_terminal());
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(10));
+        assert_eq!(u.output_tokens, Some(20));
+        assert_eq!(u.cache_read_input_tokens, Some(4));
+        assert_eq!(u.thinking_tokens, Some(6));
+        assert_eq!(u.cache_creation_input_tokens, None);
+    }
+
+    #[test]
+    fn responses_scanner_lifts_usage_from_incomplete() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"total_tokens\":7}}}\n\n",
+        ));
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(3));
+        assert_eq!(u.output_tokens, Some(4));
+        // No `*_tokens_details` block on the wire → None, not a
+        // fabricated zero.
+        assert_eq!(u.cache_read_input_tokens, None);
+        assert_eq!(u.thinking_tokens, None);
+    }
+
+    #[test]
+    fn responses_scanner_uses_the_sse_event_name_when_type_is_absent() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+        ));
+        assert_eq!(s.finalize().input_tokens, Some(1));
+    }
+
+    #[test]
+    fn responses_scanner_handles_one_byte_fragmentation() {
+        let mut s = rscanner();
+        for b in COMPLETED {
+            s.observe(&Bytes::copy_from_slice(&[*b]));
+        }
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(10));
+        assert_eq!(u.output_tokens, Some(20));
+    }
+
+    #[test]
+    fn responses_scanner_handles_crlf_framing() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":9}}}\r\n\r\n",
+        ));
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(8));
+        assert_eq!(u.output_tokens, Some(9));
+    }
+
+    #[test]
+    fn responses_scanner_flags_failed_without_losing_usage() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":2,\"response\":{\"error\":{\"code\":\"x\",\"message\":\"boom\"}}}\n\n",
+        ));
+        assert!(s.saw_error());
+        assert!(s.saw_terminal());
+        // No usage was reported → default, never fabricated.
+        assert_eq!(s.finalize(), StreamUsage::default());
+    }
+
+    #[test]
+    fn responses_scanner_flags_bare_error_event() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: error\ndata: {\"type\":\"error\",\"code\":null,\"message\":\"upstream down\"}\n\n",
+        ));
+        assert!(s.saw_error());
+    }
+
+    #[test]
+    fn responses_scanner_tracks_the_highest_sequence_number() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
+        ));
+        s.observe(&Bytes::from_static(
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":7,\"delta\":\"hi\"}\n\n",
+        ));
+        s.observe(&Bytes::from_static(
+            b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":3}\n\n",
+        ));
+        assert_eq!(s.next_sequence_number(), 8);
+    }
+
+    #[test]
+    fn responses_scanner_next_sequence_is_zero_on_an_empty_stream() {
+        assert_eq!(rscanner().next_sequence_number(), 0);
+    }
+
+    #[test]
+    fn responses_scanner_a_delta_is_not_terminal() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"delta\":\"hi\"}\n\n",
+        ));
+        assert!(!s.saw_terminal());
+        assert!(!s.saw_error());
+    }
+
+    #[test]
+    fn responses_scanner_ignores_malformed_json() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.completed\ndata: {not json\n\n",
+        ));
+        assert!(!s.saw_error());
+        assert_eq!(s.finalize(), StreamUsage::default());
+    }
+
+    #[test]
+    fn responses_scanner_completed_without_usage_leaves_default() {
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+        ));
+        assert_eq!(s.finalize(), StreamUsage::default());
+    }
+
+    #[test]
+    fn responses_scanner_accepts_extra_fields_without_failing() {
+        // The real payloads carry dozens of fields the scanner does not
+        // model; unknown keys must not poison the lift.
+        let mut s = rscanner();
+        s.observe(&Bytes::from_static(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":6,\"total_tokens\":11,\"future_field\":true}},\"unknown_top\":1}\n\n",
+        ));
+        assert_eq!(s.finalize().output_tokens, Some(6));
     }
 }

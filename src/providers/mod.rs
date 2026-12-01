@@ -11,20 +11,36 @@ pub mod openai_compat;
 pub mod openai_responses;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use crate::anthropic::MessagesRequest;
 use crate::config::ProviderConfig;
-use crate::error::Result;
+use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
+use crate::responses::ResponsesRequest;
 
 /// Output of a Provider call. Either a complete JSON response body or a
 /// byte stream of SSE-encoded Anthropic events.
 pub enum ProviderOutput {
     Json(serde_json::Value),
+    Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
+}
+
+/// Output of a provider call on the client-facing OpenAI Responses path.
+///
+/// Deliberately a separate type from [`ProviderOutput`]: that type's
+/// stream contract is *Anthropic* SSE bytes, and mixing the two
+/// protocols in one enum would let a Responses stream leak out of a
+/// Messages handler (or the other way round) without a type error.
+pub enum ResponsesOutput {
+    /// A complete Responses-shaped JSON body.
+    Json(serde_json::Value),
+    /// A byte stream of Responses-shaped SSE events.
     Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
 }
 
@@ -41,6 +57,39 @@ pub trait Provider: Send + Sync {
         req: &MessagesRequest,
         model_rewrite: &std::collections::HashMap<String, String>,
     ) -> Result<ProviderOutput>;
+    /// Serve a client-facing OpenAI Responses request
+    /// (`POST /v1/responses`).
+    ///
+    /// `req` is the typed request — what a provider that *converts*
+    /// (Chat Completions) works from — and `raw` the untouched client
+    /// body, which a provider that *forwards* it (Responses-native
+    /// upstreams) patches and sends verbatim. Both are handed over so a
+    /// provider can pick the cheaper of the two without the router
+    /// having to know the provider's protocol.
+    ///
+    /// The default implementation reports that this provider does not
+    /// speak the Responses protocol. The router turns that into a
+    /// protocol skip: the provider is healthy, it just speaks another
+    /// dialect, so the chain moves on without a cooldown and without
+    /// spending retry budget.
+    async fn responses_complete(
+        &self,
+        _req: &ResponsesRequest,
+        _raw: &serde_json::Value,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        Err(ProxyError::ResponsesProtocolUnsupported)
+    }
+    /// Streaming counterpart of [`Provider::responses_complete`]. Same
+    /// default (protocol skip).
+    async fn responses_stream(
+        &self,
+        _req: &ResponsesRequest,
+        _raw: &serde_json::Value,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        Err(ProxyError::ResponsesProtocolUnsupported)
+    }
     /// Whether this provider can serve `model` without the proxy sending an
     /// unmapped name upstream. Providers with an empty rewrite table accept
     /// any model name verbatim (they expose a model catalog of their own);
@@ -281,11 +330,522 @@ pub fn build(
     }
 }
 
+// ─── Shared SSE stream wrappers ───────────────────────────────────────────
+
+/// Pass-through SSE stream (the provider already speaks the target
+/// protocol's SSE). Errors map to [`ProxyError::Http`] so the server-level
+/// wrapper sees the same error type on every provider path.
+pub(crate) struct PassthroughSse<S> {
+    pub(crate) inner: S,
+}
+
+impl<S> Stream for PassthroughSse<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    type Item = Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(ProxyError::Http(e)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Byte-transparent wrapper over a **Responses** SSE stream that scrubs
+/// upstream error text when `server.expose_upstream_details=false`.
+///
+/// The passthrough providers forward upstream bytes as `Ok(bytes)`, so the
+/// server-level exposure handling (which only ever sees `Err`) cannot
+/// touch an in-stream `response.failed` / `error` frame — exactly why
+/// [`crate::providers::openai_responses::ResponsesSseToAnthropic`] and
+/// [`crate::conversion::responses_stream::ResponsesStreamTranslator`] take
+/// the flag themselves.
+///
+/// Behaviour:
+/// - `expose_upstream_details = true` (default): every byte is forwarded
+///   untouched — no framing, no buffering beyond reqwest's chunks.
+/// - `false`: complete SSE blocks are inspected; a `response.failed` /
+///   `error` block has its message replaced with the generic wording and
+///   its code dropped (both are upstream text), everything else is
+///   forwarded byte-identically.
+/// Reject a streaming call the upstream answered with
+/// `application/json` instead of an SSE stream.
+///
+/// Some backends report an error as HTTP 200 plus a JSON body even when
+/// `stream: true` (Copilot does this for unknown models; DeepSeek-style
+/// gateways do it too). Forwarding that body as a stream hides the
+/// failure: the client gets an empty or malformed stream while the
+/// router records a success, and the chain never falls back. The
+/// non-streaming twins already treat a 200 error envelope as an upstream
+/// failure; this is the streaming half.
+///
+/// Only an explicit `application/json` content type is treated this way —
+/// a backend that omits the header and really streams keeps working.
+pub(crate) async fn reject_json_stream(
+    resp: reqwest::Response,
+) -> Result<reqwest::Response> {
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
+        .unwrap_or(false);
+    if !is_json {
+        return Ok(resp);
+    }
+    let body = resp.text().await?;
+    // A spec-valid non-streamed Response always carries `"error": null`,
+    // so *presence* of the key says nothing. Only a non-null error value
+    // marks an error envelope; everything else is a contract-violating
+    // 200 that must be recorded as a gateway failure and let the chain
+    // fall back.
+    let is_envelope = serde_json::from_str::<serde_json::Value>(&body)
+        .map(|v| v.get("error").is_some_and(|e| !e.is_null()))
+        .unwrap_or(false);
+    Err(ProxyError::Upstream {
+        status: if is_envelope { 400 } else { 502 },
+        body,
+    })
+}
+
+/// Upper bound on the bytes [`ResponsesPassthroughScrub`] buffers while
+/// waiting for an SSE block terminator. A backend that streams without
+/// blank-line separators (or one unterminated giant frame) would
+/// otherwise grow the buffer without limit.
+const MAX_SCRUB_PENDING: usize = 1 << 20;
+
+pub(crate) struct ResponsesPassthroughScrub<S> {
+    inner: S,
+    expose_upstream_details: bool,
+    /// Bytes carried over from the previous chunk that do not yet form a
+    /// complete SSE block.
+    pending: BytesMut,
+    output: VecDeque<Bytes>,
+    finished: bool,
+}
+
+impl<S> ResponsesPassthroughScrub<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    pub(crate) fn new(inner: S, expose_upstream_details: bool) -> Self {
+        Self {
+            inner,
+            expose_upstream_details,
+            pending: BytesMut::new(),
+            output: VecDeque::new(),
+            finished: false,
+        }
+    }
+
+    /// Split every complete SSE block out of `pending`, holding back the
+    /// trailing partial one. Clean chunks are emitted as a single copy;
+    /// a chunk that mentions an error object is walked block by block so
+    /// only the error frame is rewritten.
+    fn process_pending(&mut self) {
+        let mut consumed = 0;
+        while let Some(end) = sse_block_end(&self.pending[consumed..]) {
+            consumed += end;
+        }
+        if consumed == 0 {
+            return;
+        }
+        let chunk = self.pending.split_to(consumed);
+        // `response.failed` frames are walked even when they carry no
+        // literal `"error"` key: a failed frame without an error object
+        // must still be scrubbed, not forwarded with its original text.
+        if !contains_subslice(&chunk, b"\"error\"")
+            && !contains_subslice(&chunk, b"\"response.failed\"")
+        {
+            self.output.push_back(chunk.freeze());
+            return;
+        }
+        let mut start = 0;
+        while let Some(end) = sse_block_end(&chunk[start..]) {
+            let block = &chunk[start..start + end];
+            self.output
+                .push_back(scrub_error_block(block).unwrap_or_else(|| Bytes::copy_from_slice(block)));
+            start += end;
+        }
+    }
+
+    fn poll_inner(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Bytes>>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if self.expose_upstream_details {
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                    self.pending.extend_from_slice(&chunk);
+                    self.process_pending();
+                    if self.pending.len() > MAX_SCRUB_PENDING {
+                        // No terminator in sight: forward what we have
+                        // verbatim rather than buffer without bound. An
+                        // error frame this large is not parseable anyway.
+                        let overflow = self.pending.split().freeze();
+                        self.output.push_back(overflow);
+                    }
+                    if let Some(b) = self.output.pop_front() {
+                        return Poll::Ready(Some(Ok(b)));
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(ProxyError::Http(e)))),
+                Poll::Ready(None) => {
+                    self.finished = true;
+                    if self.expose_upstream_details || self.pending.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    // A truncated final block: forward it verbatim — we
+                    // cannot rewrite what we cannot parse, and dropping it
+                    // would hide the stream's tail from the client.
+                    return Poll::Ready(Some(Ok(self.pending.split().freeze())));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl<S> Stream for ResponsesPassthroughScrub<S>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    type Item = Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(b) = self.output.pop_front() {
+            return Poll::Ready(Some(Ok(b)));
+        }
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        self.poll_inner(cx)
+    }
+}
+
+/// Index just past the first blank-line terminator (`\n\n` or
+/// `\r\n\r\n`) in `buf`.
+fn sse_block_end(buf: &[u8]) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = memchr_of(&buf[search_from..], b'\n') {
+        let abs = search_from + rel;
+        if abs + 1 < buf.len() && buf[abs + 1] == b'\n' {
+            return Some(abs + 2);
+        }
+        if abs >= 1
+            && abs + 2 < buf.len()
+            && buf[abs - 1] == b'\r'
+            && buf[abs + 1] == b'\r'
+            && buf[abs + 2] == b'\n'
+        {
+            return Some(abs + 3);
+        }
+        search_from = abs + 1;
+    }
+    None
+}
+
+fn memchr_of(buf: &[u8], needle: u8) -> Option<usize> {
+    buf.iter().position(|b| *b == needle)
+}
+
+fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Rewrite the text-bearing fields of one nested error object. `param`
+/// is removed outright: it is derived from the upstream's own request
+/// parsing and reveals nothing the client can use.
+fn scrub_error_object(obj: &mut serde_json::Map<String, serde_json::Value>, generic: &str) {
+    obj.insert(
+        "message".to_string(),
+        serde_json::Value::String(generic.to_string()),
+    );
+    obj.insert("code".to_string(), serde_json::Value::Null);
+    obj.remove("param");
+}
+
+/// Rewrite one SSE block if it carries a Responses error object, or return
+/// `None` when the block is clean (caller forwards it verbatim).
+fn scrub_error_block(block: &[u8]) -> Option<Bytes> {
+    let (terminator, body): (&[u8], &[u8]) = if block.ends_with(b"\r\n\r\n") {
+        (b"\r\n\r\n", &block[..block.len() - 4])
+    } else if block.ends_with(b"\n\n") {
+        (b"\n\n", &block[..block.len() - 2])
+    } else {
+        return None;
+    };
+
+    // Join the `data:` lines and keep everything else (notably the
+    // `event:` line) as-is.
+    let mut data_lines: Vec<&[u8]> = Vec::new();
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for raw_line in body.split(|b| *b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            data_lines.push(rest.strip_prefix(b" ").unwrap_or(rest));
+        } else {
+            kept.push(line);
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let mut joined: Vec<u8> = Vec::new();
+    for (i, line) in data_lines.iter().enumerate() {
+        if i > 0 {
+            joined.push(b'\n');
+        }
+        joined.extend_from_slice(line);
+    }
+    let mut payload: serde_json::Value = serde_json::from_slice(&joined).ok()?;
+
+    // The `event:` name is fallback identity for frames whose payload
+    // omits `type` — canonical error frames are often just
+    // `event: error` + `data: {"error":{...}}`, and those must be
+    // scrubbed too (the flag exists to hide the wording, not to hide
+    // only frames that happen to repeat the type).
+    let mut event_name: Option<String> = None;
+    for line in &kept {
+        if let Some(rest) = line.strip_prefix(b"event:") {
+            let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+            event_name = std::str::from_utf8(rest)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    let generic = ProxyError::GENERIC_UPSTREAM_MESSAGE;
+    let payload_kind = payload
+        .get("type")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kind = payload_kind.or(event_name);
+    match kind.as_deref() {
+        Some("response.failed") => {
+            // Insert rather than require the error object: a frame
+            // without one must still be scrubbed, not forwarded with its
+            // original wording.
+            // A frame carrying upstream text at the top level (some
+            // gateways flatten the error, or attach an `error` object
+            // beside the response) must lose it too.
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("message");
+                obj.remove("code");
+                obj.remove("param");
+                obj.remove("error");
+            } else {
+                payload = serde_json::json!({ "type": "response.failed" });
+            }
+            let response = payload
+                .as_object_mut()?
+                .entry("response")
+                .or_insert_with(|| serde_json::json!({}));
+            if !response.is_object() {
+                *response = serde_json::json!({});
+            }
+            response.as_object_mut()?.insert(
+                "error".to_string(),
+                serde_json::json!({ "code": serde_json::Value::Null, "message": generic }),
+            );
+        }
+        Some("error") => {
+            // Two shapes are in the wild: top-level `{code,message,param}`
+            // and the canonical nested `error:{code,message,param}`.
+            // Both carry upstream wording, so both are rewritten.
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("param");
+                obj.insert("code".to_string(), serde_json::Value::Null);
+                obj.insert(
+                    "message".to_string(),
+                    serde_json::Value::String(generic.to_string()),
+                );
+                if let Some(serde_json::Value::Object(err)) = obj.get_mut("error") {
+                    scrub_error_object(err, generic);
+                }
+            } else {
+                payload = serde_json::json!({
+                    "type": "error",
+                    "code": serde_json::Value::Null,
+                    "message": generic,
+                });
+            }
+        }
+        _ => {
+            // No usable kind. If the payload still carries an error
+            // object (a bare `{"error":{...}}` envelope) scrub it;
+            // otherwise the block is clean.
+            match payload.get_mut("error") {
+                Some(serde_json::Value::Object(err)) => scrub_error_object(err, generic),
+                _ => return None,
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(block.len());
+    for line in kept {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(&serde_json::to_vec(&payload).ok()?);
+    out.extend_from_slice(terminator);
+    Some(Bytes::from(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::secrets::secret_string;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_failed_frame_that_has_no_error_object() {
+        // Fail closed: a malformed failed frame must still be scrubbed,
+        // not forwarded with its upstream wording.
+        let failed: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"message\":\"secret upstream text\"}\n\n";
+        let out = collect_scrubbed(false, vec![failed]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+        assert!(text.contains("response.failed"));
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_canonical_error_frame_identified_by_its_event_line() {
+        // The canonical frame is `event: error` + `data: {"error":{...}}`;
+        // the payload has no top-level `type`. It must still be scrubbed
+        // — including the nested message/code and the `param` path.
+        let frame: &[u8] = b"event: error\ndata: {\"error\":{\"message\":\"secret upstream text\",\"code\":\"quota_exhausted\",\"param\":\"input[3]\"}}\n\n";
+        let out = collect_scrubbed(false, vec![frame]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(!text.contains("quota_exhausted"), "{text}");
+        assert!(!text.contains("input[3]"), "{text}");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+        assert!(text.starts_with("event: error\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_failed_frame_that_also_carries_a_top_level_error() {
+        // Some gateways attach the error object beside the failed frame;
+        // scrubbing only `response.error` would leave the top-level copy
+        // of the upstream wording in place.
+        let frame: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"error\":{\"message\":\"secret upstream text\"}}\n\n";
+        let out = collect_scrubbed(false, vec![frame]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(!text.contains("\"error\":{\"message\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn scrub_bounds_an_unterminated_buffer() {
+        // No blank-line terminator ever arrives: once the buffer passes
+        // the cap its bytes are forwarded instead of growing forever.
+        let big = vec![b'x'; MAX_SCRUB_PENDING + 1];
+        let stream = ResponsesPassthroughScrub::new(
+            futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(big.clone()))]),
+            false,
+        );
+        let out: Vec<Bytes> = stream.map(|b| b.unwrap()).collect().await;
+        assert_eq!(out.concat(), big);
+    }
+
+    #[tokio::test]
+    async fn a_json_body_on_a_stream_call_is_an_upstream_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/envelope"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"error":{"message":"no such model"}}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/other-json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"object":"response"}"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        // A spec-valid non-streamed Response: `error` is *present and
+        // null*. It is still a contract violation on a streaming call,
+        // but it must not be mistaken for an error envelope.
+        Mock::given(method("POST"))
+            .and(path("/valid-response"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"id":"resp_1","object":"response","error":null,"model":"m"}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("data: {}\n\n", "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let send = |path: &'static str| {
+            client
+                .post(format!("{}{path}", server.uri()))
+                .send()
+        };
+
+        match reject_json_stream(send("/envelope").await.expect("send")).await {
+            Err(ProxyError::Upstream { status, body }) => {
+                assert_eq!(status, 400);
+                assert!(body.contains("no such model"));
+            }
+            Ok(_) => panic!("a 200 error envelope must not pass as a stream"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+
+        match reject_json_stream(send("/other-json").await.expect("send")).await {
+            Err(ProxyError::Upstream { status, .. }) => assert_eq!(status, 502),
+            Ok(_) => panic!("JSON is not an SSE stream"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+
+        match reject_json_stream(send("/valid-response").await.expect("send")).await {
+            Err(ProxyError::Upstream { status, .. }) => {
+                assert_eq!(
+                    status, 502,
+                    "a non-streamed Response is a gateway failure, not a 400 error envelope"
+                );
+            }
+            Ok(_) => panic!("JSON is not an SSE stream"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+
+        assert!(
+            reject_json_stream(send("/sse").await.expect("send"))
+                .await
+                .is_ok(),
+            "a real SSE body must pass through untouched"
+        );
+    }
 
     #[test]
     fn builds_openai_compat_and_anthropic_providers() {
@@ -386,6 +946,105 @@ mod tests {
             .spawn_background()
             .expect("copilot should spawn token refresh");
         handle.abort();
+    }
+
+    // ── ResponsesPassthroughScrub ──────────────────────────────────
+
+    use futures_util::StreamExt;
+
+    fn chunks(items: Vec<&'static [u8]>) -> impl Stream<Item = reqwest::Result<Bytes>> + Unpin {
+        futures_util::stream::iter(
+            items
+                .into_iter()
+                .map(|b| Ok::<_, reqwest::Error>(Bytes::from_static(b)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    async fn collect_scrubbed(
+        expose: bool,
+        items: Vec<&'static [u8]>,
+    ) -> Vec<u8> {
+        let stream = ResponsesPassthroughScrub::new(chunks(items), expose);
+        let out: Vec<Bytes> = stream.map(|b| b.unwrap()).collect().await;
+        out.concat()
+    }
+
+    #[tokio::test]
+    async fn scrub_forwards_bytes_untouched_when_upstream_details_are_exposed() {
+        // Default deployment: no framing, no rewriting — the exact chunks
+        // come out, in order, even when the bytes contain error text.
+        let a: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"secret upstream text\"}}}\n\n";
+        let b: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        let stream = ResponsesPassthroughScrub::new(chunks(vec![a, b]), true);
+        let out: Vec<Bytes> = stream.map(|c| c.unwrap()).collect().await;
+        assert_eq!(out.len(), 2, "expose=true must forward chunk-for-chunk");
+        assert_eq!(&out[0][..], a);
+        assert_eq!(&out[1][..], b);
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_only_the_failed_frame_when_details_are_hidden() {
+        let failed: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":2,\"response\":{\"error\":{\"code\":\"upstream_code\",\"message\":\"secret upstream text\"}}}\n\n";
+        let completed: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3}\n\n";
+        let out = collect_scrubbed(false, vec![failed, completed]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("secret upstream text"),
+            "upstream text must not reach the client: {text}"
+        );
+        assert!(!text.contains("upstream_code"), "upstream code must be dropped");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+        // The event name and sequence number survive.
+        assert!(text.contains("event: response.failed"));
+        assert!(text.contains("\"sequence_number\":2"));
+        // The clean frame is byte-identical.
+        assert!(
+            text.ends_with(std::str::from_utf8(completed).unwrap()),
+            "clean frames must pass through unchanged: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_bare_error_frame_when_details_are_hidden() {
+        let err: &[u8] = b"event: error\ndata: {\"type\":\"error\",\"code\":\"boom\",\"message\":\"secret upstream text\",\"param\":null}\n\n";
+        let out = collect_scrubbed(false, vec![err]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"));
+        assert!(!text.contains("boom"));
+        // `param` points at the upstream's own request shape and is
+        // dropped rather than nulled (both top-level and nested).
+        assert!(!text.contains("\"param\""), "the param path is dropped");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn scrub_buffers_a_frame_split_across_chunks() {
+        let a: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"sec";
+        let b: &[u8] = b"ret text\"}}}\n\n";
+        let out = collect_scrubbed(false, vec![a, b]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret text"));
+        assert!(text.contains("response.failed"));
+    }
+
+    #[tokio::test]
+    async fn scrub_forwards_an_unterminated_tail_verbatim() {
+        // A truncated stream must not lose its final bytes.
+        let complete: &[u8] = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+        let tail: &[u8] = b"event: response.output_text.delta\ndata: {\"type\":\"resp";
+        let out = collect_scrubbed(false, vec![complete, tail]).await;
+        let expected = [complete, tail].concat();
+        assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn scrub_handles_crlf_framing() {
+        let failed: &[u8] = b"event: response.failed\r\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"secret\"}}}\r\n\r\n";
+        let out = collect_scrubbed(false, vec![failed]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret"));
+        assert!(text.ends_with("\r\n\r\n"), "terminator style is preserved");
     }
 
     #[test]

@@ -27,8 +27,8 @@ use crate::conversion::responses::{
 use crate::conversion::responses_stream::ResponsesStreamTranslator;
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
-use crate::providers::{Provider, ProviderOutput};
-use crate::responses::ResponsesResponse;
+use crate::providers::{Provider, ProviderOutput, ResponsesOutput, ResponsesPassthroughScrub};
+use crate::responses::{ResponsesRequest, ResponsesResponse};
 
 pub struct OpenaiResponsesProvider {
     name: String,
@@ -83,6 +83,30 @@ impl OpenaiResponsesProvider {
 
     fn models_url(&self) -> String {
         format!("{}/models", self.api_base)
+    }
+
+    /// Clone the client's raw Responses body and patch the two fields the
+    /// proxy owns: `model` (through `model_rewrite`) and `stream` on the
+    /// streaming path. Everything else — modelled or not — is the
+    /// client's own bytes.
+    fn passthrough_body(
+        &self,
+        raw: &serde_json::Value,
+        model_rewrite: &HashMap<String, String>,
+        stream: bool,
+    ) -> serde_json::Value {
+        let mut body = raw.clone();
+        let model = raw.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        let merged = self.merged_rewrite(model_rewrite);
+        let effective = merged
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| model.to_string());
+        body["model"] = serde_json::json!(effective);
+        if stream {
+            body["stream"] = serde_json::json!(true);
+        }
+        body
     }
 }
 
@@ -225,6 +249,105 @@ impl Provider for OpenaiResponsesProvider {
         let sse = ResponsesSseToAnthropic::new(byte_stream, &req.model)
             .with_expose_upstream_details(self.expose_upstream_details);
         Ok(ProviderOutput::Stream(Box::new(sse)))
+    }
+
+    /// Native passthrough for a client that speaks the Responses API.
+    ///
+    /// The upstream already speaks the client's protocol, so the body is
+    /// the client's own bytes (raw-value fidelity: every field survives,
+    /// modelled or not) with exactly two patches — `model` (through the
+    /// same rewrite table the Messages path uses) and, on the streaming
+    /// entry point, `stream: true`.
+    ///
+    /// This is *not* a bare forward: the per-request outbound identity
+    /// (`identity.apply_with_session`) is applied here exactly as on the
+    /// Messages path (D13).
+    async fn responses_complete(
+        &self,
+        req: &ResponsesRequest,
+        raw: &serde_json::Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        let body = self.passthrough_body(raw, model_rewrite, false);
+
+        let rb = self
+            .http
+            .post(self.responses_url())
+            .bearer_auth(self.api_key.expose_secret())
+            .header("content-type", "application/json")
+            .json(&body);
+        let resp = self
+            .identity
+            .apply_with_session(rb, req.client_session.as_deref())
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        // Some OpenAI-compatible gateways answer 200 with an error
+        // envelope instead of a response object. Surface it as an
+        // upstream failure so the router can fall back; forwarding it as
+        // a "successful" response would hand the client a 200 with an
+        // error body.
+        if value.get("error").is_some() && value.get("object").is_none() {
+            return Err(ProxyError::Upstream { status: 400, body });
+        }
+        Ok(ResponsesOutput::Json(value))
+    }
+
+    /// Streaming counterpart of [`Provider::responses_complete`].
+    ///
+    /// Bytes are forwarded as they arrive. The only intervention is the
+    /// exposure scrub when `server.expose_upstream_details=false`: an
+    /// upstream `response.failed` / `error` frame is `Ok(bytes)`, so the
+    /// server-level wrapper can never see it (same reason the Anthropic
+    /// adapter takes the flag itself).
+    async fn responses_stream(
+        &self,
+        req: &ResponsesRequest,
+        raw: &serde_json::Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        let body = self.passthrough_body(raw, model_rewrite, true);
+
+        let rb = self
+            .http
+            .post(self.responses_url())
+            .bearer_auth(self.api_key.expose_secret())
+            .header("content-type", "application/json")
+            .json(&body);
+        let resp = self
+            .identity
+            .apply_with_session(rb, req.client_session.as_deref())
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await?;
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        // A 200 `application/json` body is an error envelope, not a
+        // stream: surface it so the router can fall back instead of
+        // forwarding a "successful" empty stream (the non-streaming
+        // twin above does the same).
+        let resp = crate::providers::reject_json_stream(resp).await?;
+        let stream = ResponsesPassthroughScrub::new(
+            resp.bytes_stream(),
+            self.expose_upstream_details,
+        );
+        Ok(ResponsesOutput::Stream(Box::new(stream)))
     }
 }
 
@@ -1365,6 +1488,7 @@ mod tests {
             code: Some("server_error".into()),
             message: Some("upstream is overloaded".into()),
             param: None,
+            sequence_number: 0,
             extra: serde_json::Value::default(),
         };
         let events = t.push_event(&ev);
@@ -1561,6 +1685,213 @@ mod tests {
         .unwrap();
 
         assert!(provider.list_models().await.is_none());
+    }
+
+    // ── Client-facing Responses passthrough ─────────────────────────
+
+    fn raw_responses_request() -> serde_json::Value {
+        json!({
+            "model": "claude-model",
+            "input": "hello",
+            "instructions": "be brief",
+            "max_output_tokens": 64,
+            "store": true,
+            "text": {"verbosity": "low", "format": {"type": "json_object"}},
+            "reasoning": {"effort": "medium", "summary": "auto"},
+            // Modelled nowhere — raw fidelity means this must survive.
+            "future_field": {"nested": [1, 2, 3]}
+        })
+    }
+
+    fn typed_responses_request() -> crate::responses::ResponsesRequest {
+        serde_json::from_value(json!({"model": "claude-model", "input": "hello"})).unwrap()
+    }
+
+    fn passthrough_provider(server: &MockServer) -> OpenaiResponsesProvider {
+        let mut rewrite = HashMap::new();
+        rewrite.insert("claude-model".to_string(), "upstream-model".to_string());
+        OpenaiResponsesProvider::new(
+            "responses".to_string(),
+            server.uri(),
+            secret_string("test-key"),
+            rewrite,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_complete_passes_the_client_body_through_with_only_the_model_patched() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "resp_1",
+                    "object": "response",
+                    "status": "completed",
+                    "output": []
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = passthrough_provider(&server);
+        let raw = raw_responses_request();
+        let out = provider
+            .responses_complete(
+                &typed_responses_request(),
+                &raw,
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        let mut expected = raw.clone();
+        expected["model"] = json!("upstream-model");
+        assert_eq!(
+            sent, expected,
+            "passthrough must forward the client's body verbatim apart from the model"
+        );
+        expect_variant!(out, ResponsesOutput::Json(v) => {
+            assert_eq!(v["id"], "resp_1");
+        });
+    }
+
+    #[tokio::test]
+    async fn responses_stream_forces_stream_true_and_forwards_bytes() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let sse = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                   event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "model": "upstream-model",
+                "stream": true,
+                "future_field": {"nested": [1, 2, 3]}
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse.as_bytes(), "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = passthrough_provider(&server);
+        let out = provider
+            .responses_stream(
+                &typed_responses_request(),
+                &raw_responses_request(),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = Vec::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            sse,
+            "passthrough must be byte-identical when upstream details are exposed"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_complete_surfaces_upstream_http_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("{\"error\":\"bad key\"}"))
+            .mount(&server)
+            .await;
+
+        let provider = passthrough_provider(&server);
+        let err = provider
+            .responses_complete(
+                &typed_responses_request(),
+                &raw_responses_request(),
+                &HashMap::new(),
+            )
+            .await
+            .err()
+            .expect("401 must become an upstream error");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 401);
+        });
+    }
+
+    #[tokio::test]
+    async fn responses_complete_treats_a_200_error_envelope_as_an_upstream_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": {"message": "model not found", "type": "invalid_request_error"}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = passthrough_provider(&server);
+        let err = provider
+            .responses_complete(
+                &typed_responses_request(),
+                &raw_responses_request(),
+                &HashMap::new(),
+            )
+            .await
+            .err()
+            .expect("a 200 error envelope must not be handed to the client as a success");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+    }
+
+    #[tokio::test]
+    async fn responses_stream_scrubs_error_frames_when_details_are_hidden() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let sse = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"secret upstream text\"}}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse.as_bytes(), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+
+        let mut provider = passthrough_provider(&server);
+        provider.set_expose_upstream_details(false);
+        let out = provider
+            .responses_stream(
+                &typed_responses_request(),
+                &raw_responses_request(),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let ResponsesOutput::Stream(stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = Vec::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        let text = String::from_utf8(body).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
     }
 }
 

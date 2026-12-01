@@ -132,6 +132,9 @@ pub fn anthropic_to_openai_request(
                         name: t.name.clone(),
                         description: t.description.clone().unwrap_or_default(),
                         parameters: t.input_schema.clone(),
+                        // Anthropic tools carry no strict-mode flag; keep
+                        // the field absent on the wire.
+                        strict: None,
                     },
                 });
             }
