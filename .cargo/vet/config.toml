@@ -21,7 +21,7 @@ version = "1.0.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.anyhow]]
-version = "1.0.104"
+version = "1.0.105"
 criteria = "safe-to-deploy"
 
 [[exemptions.arraydeque]]
