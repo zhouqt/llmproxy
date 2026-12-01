@@ -336,6 +336,23 @@ impl Provider for AnthropicProvider {
         &self.name
     }
 
+    fn can_serve_model(&self, model: &str) -> bool {
+        // Same semantics as the other provider types (fix-R11): an empty
+        // rewrite table means "this provider passes any name through
+        // verbatim"; a non-empty table is an explicit allow-list, and the
+        // router must skip this provider for unmapped names instead of
+        // forwarding one and tripping a misleading 400 upstream.
+        //
+        // This override was missing when `can_serve_model` was introduced
+        // (cf9f43c added it to the trait and `openai_compat` only). The
+        // omission went unnoticed because the runtime
+        // `is_model_unsupported` heuristic usually recovers, and because
+        // Anthropic passthrough configs typically keep `model_rewrite`
+        // empty — but `config.example.yaml` has promised the allow-list
+        // skip for this provider type since the rename.
+        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
+    }
+
     fn merged_rewrite<'a>(
         &'a self,
         runtime: &'a HashMap<String, String>,
@@ -1121,6 +1138,47 @@ mod tests {
 
         assert_eq!(body["model"], "claude-model");
         assert_eq!(body["stream"], false);
+    }
+
+    fn provider_with_rewrite(rewrite: HashMap<String, String>) -> AnthropicProvider {
+        AnthropicProvider::new(
+            "p".to_string(),
+            secret_string("k"),
+            "https://example.test/v1".to_string(),
+            rewrite,
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn can_serve_model_accepts_anything_when_rewrite_is_empty() {
+        // An empty model_rewrite means "pass names through verbatim" —
+        // the provider exposes its own catalog. See fix-R11.
+        let p = provider_with_rewrite(HashMap::new());
+        assert!(p.can_serve_model("any-random-name"));
+        assert!(p.can_serve_model("claude-sonnet-4.5"));
+        assert!(p.can_serve_model(""));
+    }
+
+    #[test]
+    fn can_serve_model_matches_keys_when_rewrite_is_non_empty() {
+        let mut rewrite = HashMap::new();
+        rewrite.insert("claude-haiku-4.6".to_string(), "glm-5".to_string());
+        rewrite.insert("claude-sonnet-4.6".to_string(), "glm-5".to_string());
+        let p = provider_with_rewrite(rewrite);
+
+        // Mapped names are accepted.
+        assert!(p.can_serve_model("claude-haiku-4.6"));
+        assert!(p.can_serve_model("claude-sonnet-4.6"));
+
+        // Unmapped names are rejected — forwarding one would surface as a
+        // misleading 400 upstream and break the fallback chain.
+        assert!(!p.can_serve_model("claude-sonnet-4.5"));
+        assert!(!p.can_serve_model("gpt-4o"));
+        assert!(!p.can_serve_model(""));
     }
 
     #[test]
