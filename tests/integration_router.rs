@@ -2954,3 +2954,79 @@ async fn responses_stream_falls_back_across_protocols() {
     assert!(text.contains("event: response.completed"), "got {text}");
     assert!(text.contains("\"text\":\"hi\""), "got {text}");
 }
+
+// ────────────────────────────────────────────────────────────────────────
+// Provider-level routing semantics.
+//
+// §5.0: an Anthropic passthrough provider with a non-empty
+// `model_rewrite` table is skipped for unmapped models, exactly like
+// every other provider type.
+// ────────────────────────────────────────────────────────────────────────
+
+/// Build a router from a parsed config, constructing every provider
+/// through the real factory (`providers::build`).
+fn router_from_yaml(yaml: &str, cooldown: CooldownCache) -> Router {
+    let cfg = Arc::new(Config::parse(yaml).expect("test config parses"));
+    let http = reqwest::Client::new();
+    let mut providers: HashMap<String, SharedProvider> = HashMap::new();
+    for p in &cfg.providers {
+        providers.insert(
+            p.name().to_string(),
+            llmproxy::providers::build(p, http.clone(), true).expect("provider builds"),
+        );
+    }
+    Router::new(cfg, providers, cooldown)
+}
+
+fn messages_req(model: &str) -> MessagesRequest {
+    serde_json::from_value(json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_provider_with_an_allow_list_skips_an_unmapped_model_locally() {
+    // §5.0: with a non-empty model_rewrite, the Anthropic passthrough
+    // provider must be skipped like the other provider types — not
+    // called and then rescued by the runtime `is_model_unsupported`
+    // heuristic. No upstream call may fire.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let yaml = format!(
+        r#"
+providers:
+  - name: ant
+    type: anthropic
+    api_key: k
+    api_base: "{}"
+    model_rewrite:
+      claude-known: upstream-model
+models:
+  - name: claude-unknown
+    primary: ant
+"#,
+        server.uri()
+    );
+    let router = router_from_yaml(&yaml, CooldownCache::new());
+    let model = router.find_model("claude-unknown").unwrap();
+
+    let err = router
+        .complete(model, &messages_req("claude-unknown"))
+        .await
+        .err()
+        .expect("no provider can serve the model");
+    let ProxyError::RouterBadRequest { message, attempts } = &err else {
+        panic!("expected RouterBadRequest, got {err:?}");
+    };
+    assert!(message.contains("can serve"), "got {message}");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].render(), "ant:model_skip");
+}
