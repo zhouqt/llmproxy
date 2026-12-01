@@ -20,6 +20,10 @@ automatic fallback when a provider hits its rate limit.
   `/v1/chat/completions` for GPT-5.x with `unsupported_api_for_model`).
 - **OpenAI Responses API passthrough** via `type: openai_responses` for
   upstreams that expose `/v1/responses` (direct OpenAI GPT-5.x, etc.).
+- **Dual-protocol gateways** via `type: gateway`: one upstream account
+  that exposes both an Anthropic and an OpenAI endpoint is served by the
+  endpoint native to each client protocol, under one cooldown and pacing
+  budget.
 - **OpenRouter, MiniMax, DeepSeek, OpenCode Zen, and any other
   OpenAI-compatible endpoint** supported out of the box.
 - **Per-provider proxy opt-in**: each provider declares whether it should
@@ -250,7 +254,7 @@ Response (HTTP 200):
 
 `providers[]` is in config declaration order. Per provider: `type` is the
 config tag (`github_copilot` / `anthropic` / `openai_compat` /
-`openai_responses`), `models` lists the client models whose fallback chain
+`openai_responses` / `gateway`), `models` lists the client models whose fallback chain
 includes the provider, and `last_error_status` / `cooling_down_remaining_secs`
 are non-null only while cooling. `summary` gives the counts. Designed for a
 Claude Code statusline hook — see `docs/PLANS/provider-status-endpoint.md`.
@@ -402,6 +406,50 @@ event-by-event (`response.output_text.delta` → `content_block_delta`,
 | `api_base`      | (required)| Base URL up to but not including `/responses`, e.g. `https://api.openai.com/v1` |
 | `model_rewrite` | `{}`      | Map of `incoming-model-name → upstream-model-name`    |
 | `use_proxy`     | `false`   |                                                      |
+
+### `gateway`
+
+One upstream account that exposes **both** an Anthropic-Messages endpoint
+and an OpenAI endpoint. Requests are served by the endpoint that speaks
+the client's protocol natively — conversion only happens when the
+matching endpoint is absent:
+
+| Inbound             | `anthropic:` configured   | otherwise                       |
+|---------------------|---------------------------|---------------------------------|
+| `POST /v1/messages` | native passthrough        | the OpenAI side's converter     |
+| `POST /v1/responses`| not served by this block  | `openai:` side, else protocol skip |
+
+Because the provider name is what the router keys on, both endpoints
+share a single cooldown entry, a single `rate_limit` window and a single
+`model_rewrite` table: a 429 from `/v1/messages` also skips
+`/v1/responses` for that gateway, which is the point — same account, same
+budget. The gateway never fails over between its own endpoints; fallback
+across providers is the chain's job.
+
+```yaml
+- name: deepseek_dual
+  type: gateway
+  api_key: "${DEEPSEEK_API_KEY}"        # default for both endpoints
+  anthropic:
+    api_base: "https://api.deepseek.com/anthropic"
+  openai:
+    api_base: "https://api.deepseek.com/v1"
+    api: chat                           # chat | responses (required)
+  model_rewrite:
+    "claude-sonnet-4.6": "deepseek-v4-flash"
+```
+
+| Field             | Default   | Notes                                                |
+|-------------------|-----------|------------------------------------------------------|
+| `name`            | (required)| Internal key                                         |
+| `api_key`         | (required unless every endpoint sets its own) | Default credential for both endpoints |
+| `anthropic`       | —         | Optional `{ api_base, api_key?, thinking_when_absent? }` |
+| `openai`          | —         | Optional `{ api_base, api_key?, api, reasoning_echo? }`; `api` is required and picks the wrapper |
+| `model_rewrite`   | `{}`      | Shared map of `incoming-model-name → upstream-model-name` |
+| `provider_routing`| —         | OpenRouter routing block; ignored with a warning on an `api: responses` endpoint |
+| `use_proxy`       | `false`   |                                                      |
+
+At least one of `anthropic:` / `openai:` must be present.
 
 #### `model_rewrite` and `can_serve_model`
 
