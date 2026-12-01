@@ -32,7 +32,7 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 
 use crate::anthropic::MessagesRequest;
-use crate::error::ProxyError;
+use crate::error::{OpenAiError, ProxyError};
 
 /// The effective inbound request-body limit, in bytes.
 ///
@@ -84,6 +84,60 @@ where
                 };
                 log_rejection(kind, content_length, limit);
                 Err(map_json_rejection(rejection, limit))
+            }
+        }
+    }
+}
+
+/// JSON extractor for the client-facing OpenAI Responses route.
+///
+/// Mirrors [`AppJson`] but renders rejections in the **OpenAI** error
+/// envelope (`{"error":{"message","type","code","param"}}`) instead of
+/// the Anthropic one. It has to be a separate extractor: an extractor's
+/// rejection bypasses the handler entirely, so a handler returning
+/// `Result<Response, OpenAiError>` cannot shape what the extractor
+/// emitted — a malformed body or an oversize one would otherwise leave
+/// the Anthropic envelope on a route whose clients only parse the OpenAI
+/// shape.
+///
+/// `expose` is fixed to `false`: the variants this extractor can
+/// produce (`BadRequest`, `PayloadTooLarge`) are client-side problems
+/// that never carry upstream text, so the flag does not change what
+/// they render.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenAiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OpenAiJson<T>
+where
+    Json<T>: FromRequest<S, Rejection = axum::extract::rejection::JsonRejection>,
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = OpenAiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let limit = req.extensions().get::<InboundBodyLimit>().map(|l| l.0);
+        let content_length = content_length_of(req.headers());
+        if !is_json_content_type(req.headers()) {
+            log_rejection("content_type", content_length, limit);
+            return Err(OpenAiError::new(
+                ProxyError::BadRequest("Content-Type must be application/json".to_string()),
+                false,
+            ));
+        }
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(OpenAiJson(value)),
+            Err(rejection) => {
+                let kind = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    "body_too_large"
+                } else {
+                    "json_invalid"
+                };
+                log_rejection(kind, content_length, limit);
+                Err(OpenAiError::new(
+                    map_json_rejection(rejection, limit),
+                    false,
+                ))
             }
         }
     }

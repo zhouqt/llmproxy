@@ -231,6 +231,11 @@ pub struct FunctionDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// Chat Completions strict-mode flag for this function. Carried so a
+    /// Responses-side `strict: true` tool survives the conversion to Chat;
+    /// `None` keeps the field absent from the wire (pre-existing shape).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 // ─── Response ────────────────────────────────────────────────────────────

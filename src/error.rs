@@ -109,6 +109,30 @@ pub enum ProxyError {
     #[error(transparent)]
     Schema(#[from] SchemaError),
 
+    /// The provider does not implement the OpenAI Responses protocol
+    /// (it only speaks Anthropic Messages). The provider trait's default
+    /// `responses_complete`/`responses_stream` return this so every
+    /// provider that does not override them is skipped automatically.
+    ///
+    /// This never reaches a client on its own: the router turns it into a
+    /// `LocalSkip` (protocol skip), moves to the next provider in the
+    /// chain, and records no cooldown — the provider is healthy, it just
+    /// speaks a different protocol.
+    #[error("provider does not support the OpenAI Responses protocol")]
+    ResponsesProtocolUnsupported,
+
+    /// The inbound request cannot be expressed in the target provider's
+    /// protocol (e.g. an OpenAI Responses request carrying
+    /// `previous_response_id` or an input item the Chat Completions
+    /// conversion cannot represent).
+    ///
+    /// A skip, not a failure: the router moves to the next provider,
+    /// records no cooldown and spends no retry budget — the provider did
+    /// nothing wrong. The `detail` names the unsupported piece (never
+    /// any credential material).
+    #[error("request cannot be converted to the provider's protocol: {detail}")]
+    RequestNotConvertible { detail: String },
+
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -151,6 +175,9 @@ impl ProxyError {
             // said, not what status it answered with.
             ProxyError::UpstreamText { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::Schema(_) => StatusCode::BAD_REQUEST,
+            // Defensive only: the router consumes this as a protocol skip
+            // before any response is built.
+            ProxyError::RequestNotConvertible { .. } => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -317,6 +344,125 @@ impl IntoResponse for ProxyError {
 }
 
 pub type Result<T> = std::result::Result<T, ProxyError>;
+
+/// An error rendered in the OpenAI error envelope.
+///
+/// The client-facing `/v1/responses` route speaks OpenAI, not Anthropic:
+/// a client that parses errors with the OpenAI SDK expects
+/// `{"error":{"message","type","code","param"}}` and nothing else. The
+/// Anthropic-shaped body `ProxyError::into_response` produces would
+/// break that parser, so the route renders through this type instead.
+///
+/// `expose` mirrors `server.expose_upstream_details`. With `false`, the
+/// upstream's own wording never reaches the client — not even the
+/// upstream body, which on this route is whatever the *upstream*
+/// returned (a Responses body for a Responses upstream, a Chat body for
+/// a Chat upstream). The operator keeps the full detail in the logs and
+/// in `/admin/usage`.
+#[derive(Debug)]
+pub struct OpenAiError {
+    pub err: ProxyError,
+    pub expose: bool,
+}
+
+impl OpenAiError {
+    pub fn new(err: ProxyError, expose: bool) -> Self {
+        Self { err, expose }
+    }
+}
+
+/// The OpenAI error envelope for a message/kind/code triple.
+///
+/// Shared by the error renderer and the auth middleware, which builds
+/// its own 401/429 envelopes for the `/v1/responses` route.
+pub fn openai_error_envelope(message: &str, kind: &str, code: Option<&str>) -> serde_json::Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": kind,
+            "code": code,
+            "param": null,
+        }
+    })
+}
+
+/// The OpenAI status code for an error.
+///
+/// Same as [`ProxyError::status_code`] except for the two variants that
+/// carry upstream text without a status of their own: on the Responses
+/// route they are gateway failures (502), not proxy failures (500).
+fn openai_status(err: &ProxyError) -> StatusCode {
+    match err {
+        ProxyError::UpstreamText { .. } | ProxyError::Http(_) => StatusCode::BAD_GATEWAY,
+        other => other.status_code(),
+    }
+}
+
+/// The OpenAI `type` / `code` pair for an error.
+fn openai_error_kind(err: &ProxyError) -> (&'static str, serde_json::Value) {
+    match err {
+        ProxyError::Unauthorized => ("invalid_request_error", json!("invalid_api_key")),
+        ProxyError::PayloadTooLarge { .. } => {
+            ("invalid_request_error", json!("request_too_large"))
+        }
+        ProxyError::BadRequest(_)
+        | ProxyError::RouterBadRequest { .. }
+        | ProxyError::RequestNotConvertible { .. }
+        | ProxyError::Schema(_) => ("invalid_request_error", serde_json::Value::Null),
+        ProxyError::AllProvidersCoolingDown { .. } => {
+            ("server_error", json!("service_unavailable"))
+        }
+        ProxyError::AllProvidersFailed { .. }
+        | ProxyError::Upstream { .. }
+        | ProxyError::UpstreamText { .. }
+        | ProxyError::Http(_) => ("api_error", serde_json::Value::Null),
+        _ => ("server_error", serde_json::Value::Null),
+    }
+}
+
+impl IntoResponse for OpenAiError {
+    fn into_response(self) -> Response {
+        // The failed-providers header names the backends that actually
+        // failed; the body of an `AllProvidersFailed` is the wrapped
+        // error's.
+        if let ProxyError::AllProvidersFailed { attempts, last, .. } = self.err {
+            let mut resp = OpenAiError {
+                err: *last,
+                expose: self.expose,
+            }
+            .into_response();
+            // The header names the backends that failed — deployment
+            // topology. It exists only when the deployment chose to
+            // expose upstream details (plan D5: this route must not
+            // reuse the Anthropic-shaped `without_upstream_details`,
+            // which would also rewrite an `Internal` 500 into a 502).
+            if self.expose && !attempts.is_empty() {
+                if let Ok(v) = format_attempts_header(&attempts).parse() {
+                    resp.headers_mut().insert("x-llmproxy-failed-providers", v);
+                }
+            }
+            return resp;
+        }
+
+        // With upstream details exposed, the upstream body is passed
+        // through verbatim — it is the upstream's own error shape and
+        // the operator asked for it.
+        if let ProxyError::Upstream { body, .. } = &self.err {
+            if self.expose {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+                    return (openai_status(&self.err), Json(parsed)).into_response();
+                }
+                let envelope = openai_error_envelope(body, "api_error", None);
+                return (openai_status(&self.err), Json(envelope)).into_response();
+            }
+        }
+
+        let (kind, code) = openai_error_kind(&self.err);
+        let message = self.err.client_message(self.expose);
+        let envelope = openai_error_envelope(&message, kind, code.as_str());
+        (openai_status(&self.err), Json(envelope)).into_response()
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -11,8 +11,9 @@ use crate::config::{Config, ModelConfig};
 
 use crate::cooldown::CooldownCache;
 use crate::error::{ProxyError, Result};
-use crate::providers::{ProviderOutput, SharedProvider};
+use crate::providers::{ProviderOutput, ResponsesOutput, SharedProvider};
 use crate::rate_limit::{ProviderRateLimiters, RateTicket, Throttled};
+use crate::responses::ResponsesRequest;
 use serde::Serialize;
 
 /// Detect "this upstream cannot serve the requested model" responses
@@ -118,6 +119,16 @@ pub enum LocalSkipReason {
     /// exhaustion, not an upstream fault. No cooldown is recorded;
     /// the very next request paces normally.
     Throttled,
+    /// The provider does not speak the inbound protocol — an
+    /// `anthropic` provider asked to serve a client-facing OpenAI
+    /// Responses request. The provider is healthy; it just speaks
+    /// another dialect, so **no cooldown is recorded** and no retry
+    /// budget is spent.
+    InboundProtocol,
+    /// The request cannot be expressed in the provider's protocol (e.g.
+    /// a Responses request the Chat Completions conversion cannot
+    /// represent). Same no-cooldown rule as `InboundProtocol`.
+    NotConvertible,
 }
 
 /// Why a streaming response terminated before normal completion. The
@@ -152,8 +163,13 @@ pub enum FailReason {
     /// rate limiters could not admit the request within `max_wait`.
     /// No upstream call fired and no cooldown was recorded.
     Throttled,
-    /// Mixed local-skip classes, no upstream attempt.
+    /// Mixed skip classes — chain contains more than one kind of skip
+    /// and no upstream attempt.
     Mixed,
+    /// Every step was a protocol skip (`InboundProtocol` /
+    /// `NotConvertible`) — the chain contains providers, but none of
+    /// them can serve this request's protocol. No upstream call fired.
+    ProtocolSkip,
 }
 
 impl std::fmt::Display for FailReason {
@@ -164,6 +180,7 @@ impl std::fmt::Display for FailReason {
             FailReason::ModelSkip => "model_skip",
             FailReason::Throttled => "throttled",
             FailReason::Mixed => "mixed",
+            FailReason::ProtocolSkip => "protocol_skip",
         })
     }
 }
@@ -182,15 +199,13 @@ impl RouteStep {
     /// lines. For a real upstream response this is the status code
     /// as a decimal string (`"429"`, `"503"`); for a local skip it's
     /// the reason name (`"cooldown"` / `"model_skip"` /
-    /// `"throttled"`).
+    /// `"throttled"` / `"protocol_skip"` / `"not_convertible"`).
     pub fn failure(&self) -> std::borrow::Cow<'static, str> {
         match self {
             RouteStep::Failed { status, .. } => std::borrow::Cow::Owned(status.to_string()),
-            RouteStep::LocalSkip { reason, .. } => std::borrow::Cow::Borrowed(match reason {
-                LocalSkipReason::Cooldown => "cooldown",
-                LocalSkipReason::ModelUnmapped => "model_skip",
-                LocalSkipReason::Throttled => "throttled",
-            }),
+            RouteStep::LocalSkip { reason, .. } => {
+                std::borrow::Cow::Borrowed(reason_label(*reason))
+            }
         }
     }
 
@@ -219,6 +234,76 @@ impl RouteStep {
 /// unreadable on the operator side anyway (plan §Phase 1 commit 7).
 const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 
+/// A chain entry after the pre-dispatch checks.
+///
+/// Shared by every chain walk (Messages complete/stream, Responses
+/// complete/stream) so "is this provider eligible?" is decided in one
+/// place: the cooldown check, the configured-name check and the
+/// model-mapping check are the same for all four paths.
+enum ChainEntry {
+    /// The provider is on cooldown. A `LocalSkip::Cooldown` step was
+    /// recorded.
+    Cooling,
+    /// The chain names a provider that is not configured. No step is
+    /// recorded: an unknown name is a configuration bug, not a routing
+    /// event (the pre-existing behaviour).
+    Unknown,
+    /// The provider's `model_rewrite` excludes the requested model. A
+    /// `LocalSkip::ModelUnmapped` step was recorded.
+    Unmappable,
+    /// Ready to dispatch.
+    Ready(SharedProvider),
+}
+
+/// What a failed provider attempt means for the chain.
+enum AttemptOutcome {
+    /// The failure was recorded (and the provider cooled down when the
+    /// error was cooldownable). The caller may retry the same provider
+    /// (non-streaming) or move on to the next one.
+    Recorded,
+    /// The error aborts the whole request — it is not a routing event.
+    Abort,
+}
+
+/// A provider error that means "this provider cannot serve this
+/// request at all" rather than "this provider is unhealthy".
+///
+/// Such an error is a **skip**: no cooldown is written, no retry
+/// budget is spent, and the chain moves to the next provider. The
+/// provider did nothing wrong — it either speaks another protocol or
+/// cannot express this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipReason {
+    /// The provider does not implement the inbound protocol.
+    InboundProtocol,
+    /// The request cannot be expressed in the provider's protocol.
+    NotConvertible,
+}
+impl SkipReason {
+    fn as_local_skip(&self) -> LocalSkipReason {
+        match self {
+            SkipReason::InboundProtocol => LocalSkipReason::InboundProtocol,
+            SkipReason::NotConvertible => LocalSkipReason::NotConvertible,
+        }
+    }
+}
+
+/// Classify a provider error: a skip (move on, don't punish the
+/// provider) or a real failure.
+fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
+    match err {
+        ProxyError::ResponsesProtocolUnsupported => Some(SkipReason::InboundProtocol),
+        ProxyError::RequestNotConvertible { .. } => Some(SkipReason::NotConvertible),
+        // `Schema` is produced by the Responses→Chat conversion (a
+        // schema that cannot be strictified). It is provider-specific:
+        // a passthrough provider in the same chain can still serve the
+        // request verbatim, so this is a local skip, not a chain abort
+        // (plan D4).
+        ProxyError::Schema(_) => Some(SkipReason::NotConvertible),
+        _ => None,
+    }
+}
+
 /// Derive the high-level `FailReason` for a fallback chain that
 /// produced no successful response. Returns `None` only for an empty
 /// slice — callers that hold a terminal-state slice always have at
@@ -230,7 +315,9 @@ const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 ///   error and the chain gave up)
 /// - all `LocalSkip` of one reason → that reason (`Cooldown` /
 ///   `ModelSkip` / `Throttled`)
-/// - mixed skip classes, no `Failed` → `Mixed`
+/// - all protocol skips (`InboundProtocol` / `NotConvertible`) →
+///   `ProtocolSkip`
+/// - more than one skip class, no `Failed` → `Mixed`
 pub fn derive_fail_reason(steps: &[RouteStep]) -> Option<FailReason> {
     if steps.is_empty() {
         return None;
@@ -241,6 +328,7 @@ pub fn derive_fail_reason(steps: &[RouteStep]) -> Option<FailReason> {
     let mut has_cooldown = false;
     let mut has_unmapped = false;
     let mut has_throttled = false;
+    let mut has_protocol = false;
     for s in steps {
         if s.is_upstream_failure() {
             return Some(FailReason::Upstream);
@@ -258,26 +346,36 @@ pub fn derive_fail_reason(steps: &[RouteStep]) -> Option<FailReason> {
                 reason: LocalSkipReason::Throttled,
                 ..
             } => has_throttled = true,
+            RouteStep::LocalSkip {
+                reason: LocalSkipReason::InboundProtocol,
+                ..
+            }
+            | RouteStep::LocalSkip {
+                reason: LocalSkipReason::NotConvertible,
+                ..
+            } => has_protocol = true,
             RouteStep::Failed { .. } => unreachable!("filtered above"),
         }
-        // Early exit: once two flags are set we know the answer is
-        // `Mixed` without scanning the rest.
-        if usize::from(has_cooldown)
-            + usize::from(has_unmapped)
-            + usize::from(has_throttled)
-            > 1
-        {
+        // Early exit: once two skip classes are seen we know the answer
+        // is `Mixed` without scanning the rest.
+        let classes =
+            has_cooldown as u8 + has_unmapped as u8 + has_throttled as u8 + has_protocol as u8;
+        if classes >= 2 {
             return Some(FailReason::Mixed);
         }
     }
-    match (has_cooldown, has_unmapped, has_throttled) {
-        (true, false, false) => Some(FailReason::Cooldown),
-        (false, true, false) => Some(FailReason::ModelSkip),
-        (false, false, true) => Some(FailReason::Throttled),
-        // More than one flag was set: the early-exit above returned
-        // `Some(Mixed)` before we reach this match. Listed so the
-        // compiler accepts the exhaustive tuple pattern.
-        _ => unreachable!("early-exit above returns Mixed when multiple flags are set"),
+    match (has_cooldown, has_unmapped, has_throttled, has_protocol) {
+        (true, false, false, false) => Some(FailReason::Cooldown),
+        (false, true, false, false) => Some(FailReason::ModelSkip),
+        (false, false, true, false) => Some(FailReason::Throttled),
+        (false, false, false, true) => Some(FailReason::ProtocolSkip),
+        // The multi-class cases are unreachable: the early-exit above
+        // returns `Some(Mixed)` as soon as two flags are set. The
+        // all-false case is unreachable too: a non-empty slice with no
+        // `Failed` implies at least one `LocalSkip`.
+        _ => unreachable!(
+            "derive_fail_reason: a non-empty slice without an upstream failure has exactly one skip class"
+        ),
     }
 }
 
@@ -545,6 +643,104 @@ impl Router {
         );
     }
 
+    /// Classify a chain entry: is this provider eligible to serve
+    /// `model` right now?
+    ///
+    /// Records the local-skip steps it decides on (cooldown, model
+    /// unmapped) so every chain walk reports the same steps in the same
+    /// order.
+    async fn classify_chain_entry(
+        &self,
+        name: &str,
+        model: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> ChainEntry {
+        if self.cooldown.is_cooling_down(name).await {
+            attempts.push(RouteStep::LocalSkip {
+                provider: name.to_string(),
+                reason: LocalSkipReason::Cooldown,
+            });
+            return ChainEntry::Cooling;
+        }
+        let Some(provider) = self.providers.get(name).cloned() else {
+            return ChainEntry::Unknown;
+        };
+        // Providers with a non-empty model_rewrite only accept names
+        // that are keys in their table. Skip them here so we don't
+        // forward an unmapped name upstream (which would surface as
+        // a misleading 400 and break the fallback chain) — see fix-R11.
+        if !provider.can_serve_model(model) {
+            tracing::debug!(
+                provider = name,
+                model = model,
+                "provider's model_rewrite does not include this model; skipping"
+            );
+            attempts.push(RouteStep::LocalSkip {
+                provider: name.to_string(),
+                reason: LocalSkipReason::ModelUnmapped,
+            });
+            return ChainEntry::Unmappable;
+        }
+        ChainEntry::Ready(provider)
+    }
+
+    /// Record a failed provider attempt and apply the cooldown policy.
+    ///
+    /// `Err` is returned only for errors that are neither cooldownable
+    /// nor model-unsupported: those abort the whole request (a bad
+    /// request shape is the client's problem, not a routing event).
+    async fn record_attempt_error(
+        &self,
+        name: &str,
+        model: &ModelConfig,
+        err: &ProxyError,
+        attempts: &mut Vec<RouteStep>,
+    ) -> AttemptOutcome {
+        if err.is_cooldownable() {
+            let ProxyError::Upstream { status, body } = err else {
+                // Cooldownable but without a status: nothing to record
+                // and nothing to cool down on.
+                return AttemptOutcome::Abort;
+            };
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: *status,
+                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
+            });
+            self.warn_on_routing_503(name, *status, body);
+            let ttl = if matches!(*status, 402 | 429) {
+                Duration::from_secs(model.cooldown_seconds)
+            } else {
+                Duration::from_secs(5)
+            };
+            self.cooldown.mark_cooldown(name, ttl, *status, body).await;
+            return AttemptOutcome::Recorded;
+        }
+        if is_model_unsupported(err) {
+            // The upstream explicitly told us this provider can't serve
+            // the requested model (HTTP 400 + body that mentions the
+            // model). Treat it like a cooldownable error so the router
+            // advances to the next provider instead of failing the whole
+            // request — see fix-R11. Use a short cooldown because the
+            // upstream's view of its model catalog could change, but
+            // record the attempt so the operator can see *why* this
+            // provider was skipped.
+            let ProxyError::Upstream { status, body } = err else {
+                return AttemptOutcome::Abort;
+            };
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: *status,
+                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
+            });
+            self.cooldown
+                .mark_cooldown(name, Duration::from_secs(60), *status, body)
+                .await;
+            return AttemptOutcome::Recorded;
+        }
+        AttemptOutcome::Abort
+    }
+
     /// Execute a complete request with retries across the chain.
     ///
     /// Returns the response, the attempt log, and the **serving
@@ -575,37 +771,18 @@ impl Router {
             if tried.contains(name) {
                 continue;
             }
-            if self.cooldown.is_cooling_down(name).await {
-                tried.push(name.clone());
-                attempts.push(RouteStep::LocalSkip {
-                    provider: name.clone(),
-                    reason: LocalSkipReason::Cooldown,
-                });
-                continue;
-            }
-            let Some(provider) = self.providers.get(name).cloned() else {
-                tried.push(name.clone());
-                continue;
-            };
-            // Providers with a non-empty model_rewrite only accept names
-            // that are keys in their table. Skip them here so we don't
-            // forward an unmapped name upstream (which would surface as
-            // a misleading 400 and break the fallback chain) — see fix-R11.
-            if !provider.can_serve_model(&req.model) {
-                tracing::debug!(
-                    provider = name.as_str(),
-                    model = req.model.as_str(),
-                    "provider's model_rewrite does not include this model; skipping"
-                );
-                unmappable.push(name.clone());
-                tried.push(name.clone());
-                attempts.push(RouteStep::LocalSkip {
-                    provider: name.clone(),
-                    reason: LocalSkipReason::ModelUnmapped,
-                });
-                continue;
-            }
             tried.push(name.clone());
+            let provider = match self
+                .classify_chain_entry(name, &req.model, &mut attempts)
+                .await
+            {
+                ChainEntry::Ready(provider) => provider,
+                ChainEntry::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                ChainEntry::Cooling | ChainEntry::Unknown => continue,
+            };
 
             // Log "fallback triggered" only when this is a fallback attempt
             // (not the first provider). The healthy path is covered by the
@@ -661,60 +838,19 @@ impl Router {
                         }
                         return Ok((out, attempts, Some(name.clone())));
                     }
-                    Err(e) if e.is_cooldownable() => {
-                        if let ProxyError::Upstream { status, body } = &e {
-                            attempts.push(RouteStep::Failed {
-                                provider: name.clone(),
-                                status: *status,
-                                body: crate::util::truncate_for_log(
-                                    body,
-                                    FAILED_BODY_LOG_CAP_BYTES,
-                                )
-                                .to_string(),
-                            });
-                            self.warn_on_routing_503(name, *status, body);
-                            let ttl = if matches!(*status, 402 | 429) {
-                                Duration::from_secs(model.cooldown_seconds)
-                            } else {
-                                Duration::from_secs(5)
-                            };
-                            self.cooldown.mark_cooldown(name, ttl, *status, &body).await;
-                            last_error = Some(e);
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                    Err(e) if is_model_unsupported(&e) => {
-                        // The upstream explicitly told us this provider can't
-                        // serve the requested model (HTTP 400 + body that
-                        // mentions "model" / "not supported"). Treat it like
-                        // a cooldownable error so the router advances to the
-                        // next provider in the chain instead of failing the
-                        // whole request — see fix-R11. Use a short cooldown
-                        // because the upstream's view of its model catalog
-                        // could change, but record the attempt so the
-                        // operator can see *why* this provider was skipped.
-                        if let ProxyError::Upstream { status, body } = &e {
-                            attempts.push(RouteStep::Failed {
-                                provider: name.clone(),
-                                status: *status,
-                                body: crate::util::truncate_for_log(
-                                    body,
-                                    FAILED_BODY_LOG_CAP_BYTES,
-                                )
-                                .to_string(),
-                            });
-                            self.cooldown
-                                .mark_cooldown(name, Duration::from_secs(60), *status, &body)
-                                .await;
-                            last_error = Some(e);
-                        } else {
-                            return Err(e);
-                        }
-                    }
                     Err(e) => {
-                        // Non-cooldownable error (e.g., bad request shape) — return immediately.
-                        return Err(e);
+                        match self
+                            .record_attempt_error(name, model, &e, &mut attempts)
+                            .await
+                        {
+                            AttemptOutcome::Recorded => {
+                                last_error = Some(e);
+                            }
+                            // Non-cooldownable error (e.g., bad request
+                            // shape) — return immediately: it is the
+                            // client's problem, not a routing event.
+                            AttemptOutcome::Abort => return Err(e),
+                        }
                     }
                 }
             }
@@ -789,35 +925,18 @@ impl Router {
             if tried.contains(name) {
                 continue;
             }
-            if self.cooldown.is_cooling_down(name).await {
-                tried.push(name.clone());
-                attempts.push(RouteStep::LocalSkip {
-                    provider: name.clone(),
-                    reason: LocalSkipReason::Cooldown,
-                });
-                continue;
-            }
-            let Some(provider) = self.providers.get(name).cloned() else {
-                tried.push(name.clone());
-                continue;
-            };
-            // Skip providers whose model_rewrite excludes this model —
-            // see fix-R11 and the matching comment in `complete()`.
-            if !provider.can_serve_model(&req.model) {
-                tracing::debug!(
-                    provider = name.as_str(),
-                    model = req.model.as_str(),
-                    "provider's model_rewrite does not include this model; skipping"
-                );
-                unmappable.push(name.clone());
-                tried.push(name.clone());
-                attempts.push(RouteStep::LocalSkip {
-                    provider: name.clone(),
-                    reason: LocalSkipReason::ModelUnmapped,
-                });
-                continue;
-            }
             tried.push(name.clone());
+            let provider = match self
+                .classify_chain_entry(name, &req.model, &mut attempts)
+                .await
+            {
+                ChainEntry::Ready(provider) => provider,
+                ChainEntry::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                ChainEntry::Cooling | ChainEntry::Unknown => continue,
+            };
 
             // Log "fallback triggered" only when this is a fallback attempt
             // (not the first provider). The healthy path is covered by the
@@ -865,47 +984,18 @@ impl Router {
             };
             match provider.stream(req, &HashMap::new()).await {
                 Ok(out) => return Ok((provider, out, attempts, ticket)),
-                Err(e) if e.is_cooldownable() => {
-                    if let ProxyError::Upstream { status, body } = &e {
-                        attempts.push(RouteStep::Failed {
-                            provider: name.clone(),
-                            status: *status,
-                            body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES)
-                                .to_string(),
-                        });
-                        self.warn_on_routing_503(name, *status, body);
-                        let ttl = if matches!(*status, 402 | 429) {
-                            Duration::from_secs(model.cooldown_seconds)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        self.cooldown.mark_cooldown(name, ttl, *status, &body).await;
-                        last_error = Some(e);
-                        continue;
-                    } else {
-                        return Err(e);
+                Err(e) => {
+                    match self
+                        .record_attempt_error(name, model, &e, &mut attempts)
+                        .await
+                    {
+                        AttemptOutcome::Recorded => {
+                            last_error = Some(e);
+                            continue;
+                        }
+                        AttemptOutcome::Abort => return Err(e),
                     }
                 }
-                Err(e) if is_model_unsupported(&e) => {
-                    // Same model-unsupported skip as in `complete()` —
-                    // see fix-R11.
-                    if let ProxyError::Upstream { status, body } = &e {
-                        attempts.push(RouteStep::Failed {
-                            provider: name.clone(),
-                            status: *status,
-                            body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES)
-                                .to_string(),
-                        });
-                        self.cooldown
-                            .mark_cooldown(name, Duration::from_secs(60), *status, &body)
-                            .await;
-                        last_error = Some(e);
-                        continue;
-                    } else {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(e),
             }
         }
 
@@ -997,6 +1087,85 @@ impl Router {
         }
     }
 
+    /// The Responses twin of [`Router::acquire_rate_ticket`]: same
+    /// limiter, same throttle semantics, a different estimate source
+    /// (the raw Responses body, whose client-facing token count has no
+    /// `MessagesRequest` to derive from).
+    async fn acquire_responses_rate_ticket(
+        &self,
+        name: &str,
+        raw: &serde_json::Value,
+        est_cache: Option<u64>,
+    ) -> std::result::Result<Option<RateTicket>, Throttled> {
+        let Some(limiter) = self.rate_limits.get(name) else {
+            return Ok(None);
+        };
+        let est = if limiter.needs_token_estimate() {
+            est_cache.unwrap_or_else(|| Self::responses_text_estimate(raw))
+        } else {
+            0
+        };
+        limiter.acquire(est).await.map(Some)
+    }
+
+    /// [`Router::chain_token_estimate`] for the Responses route.
+    ///
+    /// Same shape as the Messages estimate: the request-text heuristic
+    /// plus the output reserve. The reserve is the client's
+    /// `max_output_tokens` — the Responses twin of `max_tokens` — so a
+    /// `tpm` sized as "typical input + max_tokens" stays binding the way
+    /// the documented invariant assumes.
+    fn responses_token_estimate(
+        &self,
+        chain: &[String],
+        raw: &serde_json::Value,
+    ) -> Option<u64> {
+        let needed = chain.iter().any(|name| {
+            self.rate_limits
+                .get(name)
+                .map(|l| l.needs_token_estimate())
+                .unwrap_or(false)
+        });
+        if needed {
+            Some(Self::responses_text_estimate(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Input heuristic + the `max_output_tokens` reserve for one raw
+    /// Responses body.
+    fn responses_text_estimate(raw: &serde_json::Value) -> u64 {
+        let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
+        let reserve = raw
+            .get("max_output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        input.saturating_add(reserve)
+    }
+
+    /// Total tokens a Responses JSON output reports — the figure that
+    /// replaces the pre-flight estimate in the rate-limit token window.
+    /// The Responses API carries an explicit `total_tokens`; when it is
+    /// absent, input + output is the same number. A stream settles from
+    /// the terminal event instead, in the server wrapper.
+    pub(crate) fn extract_responses_usage_total(out: &ResponsesOutput) -> u64 {
+        let ResponsesOutput::Json(v) = out else {
+            return 0;
+        };
+        let num = |v: &serde_json::Value| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0)
+        };
+        let usage = &v["usage"];
+        let explicit = num(&usage["total_tokens"]);
+        if explicit > 0 {
+            return explicit;
+        }
+        num(&usage["input_tokens"]) + num(&usage["output_tokens"])
+    }
+
     /// Total tokens (input + output + cache writes) the upstream
     /// reports for a completed response — the figure that replaces the
     /// pre-flight estimate in the rate-limit token window. Mirrors
@@ -1018,6 +1187,278 @@ impl Router {
         num(&usage["input_tokens"])
             + num(&usage["output_tokens"])
             + num(&usage["cache_creation_input_tokens"])
+    }
+
+    /// Execute a client-facing OpenAI Responses request (`POST
+    /// /v1/responses`) with retries across the chain.
+    ///
+    /// Returns the response, the attempt log and the serving provider's
+    /// name — the same triple `complete` returns, so the server layer
+    /// records usage and builds the `x-llmproxy-failed-providers` header
+    /// the same way on both paths. The fourth element is the rate-limit
+    /// ticket (absent when the provider has no `rate_limit` block); it
+    /// is already settled for a JSON answer, and the caller only needs
+    /// it to release the concurrency slot — which dropping it does.
+    pub async fn responses_complete(
+        &self,
+        model: &ModelConfig,
+        req: &ResponsesRequest,
+        raw: &serde_json::Value,
+    ) -> Result<(ResponsesOutput, Vec<RouteStep>, Option<String>, Option<RateTicket>)> {
+        let (provider, output, attempts, ticket) = self
+            .responses_chain(model, req, raw, false)
+            .await?;
+        let name = provider.name().to_string();
+        Ok((output, attempts, Some(name), ticket))
+    }
+
+    /// Streaming counterpart of [`Router::responses_complete`]. Returns
+    /// the serving provider alongside the stream so the server can
+    /// report it, plus the rate-limit ticket, which rides with the stream
+    /// exactly as it does on the Messages path (settled at the terminal
+    /// frame, released when the body is dropped).
+    pub async fn responses_stream(
+        &self,
+        model: &ModelConfig,
+        req: &ResponsesRequest,
+        raw: &serde_json::Value,
+    ) -> Result<(SharedProvider, ResponsesOutput, Vec<RouteStep>, Option<RateTicket>)> {
+        self.responses_chain(model, req, raw, true).await
+    }
+
+    /// The shared chain walk behind the client-facing Responses path.
+    ///
+    /// Behaves like `complete`/`stream` — same pre-dispatch
+    /// classification, same cooldown policy, same retry accounting —
+    /// with one addition: a provider that cannot serve the request
+    /// *at all* (it speaks another protocol, or the request cannot be
+    /// expressed in its protocol) is **skipped**, not failed. A skip
+    /// records no cooldown and spends no retry budget: the provider is
+    /// healthy, it just cannot serve this particular request.
+    async fn responses_chain(
+        &self,
+        model: &ModelConfig,
+        req: &ResponsesRequest,
+        raw: &serde_json::Value,
+        streaming: bool,
+    ) -> Result<(SharedProvider, ResponsesOutput, Vec<RouteStep>, Option<RateTicket>)> {
+        let mut attempts: Vec<RouteStep> = Vec::new();
+        let mut last_error: Option<ProxyError> = None;
+        let mut tried: Vec<String> = Vec::new();
+        let mut unmappable: Vec<String> = Vec::new();
+        let chain: Vec<String> = model.chain().map(String::from).collect();
+        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
+        let token_estimate = self.responses_token_estimate(&chain, raw);
+
+        for name in &chain {
+            if tried.contains(name) {
+                continue;
+            }
+            tried.push(name.clone());
+            let provider = match self
+                .classify_chain_entry(name, &req.model, &mut attempts)
+                .await
+            {
+                ChainEntry::Ready(provider) => provider,
+                ChainEntry::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                ChainEntry::Cooling | ChainEntry::Unknown => continue,
+            };
+
+            if !attempts.is_empty() {
+                let last = attempts.last().expect("non-empty checked above");
+                tracing::info!(
+                    model = req.model.as_str(),
+                    provider = %last.provider(),
+                    failure = %last.failure(),
+                    "fallback triggered"
+                );
+            }
+
+            // Streaming has no inner retry (a stream is one HTTP request
+            // whose bytes belong to the client); the non-streaming path
+            // retries the same provider up to `max_retries_per_provider`.
+            let attempts_allowed = if streaming {
+                1
+            } else {
+                model.max_retries_per_provider
+            };
+            for _ in 0..attempts_allowed {
+                // Client-side pacing gate, at the same position as on
+                // the Messages path: pre-first-byte, re-acquired on
+                // every retry, and a throttle is a local skip — never a
+                // cooldown (pacing exhaustion is transient local state,
+                // not an upstream fault).
+                let ticket = match self
+                    .acquire_responses_rate_ticket(name, raw, token_estimate)
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(th) => {
+                        tracing::warn!(
+                            provider = name.as_str(),
+                            eta_ms = th.eta.as_millis() as u64,
+                            "provider throttled by local rate limit; moving to the next chain entry"
+                        );
+                        attempts.push(RouteStep::LocalSkip {
+                            provider: name.clone(),
+                            reason: LocalSkipReason::Throttled,
+                        });
+                        break;
+                    }
+                };
+                let result = if streaming {
+                    provider
+                        .responses_stream(req, raw, &HashMap::new())
+                        .await
+                } else {
+                    provider
+                        .responses_complete(req, raw, &HashMap::new())
+                        .await
+                };
+                match result {
+                    Ok(out) => {
+                        // Non-streaming answers settle their window
+                        // estimate right here; a stream hands the
+                        // ticket to the server wrapper so the estimate
+                        // is replaced by the terminal event's usage and
+                        // the concurrency slot is held for as long as
+                        // the body is being written.
+                        // `settle` consumes the ticket (it carries the
+                        // concurrency permit), so a settled ticket is
+                        // spent — the caller has nothing left to release.
+                        let ticket = if streaming {
+                            ticket
+                        } else {
+                            if let Some(t) = ticket {
+                                t.settle(Self::extract_responses_usage_total(&out));
+                            }
+                            None
+                        };
+                        return Ok((provider, out, attempts, ticket));
+                    }
+                    Err(e) => {
+                        if let Some(skip) = classify_provider_error(&e) {
+                            // The provider cannot serve this request at
+                            // all. Move on without punishing it: no
+                            // cooldown, no retry budget, and the attempt
+                            // log names the reason.
+                            let reason = skip.as_local_skip();
+                            tracing::debug!(
+                                provider = name.as_str(),
+                                model = req.model.as_str(),
+                                failure = %reason_label(reason),
+                                "provider skipped for the Responses protocol; advancing the chain"
+                            );
+                            attempts.push(RouteStep::LocalSkip {
+                                provider: name.clone(),
+                                reason,
+                            });
+                            // The ticket was acquired before the call
+                            // (every dispatch point re-acquires), but
+                            // nothing was sent: give the rpm/tpm
+                            // capacity back instead of leaving the
+                            // estimate charged for the window. A skip
+                            // must cost the provider nothing.
+                            if let Some(t) = ticket {
+                                t.refund();
+                            }
+                            // Next provider in the chain — retrying the
+                            // same one would produce the same skip.
+                            break;
+                        }
+                        match self
+                            .record_attempt_error(name, model, &e, &mut attempts)
+                            .await
+                        {
+                            AttemptOutcome::Recorded => {
+                                last_error = Some(e);
+                            }
+                            AttemptOutcome::Abort => return Err(e),
+                        }
+                    }
+                }
+            }
+
+            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
+            if failed_count >= max_total {
+                break;
+            }
+        }
+
+        if let Some(err) = last_error {
+            return Err(ProxyError::AllProvidersFailed {
+                model: model.name.clone(),
+                attempts,
+                last: Box::new(err),
+            });
+        }
+        if !unmappable.is_empty() && unmappable.len() == chain.len() {
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
+                    model.name,
+                    req.model,
+                    unmappable.len()
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        // Every provider in the chain answered "I cannot serve this
+        // request" (wrong protocol, or the request cannot be expressed).
+        // No upstream call ever fired, so this is a client-visible
+        // configuration problem, not an outage: report it as a 400 that
+        // names each provider and its reason.
+        //
+        // The test is over the *attempt log*, not over the dispatched
+        // count: a chain that mixes protocol skips with cooldowns (or
+        // model_rewrite misses) is only "unusable" for a transient
+        // reason, so it must stay `AllProvidersCoolingDown` — that is
+        // what the client's retry loop is for.
+        let all_protocol_skips = !attempts.is_empty()
+            && attempts.iter().all(|step| {
+                matches!(
+                    step,
+                    RouteStep::LocalSkip {
+                        reason: LocalSkipReason::InboundProtocol
+                            | LocalSkipReason::NotConvertible,
+                        ..
+                    }
+                )
+            });
+        if all_protocol_skips {
+            let detail = attempts
+                .iter()
+                .map(RouteStep::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' through the OpenAI Responses API ({})",
+                    model.name, req.model, detail
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        Err(ProxyError::AllProvidersCoolingDown {
+            model: model.name.clone(),
+            attempts: std::mem::take(&mut attempts),
+            retry_after_secs: None,
+        })
+    }
+}
+
+/// The operator-facing label of a local skip reason. Shared by the
+/// attempt log (`failure=`) and the Responses terminal-state message.
+fn reason_label(reason: LocalSkipReason) -> &'static str {
+    match reason {
+        LocalSkipReason::Cooldown => "cooldown",
+        LocalSkipReason::ModelUnmapped => "model_skip",
+        LocalSkipReason::InboundProtocol => "protocol_skip",
+        LocalSkipReason::Throttled => "throttled",
+        LocalSkipReason::NotConvertible => "not_convertible",
     }
 }
 
@@ -1582,7 +2023,7 @@ mod tests {
                     headers: std::collections::BTreeMap::new(),
                     rate_limit: Some(RateLimitConfig {
                         rpm: Some(1),
-                        tpm: None,
+                        tpm: Some(100_000),
                         max_concurrency: None,
                         max_wait_ms: Some(0),
                     }),
@@ -3218,6 +3659,7 @@ mod tests {
                 call_count: AtomicU32::new(0),
             }) as SharedProvider,
         );
+
         let cfg = Config {
             server: Default::default(),
             proxy: Default::default(),
@@ -3243,6 +3685,128 @@ mod tests {
                 cooldown_seconds: 60,
                 max_retries_per_provider: 1,
                 max_retries_total: 1,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    // --- OpenAI Responses chain walk (Phase 2) -------------------------
+
+    /// A provider whose `responses_complete`/`responses_stream` behaviour
+    /// is configurable: it either serves the request, skips it for a
+    /// protocol reason, or fails like a normal upstream.
+    struct ResponsesMockProvider {
+        name: String,
+        /// `None` → serve. `Some(reason)` → skip with that reason.
+        skip: Option<SkipReason>,
+        /// Serve but fail the upstream call with this status first.
+        fail_status: Option<u16>,
+        calls: AtomicU32,
+    }
+
+    enum ResponsesMockOutcome {
+        Serve,
+        Skip(SkipReason),
+    }
+
+    impl ResponsesMockProvider {
+        fn serving(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: None,
+                fail_status: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn skipping(name: &str, reason: SkipReason) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: Some(reason),
+                fail_status: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn outcome(&self) -> ResponsesMockOutcome {
+            match self.skip {
+                Some(r) => ResponsesMockOutcome::Skip(r),
+                None => ResponsesMockOutcome::Serve,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ResponsesMockProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn responses_complete(
+            &self,
+            _req: &ResponsesRequest,
+            _raw: &serde_json::Value,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ResponsesOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(status) = self.fail_status {
+                return Err(ProxyError::Upstream {
+                    status,
+                    body: "upstream said no".into(),
+                });
+            }
+            match self.outcome() {
+                ResponsesMockOutcome::Skip(SkipReason::InboundProtocol) => {
+                    Err(ProxyError::ResponsesProtocolUnsupported)
+                }
+                ResponsesMockOutcome::Skip(SkipReason::NotConvertible) => {
+                    Err(ProxyError::RequestNotConvertible {
+                        detail: "cannot be expressed".into(),
+                    })
+                }
+                ResponsesMockOutcome::Serve => Ok(ResponsesOutput::Json(serde_json::json!({
+                    "id": "resp_ok",
+                    "object": "response",
+                    "model": "m",
+                    "status": "completed"
+                }))),
+            }
+        }
+    }
+
+    /// Build a router whose chain is `primary` → `backup`, with the two
+    /// given providers.
+    fn build_responses_router(
+        primary: Arc<ResponsesMockProvider>,
+        backup: Arc<ResponsesMockProvider>,
+    ) -> Router {
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary as SharedProvider);
+        providers.insert("backup".to_string(), backup as SharedProvider);
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 2,
+                max_retries_total: 3,
             }],
             ..Config::default()
         };
@@ -3429,5 +3993,464 @@ mod tests {
             !log.contains("upstream 503 on a provider with provider_routing"),
             "a 429 must not warn: {log}"
         );
+    }
+
+    #[test]
+    fn responses_token_estimate_mirrors_the_messages_twin() {
+        let chain = vec!["primary".to_string()];
+        let raw = serde_json::json!({"model": "m", "input": "hi there"});
+
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(rpm_only.responses_token_estimate(&chain, &raw), None);
+
+        let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let est = with_tpm
+            .responses_token_estimate(&chain, &raw)
+            .expect("tpm needs it");
+        assert!(est > 0);
+
+        // The reserve is part of the estimate, exactly as `max_tokens`
+        // is on the Messages path: a tpm sized as "input + max_tokens"
+        // must stay binding.
+        let reserved = serde_json::json!({
+            "model": "m",
+            "input": "hi there",
+            "max_output_tokens": 4096
+        });
+        let with_reserve = with_tpm
+            .responses_token_estimate(&chain, &reserved)
+            .expect("tpm needs it");
+        assert!(
+            with_reserve >= est + 4096,
+            "max_output_tokens must inflate the estimate ({with_reserve} vs {est})"
+        );
+    }
+
+    #[test]
+    fn responses_usage_total_prefers_the_explicit_total() {
+        let json_out = |usage: serde_json::Value| {
+            ResponsesOutput::Json(serde_json::json!({
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "usage": usage
+            }))
+        };
+        assert_eq!(
+            Router::extract_responses_usage_total(&json_out(
+                serde_json::json!({"input_tokens": 5, "output_tokens": 7, "total_tokens": 12})
+            )),
+            12
+        );
+        // No `total_tokens` — the sum is the same figure.
+        assert_eq!(
+            Router::extract_responses_usage_total(&json_out(
+                serde_json::json!({"input_tokens": 5, "output_tokens": 7})
+            )),
+            12
+        );
+        // No usage at all: the estimate stays charged (conservative).
+        assert_eq!(
+            Router::extract_responses_usage_total(&json_out(serde_json::json!({}))),
+            0
+        );
+        // A stream output never settles from here; the server wrapper
+        // settles it at the terminal event.
+        assert_eq!(
+            Router::extract_responses_usage_total(&ResponsesOutput::Stream(Box::new(
+                futures_util::stream::empty()
+            ))),
+            0
+        );
+    }
+
+    /// Build a Responses router whose `primary` carries a tight rate
+    /// limit (one rpm, a tpm high enough not to bind) and whose `backup`
+    /// carries none.
+    fn build_responses_rate_limited_router(primary: Arc<ResponsesMockProvider>) -> Router {
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary.clone() as SharedProvider);
+        providers.insert("backup".to_string(), backup as SharedProvider);
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![
+                ProviderConfig::OpenaiCompat {
+                    name: "primary".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: Some(RateLimitConfig {
+                        rpm: Some(1),
+                        tpm: None,
+                        max_concurrency: None,
+                        max_wait_ms: Some(0),
+                    }),
+                },
+                ProviderConfig::OpenaiCompat {
+                    name: "backup".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+            ],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 3,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    #[tokio::test]
+    async fn responses_throttle_is_a_local_skip_without_cooldown() {
+        let primary = Arc::new(ResponsesMockProvider::serving("primary"));
+        let router = build_responses_rate_limited_router(primary.clone());
+        let model = router.find_model("m").unwrap();
+
+        // First request consumes the single rpm slot on the primary.
+        let (_, _, served, _ticket) = router
+            .responses_complete(
+                model,
+                &dummy_responses_request(),
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("the primary serves the first request");
+        assert_eq!(served.as_deref(), Some("primary"));
+
+        // Second request: the gate refuses pre-dispatch, the chain
+        // advances, and the provider is NOT cooled down — pacing
+        // exhaustion is transient local state.
+        let (_, attempts, served, _ticket) = router
+            .responses_complete(
+                model,
+                &dummy_responses_request(),
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("the backup serves the throttled request");
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].render(), "primary:throttled");
+        assert!(!attempts[0].is_upstream_failure());
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+        assert_eq!(
+            primary.calls.load(Ordering::SeqCst),
+            1,
+            "a throttled dispatch never reaches the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protocol_skip_refunds_the_rate_ticket() {
+        // The gate runs before the provider call, so a skip has already
+        // charged the rpm/tpm windows. A provider that cannot serve the
+        // request must not lose capacity for it: without the refund its
+        // `/v1/messages` traffic would be throttled by requests that
+        // were never sent.
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let router = build_responses_rate_limited_router(primary.clone());
+        let model = router.find_model("m").unwrap();
+        let raw = serde_json::json!({"model": "m", "input": "hi"});
+
+        for _ in 0..3 {
+            let (_, attempts, served, _ticket) = router
+                .responses_complete(model, &dummy_responses_request(), &raw)
+                .await
+                .expect("the backup serves the request");
+            assert_eq!(served.as_deref(), Some("backup"));
+            assert_eq!(
+                attempts[0].render(),
+                "primary:protocol_skip",
+                "a refunded skip is still a protocol skip, never a throttle"
+            );
+        }
+
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(
+            limiter.charged_tokens(),
+            0,
+            "a skip must return the token estimate"
+        );
+        // The skip is decided by the provider's own method (that is how
+        // a real `anthropic` provider reports "wrong protocol"), so the
+        // call counter advances — what must not happen is a charged
+        // window, asserted above.
+        let _ = &primary;
+    }
+
+    fn dummy_responses_request() -> ResponsesRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "input": "hi"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_protocol_skip_advances_the_chain_without_cooldown() {
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary.clone(), backup.clone());
+
+        let model = router.find_model("m").unwrap();
+        let (out, attempts, served, _ticket) = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .expect("the backup provider serves the request");
+
+        assert!(matches!(out, ResponsesOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        // The skip is recorded, the serving provider is not.
+        assert_eq!(attempts.len(), 1);
+        match &attempts[0] {
+            RouteStep::LocalSkip { provider, reason } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(*reason, LocalSkipReason::InboundProtocol);
+            }
+            other => panic!("expected a LocalSkip, got {other:?}"),
+        }
+        // A protocol skip must NOT cool the provider down — it is healthy,
+        // it just speaks another dialect.
+        assert!(
+            !router.cooldown().is_cooling_down("primary").await,
+            "a protocol skip must not write a cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_not_convertible_skip_is_recorded_and_advances() {
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::NotConvertible,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary.clone(), backup.clone());
+
+        let model = router.find_model("m").unwrap();
+        let (_, attempts, served, _ticket) = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .expect("the backup provider serves the request");
+
+        assert_eq!(served.as_deref(), Some("backup"));
+        match &attempts[0] {
+            RouteStep::LocalSkip { provider, reason } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(*reason, LocalSkipReason::NotConvertible);
+            }
+            other => panic!("expected a LocalSkip, got {other:?}"),
+        }
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn responses_skip_spends_no_retry_budget() {
+        // max_retries_total is 3 in the fixture; a protocol skip must
+        // not count against it — the request still reaches the backup.
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary.clone(), backup.clone());
+
+        let model = router.find_model("m").unwrap();
+        let (_, _, served, _ticket) = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .expect("the backup provider serves the request");
+        assert_eq!(served.as_deref(), Some("backup"));
+        // The skipped provider was dispatched exactly once: the skip is
+        // not retried against the same provider.
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn responses_all_skipped_is_a_400_naming_every_provider() {
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::skipping(
+            "backup",
+            SkipReason::NotConvertible,
+        ));
+        let router = build_responses_router(primary.clone(), backup.clone());
+
+        let model = router.find_model("m").unwrap();
+        let err = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .err()
+            .expect("every provider skipped → the request cannot be served");
+        match err {
+            ProxyError::RouterBadRequest { message, attempts } => {
+                assert!(message.contains("primary:protocol_skip"), "{message}");
+                assert!(message.contains("backup:not_convertible"), "{message}");
+                assert_eq!(attempts.len(), 2);
+            }
+            other => panic!("expected RouterBadRequest, got {other:?}"),
+        }
+        // No upstream call fired, so nothing was cooled down.
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+        assert!(!router.cooldown().is_cooling_down("backup").await);
+    }
+
+    #[tokio::test]
+    async fn responses_cooldown_mixed_with_a_protocol_skip_stays_cooling_down() {
+        // A chain whose entries are "cannot serve" plus "try again
+        // later" is not a configuration dead end: the 400 terminal is
+        // reserved for a chain that holds *only* protocol skips. Here
+        // the cooldown must win, and the attempt log keeps both
+        // reasons side by side.
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary.clone(), backup.clone());
+        router
+            .cooldown()
+            .mark_cooldown("backup", Duration::from_secs(60), 429, "rate limited")
+            .await;
+
+        let model = router.find_model("m").unwrap();
+        let err = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .err()
+            .expect("every provider is unusable right now");
+        match err {
+            ProxyError::AllProvidersCoolingDown { attempts, .. } => {
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[0].render(), "primary:protocol_skip");
+                assert_eq!(attempts[1].render(), "backup:cooldown");
+            }
+            other => panic!("expected AllProvidersCoolingDown, got {other:?}"),
+        }
+        assert_eq!(
+            backup.calls.load(Ordering::SeqCst),
+            0,
+            "a cooling provider is never dispatched"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_upstream_failure_still_falls_back_and_cools_down() {
+        let primary = Arc::new(ResponsesMockProvider {
+            name: "primary".into(),
+            skip: None,
+            fail_status: Some(429),
+            calls: AtomicU32::new(0),
+        });
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary.clone(), backup.clone());
+
+        let model = router.find_model("m").unwrap();
+        let (_, attempts, served, _ticket) = router
+            .responses_complete(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .expect("the backup provider serves the request");
+
+        assert_eq!(served.as_deref(), Some("backup"));
+        // `max_retries_per_provider` is 2 in the fixture, so the failing
+        // primary was tried twice and both attempts are recorded.
+        assert_eq!(attempts.len(), 2);
+        for step in &attempts {
+            assert!(
+                matches!(
+                    step,
+                    RouteStep::Failed {
+                        provider: _,
+                        status: 429,
+                        ..
+                    }
+                ),
+                "expected a 429 failure, got {step:?}"
+            );
+        }
+        // A real upstream failure DOES cool the provider down.
+        assert!(router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_uses_the_same_skip_rules() {
+        let primary = Arc::new(ResponsesMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ResponsesMockProvider::serving("backup"));
+        let router = build_responses_router(primary, backup);
+
+        let model = router.find_model("m").unwrap();
+        // The streaming backup provider has no `responses_stream`
+        // override, so it inherits the trait default (protocol
+        // unsupported) — the whole chain is skipped, which must be a
+        // 400 with per-provider reasons, exactly like the non-streaming
+        // path.
+        let err = router
+            .responses_stream(model, &dummy_responses_request(), &serde_json::json!({}))
+            .await
+            .err()
+            .expect("no provider speaks the Responses protocol");
+        match err {
+            ProxyError::RouterBadRequest { message, .. } => {
+                assert!(message.contains("protocol_skip"), "{message}");
+            }
+            other => panic!("expected RouterBadRequest, got {other:?}"),
+        }
+    }
+
+    /// A schema the Responses→Chat conversion cannot strictify is a
+    /// provider-specific failure: a passthrough provider in the same
+    /// chain can still serve the request. It must be a local skip, never
+    /// a chain abort (plan D4).
+    #[test]
+    fn a_schema_failure_is_classified_as_a_not_convertible_skip() {
+        let err = ProxyError::Schema(crate::conversion::util::SchemaError {
+            message: "strictify_schema: external $ref at /x not supported".into(),
+        });
+        assert!(matches!(
+            classify_provider_error(&err),
+            Some(SkipReason::NotConvertible)
+        ));
     }
 }

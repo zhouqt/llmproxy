@@ -197,8 +197,8 @@ impl ResponsesStreamTranslator {
     pub fn push_event(&mut self, event: &ResponsesStreamEvent) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         match event {
-            ResponsesStreamEvent::ResponseCreated { response }
-            | ResponsesStreamEvent::ResponseInProgress { response } => {
+            ResponsesStreamEvent::ResponseCreated { response, .. }
+            | ResponsesStreamEvent::ResponseInProgress { response, .. } => {
                 self.ensure_started(&mut out);
                 // Capture id/model from the response in case it differs.
                 if !response.id.is_empty() {
@@ -208,7 +208,7 @@ impl ResponsesStreamTranslator {
                     self.model = response.model.clone();
                 }
             }
-            ResponsesStreamEvent::ResponseOutputItemAdded { output_index, item } => {
+            ResponsesStreamEvent::ResponseOutputItemAdded { output_index, item, .. } => {
                 self.ensure_started(&mut out);
                 // Hosted tools (web_search_call) and unknown/reasoning
                 // items don't produce content blocks — skip them here so
@@ -335,7 +335,9 @@ impl ResponsesStreamTranslator {
             // Anthropic has no reasoning-summary concept; the summary events
             // are tolerated (modeled) but produce no output.
             ResponsesStreamEvent::ResponseReasoningSummaryTextDelta { .. }
-            | ResponsesStreamEvent::ResponseReasoningSummaryTextDone { .. } => {}
+            | ResponsesStreamEvent::ResponseReasoningSummaryTextDone { .. }
+            | ResponsesStreamEvent::ResponseReasoningSummaryPartAdded { .. }
+            | ResponsesStreamEvent::ResponseReasoningSummaryPartDone { .. } => {}
             ResponsesStreamEvent::ResponseRefusalDelta {
                 output_index,
                 delta,
@@ -363,7 +365,9 @@ impl ResponsesStreamTranslator {
                 });
             }
             ResponsesStreamEvent::ResponseRefusalDone {
-                output_index, text, ..
+                output_index,
+                refusal,
+                ..
             } => {
                 // Close the refusal/text block. If no delta was seen (rare:
                 // upstream sends the full refusal only on .done), emit the
@@ -376,7 +380,9 @@ impl ResponsesStreamTranslator {
                 if !self.deltas_seen.contains(&block_idx) {
                     out.push(StreamEvent::ContentBlockDelta {
                         index: block_idx,
-                        delta: BlockDelta::TextDelta { text: text.clone() },
+                        delta: BlockDelta::TextDelta {
+                            text: refusal.clone(),
+                        },
                     });
                 }
                 if self.closed_blocks.insert(block_idx) {
@@ -449,8 +455,8 @@ impl ResponsesStreamTranslator {
             ResponsesStreamEvent::ResponseWebSearchCallInProgress { .. }
             | ResponsesStreamEvent::ResponseWebSearchCallSearching { .. }
             | ResponsesStreamEvent::ResponseWebSearchCallCompleted { .. } => {}
-            ResponsesStreamEvent::ResponseCompleted { response }
-            | ResponsesStreamEvent::ResponseIncomplete { response } => {
+            ResponsesStreamEvent::ResponseCompleted { response, .. }
+            | ResponsesStreamEvent::ResponseIncomplete { response, .. } => {
                 self.ensure_started(&mut out);
                 self.final_usage = response.usage.clone();
                 self.final_stop_reason = Some(match response.status.as_str() {
@@ -463,7 +469,7 @@ impl ResponsesStreamTranslator {
                     .as_ref()
                     .and_then(|d| d.reason.clone());
             }
-            ResponsesStreamEvent::ResponseFailed { response } => {
+            ResponsesStreamEvent::ResponseFailed { response, .. } => {
                 self.ensure_started(&mut out);
                 let msg = response
                     .extra
@@ -692,6 +698,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let events = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], StreamEvent::MessageStart { .. }));
@@ -699,6 +706,7 @@ mod tests {
         // A second created event must not emit another MessageStart.
         let events2 = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         assert!(events2.is_empty());
     }
@@ -712,6 +720,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let start = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -724,6 +733,7 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         match &start[0] {
             StreamEvent::ContentBlockStart {
@@ -741,6 +751,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             delta: "Hello world".into(),
+            sequence_number: 0,
         });
         let accumulated: String = std::iter::once(&start[0])
             .chain(d1.iter())
@@ -762,6 +773,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -771,12 +783,14 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         let done = t.push_event(&ResponsesStreamEvent::ResponseOutputTextDone {
             item_id: "msg_x".into(),
             output_index: 0,
             content_index: 0,
             text: "hi".into(),
+            sequence_number: 0,
         });
         assert_eq!(
             done.iter()
@@ -786,6 +800,7 @@ mod tests {
         );
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert_eq!(
@@ -802,6 +817,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         // Open a text output item.
@@ -817,6 +833,7 @@ mod tests {
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
             item,
+            sequence_number: 0,
         });
         assert!(matches!(
             evs[0],
@@ -829,6 +846,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             delta: "hi".into(),
+            sequence_number: 0,
         });
         assert!(matches!(
             evs[0],
@@ -841,6 +859,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         let item = OutputItem::FunctionCall {
@@ -853,6 +872,7 @@ mod tests {
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
             item,
+            sequence_number: 0,
         });
         assert!(matches!(
             evs[0],
@@ -866,6 +886,7 @@ mod tests {
             item_id: "fc_1".into(),
             output_index: 0,
             delta: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         assert!(matches!(
             evs[0],
@@ -878,6 +899,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         let mut resp = placeholder_response("completed");
@@ -891,6 +913,7 @@ mod tests {
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         // No immediate emit — finalize() emits the message_delta + stop.
         assert!(evs.is_empty());
@@ -919,6 +942,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("completed");
         resp.usage = Some(ResponsesUsage {
@@ -931,6 +955,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let usage = tail
@@ -960,6 +985,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("incomplete");
         resp.incomplete_details = Some(IncompleteDetails {
@@ -967,6 +993,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseIncomplete {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -993,6 +1020,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // A function_call output item arrives mid-stream (sets has_tool_calls).
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1004,6 +1032,7 @@ mod tests {
                 arguments: "{\"city\":".into(),
                 status: "incomplete".into(),
             },
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("incomplete");
         resp.incomplete_details = Some(IncompleteDetails {
@@ -1011,6 +1040,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseIncomplete {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -1035,6 +1065,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1045,9 +1076,11 @@ mod tests {
                 arguments: "{\"city\":\"SF\"}".into(),
                 status: "completed".into(),
             },
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -1070,9 +1103,11 @@ mod tests {
             let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
             let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
                 response: Box::new(placeholder_response("in_progress")),
+                sequence_number: 0,
             });
             let _ = t.push_event(&ResponsesStreamEvent::ResponseIncomplete {
                 response: Box::new(placeholder_response(status)),
+                sequence_number: 0,
             });
             let tail = t.finalize();
             let delta = tail
@@ -1108,6 +1143,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // First delta opens the thinking block and emits the first fragment.
         let evs = t.push_event(&reasoning_delta("rsn_1", "let me think", 1));
@@ -1141,6 +1177,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&reasoning_delta("rsn_1", "think", 1));
         let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningTextDone {
@@ -1168,6 +1205,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // First reasoning item.
         let _ = t.push_event(&reasoning_delta("rsn_1", "first", 1));
@@ -1197,6 +1235,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&reasoning_delta("rsn_1", "reason", 1));
         let _ = t.push_event(&ResponsesStreamEvent::ResponseReasoningTextDone {
@@ -1215,6 +1254,7 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         assert!(
             evs.iter().any(|e| matches!(
@@ -1235,6 +1275,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1244,6 +1285,7 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         let evs = t.push_event(&reasoning_delta("rsn_1", "think", 1));
         assert!(
@@ -1268,6 +1310,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningSummaryTextDelta {
             item_id: "rsn_1".into(),
@@ -1298,6 +1341,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&reasoning_delta("rsn_1", "deep reasoning", 1));
         let _ = t.push_event(&ResponsesStreamEvent::ResponseReasoningTextDone {
@@ -1309,6 +1353,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -1345,10 +1390,12 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&reasoning_delta("rsn_1", "partial", 1));
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(
@@ -1371,9 +1418,11 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let tail = t.push_event(&ResponsesStreamEvent::ResponseFailed {
             response: Box::new(placeholder_response("failed")),
+            sequence_number: 0,
         });
         // Must emit an Error event immediately (no end_turn).
         assert!(
@@ -1405,9 +1454,11 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseIncomplete {
             response: Box::new(placeholder_response("incomplete")),
+            sequence_number: 0,
         });
         let final_events = t.finalize();
         let message_delta = final_events
@@ -1429,6 +1480,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1442,6 +1494,7 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         // First block is at index 0.
         assert!(matches!(
@@ -1458,6 +1511,7 @@ mod tests {
                 arguments: "{}".into(),
                 status: "in_progress".into(),
             },
+            sequence_number: 0,
         });
         // Second block is at index 1, not 0.
         assert!(matches!(
@@ -1470,6 +1524,7 @@ mod tests {
             item_id: "fc_b".into(),
             output_index: 1,
             delta: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         assert!(matches!(
             evs[0],
@@ -1486,6 +1541,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseContentPartAdded {
             item_id: "msg_x".into(),
@@ -1495,6 +1551,7 @@ mod tests {
                 text: String::new(),
                 annotations: None,
             },
+            sequence_number: 0,
         });
         assert!(evs.is_empty());
         let evs = t.push_event(&ResponsesStreamEvent::ResponseContentPartDone {
@@ -1505,6 +1562,7 @@ mod tests {
                 text: "full".into(),
                 annotations: None,
             },
+            sequence_number: 0,
         });
         assert!(evs.is_empty());
     }
@@ -1518,6 +1576,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1530,6 +1589,7 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         // Stream ends without done events for this block.
         let final_events = t.finalize();
@@ -1573,12 +1633,14 @@ mod tests {
         resp.model = "gpt-5-mini".into();
         let evs = t.push_event(&ResponsesStreamEvent::ResponseInProgress {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         assert!(matches!(evs[0], StreamEvent::MessageStart { .. }));
         // A second in_progress must not re-emit MessageStart.
         let evs2 = t.push_event(&ResponsesStreamEvent::ResponseInProgress {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         assert!(evs2.is_empty());
     }
@@ -1591,6 +1653,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1603,12 +1666,14 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputTextDone {
             item_id: "msg_a".into(),
             output_index: 0,
             content_index: 0,
             text: "done".into(),
+            sequence_number: 0,
         });
         // No deltas were sent, so the done text is emitted as a fallback
         // delta before the stop (P1-1: snapshot-only text blocks).
@@ -1630,6 +1695,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1640,11 +1706,13 @@ mod tests {
                 arguments: "{}".into(),
                 status: "in_progress".into(),
             },
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseFunctionCallArgumentsDone {
             item_id: "fc_1".into(),
             output_index: 0,
             arguments: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         assert!(matches!(evs[0], StreamEvent::ContentBlockStop { index: 0 }));
@@ -1658,6 +1726,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemDone {
             output_index: 0,
@@ -1670,6 +1739,7 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         assert!(evs.is_empty());
     }
@@ -1683,9 +1753,11 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("some_new_status")),
+            sequence_number: 0,
         });
         let final_events = t.finalize();
         let delta = final_events
@@ -1706,6 +1778,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -1715,6 +1788,7 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![OutputContentPart::Unknown],
             },
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         match &evs[0] {
@@ -1734,10 +1808,12 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
             item: OutputItem::Unknown,
+            sequence_number: 0,
         });
         assert!(evs.is_empty());
         assert!(!t.block_map.contains_key(&0));
@@ -1748,11 +1824,13 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         let reasoning = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
             item: OutputItem::Unknown,
+            sequence_number: 0,
         });
         assert!(reasoning.is_empty());
 
@@ -1764,6 +1842,7 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         assert!(matches!(
             start.as_slice(),
@@ -1778,6 +1857,7 @@ mod tests {
             output_index: 1,
             content_index: 0,
             delta: r#"{"ok":true,"reason":"done","impossible":false}"#.into(),
+            sequence_number: 0,
         });
         assert!(matches!(
             delta.as_slice(),
@@ -1801,6 +1881,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Add a function_call output item — no text deltas.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1812,16 +1893,19 @@ mod tests {
                 arguments: "{}".into(),
                 status: "in_progress".into(),
             },
+            sequence_number: 0,
         });
         // Push an arguments delta so the block gets a delta event.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseFunctionCallArgumentsDelta {
             item_id: "fc_1".into(),
             output_index: 0,
             delta: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         // Stream completes with status "completed".
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let message_delta = tail
@@ -1848,6 +1932,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Add a function_call with output_index=0, item_id="fc_1".
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1859,6 +1944,7 @@ mod tests {
                 arguments: "{}".into(),
                 status: "in_progress".into(),
             },
+            sequence_number: 0,
         });
         // Delta arrives with output_index=1 (mismatched!) but correct
         // item_id. Must route to block 0, not create a phantom block 1.
@@ -1866,6 +1952,7 @@ mod tests {
             item_id: "fc_1".into(),
             output_index: 1,
             delta: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         match &evs[0] {
@@ -1880,6 +1967,7 @@ mod tests {
             item_id: "fc_1".into(),
             output_index: 1,
             arguments: "{\"x\":1}".into(),
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         match &evs[0] {
@@ -1890,6 +1978,7 @@ mod tests {
         // already closed, and no phantom block 1 exists).
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let stops: Vec<&StreamEvent> = tail
@@ -1920,6 +2009,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_n", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         // A text block so finalize has something to emit.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1933,12 +2023,14 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputTextDelta {
             item_id: "msg_x".into(),
             output_index: 0,
             content_index: 0,
             delta: "hello".into(),
+            sequence_number: 0,
         });
         // Complete with a response that ALSO has None usage.
         let complete_resp = ResponsesResponse {
@@ -1954,6 +2046,7 @@ mod tests {
         };
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(complete_resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let message_delta = tail
@@ -1984,6 +2077,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Open a text output item with a snapshot (seeded empty).
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -1997,6 +2091,7 @@ mod tests {
                     annotations: None,
                 }],
             },
+            sequence_number: 0,
         });
         // NO deltas — only the done event carrying the full text.
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputTextDone {
@@ -2004,6 +2099,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             text: "Hello from done".into(),
+            sequence_number: 0,
         });
         // Must emit a fallback text delta before the stop.
         assert_eq!(evs.len(), 2);
@@ -2023,6 +2119,7 @@ mod tests {
         // Finalize must not emit an extra delta or stop for this block.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(!tail
@@ -2041,6 +2138,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Send text.done for index 0 without any prior output_item.added
         // or text.delta — should not allocate a phantom block.
@@ -2049,6 +2147,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             text: "orphan text".into(),
+            sequence_number: 0,
         });
         assert!(
             evs.is_empty(),
@@ -2057,6 +2156,7 @@ mod tests {
         // Complete and finalize: must not emit a stop for index 0 either.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(!tail
@@ -2072,12 +2172,14 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Send function_call_arguments.done for an item_id unseen.
         let evs = t.push_event(&ResponsesStreamEvent::ResponseFunctionCallArgumentsDone {
             item_id: "unknown_fc".into(),
             output_index: 0,
             arguments: "{}".into(),
+            sequence_number: 0,
         });
         assert!(
             evs.is_empty(),
@@ -2086,6 +2188,7 @@ mod tests {
         // Finalize: must not emit a stop for the phantom block.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(!tail
@@ -2107,6 +2210,7 @@ mod tests {
             message: Some("upstream is overloaded".into()),
             param: None,
             extra: serde_json::Value::default(),
+            sequence_number: 0,
         });
         // finalize() should notice finalized=true and return empty.
         let tail = t.finalize();
@@ -2126,9 +2230,11 @@ mod tests {
         // produces output.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let first = t.finalize();
         assert!(!first.is_empty(), "first finalize must emit events");
@@ -2151,6 +2257,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Add a multi-part output item (2 text parts).
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -2170,6 +2277,7 @@ mod tests {
                     },
                 ],
             },
+            sequence_number: 0,
         });
         // Part 0 receives a delta — marks deltas_seen for the block.
         let evs = t.push_event(&ResponsesStreamEvent::ResponseOutputTextDelta {
@@ -2177,6 +2285,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             delta: "delta from part 0".into(),
+            sequence_number: 0,
         });
         assert_eq!(evs.len(), 1);
         assert!(
@@ -2192,6 +2301,7 @@ mod tests {
             output_index: 0,
             content_index: 1,
             text: "done text from part 1".into(),
+            sequence_number: 0,
         });
         // Must NOT contain a delta; only the stop is allowed.
         assert!(
@@ -2212,6 +2322,7 @@ mod tests {
             output_index: 0,
             content_index: 0,
             text: "done text from part 0".into(),
+            sequence_number: 0,
         });
         assert!(
             evs.is_empty(),
@@ -2221,6 +2332,7 @@ mod tests {
         // Finalize produces MessageDelta + MessageStop (no extra stop).
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(
@@ -2285,6 +2397,7 @@ mod tests {
             let mut t = ResponsesStreamTranslator::new("msg_t23", "gpt-4o");
             let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
                 response: Box::new(placeholder_response("in_progress")),
+                sequence_number: 0,
             });
             let out = t.push_event(&ev);
             // The translator should set finalized = true, clear
@@ -2320,6 +2433,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_t24", "gpt-4o");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         // Build a failed response with error details in extra.
@@ -2328,6 +2442,7 @@ mod tests {
 
         let out = t.push_event(&ResponsesStreamEvent::ResponseFailed {
             response: Box::new(failed_resp),
+            sequence_number: 0,
         });
 
         // Must emit an Error event (not end_turn).
@@ -2372,10 +2487,12 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_t24b", "gpt-4o");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         let out = t.push_event(&ResponsesStreamEvent::ResponseFailed {
             response: Box::new(placeholder_response("failed")),
+            sequence_number: 0,
         });
 
         assert!(
@@ -2393,6 +2510,7 @@ mod tests {
         t.set_expose_upstream_details(false);
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
 
         // response.failed branch
@@ -2400,6 +2518,7 @@ mod tests {
         failed_resp.extra = json!({"error": {"code": "rate_limited", "message": "too fast"}});
         let out = t.push_event(&ResponsesStreamEvent::ResponseFailed {
             response: Box::new(failed_resp),
+            sequence_number: 0,
         });
         let error_ev = out
             .iter()
@@ -2426,6 +2545,7 @@ mod tests {
             message: Some("upstream is overloaded".into()),
             param: None,
             extra: json!({}),
+            sequence_number: 0,
         });
         let error_ev = out
             .iter()
@@ -2455,6 +2575,7 @@ mod tests {
             output_index: 99,
             content_index: 0,
             delta: "orphan".into(),
+            sequence_number: 0,
         });
         assert!(
             !out.iter()
@@ -2474,6 +2595,7 @@ mod tests {
             item_id: "fc_unknown".into(),
             output_index: 42,
             delta: "{}".into(),
+            sequence_number: 0,
         });
         assert!(
             !out.iter()
@@ -2495,6 +2617,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         // Message item opens a text block.
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
@@ -2505,6 +2628,7 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         // Refusal delta lands on the same block as text delta.
         let evs = t.push_event(&ResponsesStreamEvent::ResponseRefusalDelta {
@@ -2532,6 +2656,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseOutputItemAdded {
             output_index: 0,
@@ -2541,12 +2666,13 @@ mod tests {
                 status: "in_progress".into(),
                 content: vec![],
             },
+            sequence_number: 0,
         });
         let evs = t.push_event(&ResponsesStreamEvent::ResponseRefusalDone {
             item_id: "msg_r".into(),
             output_index: 0,
             content_index: 0,
-            text: "I cannot help with that.".into(),
+            refusal: "I cannot help with that.".into(),
             sequence_number: 1,
         });
         assert_eq!(evs.len(), 2, "expected fallback delta + stop, got {evs:?}");
@@ -2567,6 +2693,7 @@ mod tests {
                 });
                 r
             }),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         assert!(
@@ -2600,6 +2727,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_s", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("completed");
         resp.usage = Some(ResponsesUsage {
@@ -2614,6 +2742,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -2637,6 +2766,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_s", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("completed");
         resp.usage = Some(ResponsesUsage {
@@ -2649,6 +2779,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
@@ -2667,6 +2798,7 @@ mod tests {
         let mut t = ResponsesStreamTranslator::new("msg_s", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
         });
         let mut resp = placeholder_response("completed");
         resp.usage = Some(ResponsesUsage {
@@ -2681,6 +2813,7 @@ mod tests {
         });
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
             response: Box::new(resp),
+            sequence_number: 0,
         });
         let tail = t.finalize();
         let delta = tail
