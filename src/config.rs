@@ -1044,6 +1044,123 @@ pub enum ProviderConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_limit: Option<RateLimitConfig>,
     },
+    /// Dual-protocol provider: one entry may carry both an
+    /// Anthropic-Messages endpoint and an OpenAI endpoint for the same
+    /// upstream account. Each inbound request is served by the endpoint
+    /// that speaks its protocol natively — `/v1/messages` through
+    /// `anthropic:`, `/v1/responses` through `openai:` — and conversion
+    /// happens only when the matching endpoint is absent (`/v1/messages`
+    /// with no `anthropic:` block uses the OpenAI side's converter;
+    /// `/v1/responses` with no `openai:` block is a protocol skip). The
+    /// existing provider types remain single-endpoint gateways and keep
+    /// working unchanged.
+    ///
+    /// One provider name = one cooldown entry and one rate-limit window
+    /// for both endpoints, because both belong to one upstream account.
+    /// `model_rewrite` is shared by both endpoints (see
+    /// plans/feat-dual-protocol-gateway.md, D1/D2).
+    #[serde(rename = "gateway")]
+    Gateway {
+        name: String,
+        /// Default credential for both endpoints (`x-api-key` on the
+        /// Anthropic side, `Authorization: Bearer` on the OpenAI side —
+        /// the wrappers already differ). Optional so a configuration
+        /// whose endpoints each carry an override needs no dummy
+        /// provider-level key; every configured endpoint must resolve to
+        /// *some* key.
+        #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+        api_key: Option<SecretString>,
+        /// Anthropic-Messages endpoint. Absent ⇒ `/v1/messages` is
+        /// served by the OpenAI side's converter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anthropic: Option<AnthropicEndpoint>,
+        /// OpenAI endpoint. Absent ⇒ `/v1/responses` is a protocol skip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openai: Option<OpenAiEndpoint>,
+        /// Shared by both endpoints; non-empty = explicit allow-list.
+        #[serde(default)]
+        model_rewrite: HashMap<String, String>,
+        /// OpenRouter routing block, applied per endpoint where that
+        /// endpoint's `api_base` is OpenRouter. Ignored (with a one-shot
+        /// warning) on an endpoint that speaks the Responses API.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_routing: Option<ProviderRouting>,
+        /// Whether this provider should route its outbound requests
+        /// through the global SOCKS/HTTP proxy. Shared by both
+        /// endpoints.
+        #[serde(default)]
+        use_proxy: bool,
+        /// Optional User-Agent override for THIS provider, shared by both
+        /// endpoints. See the same-named field on `type: anthropic`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        /// Optional app attribution (`HTTP-Referer`), shared by both
+        /// endpoints. See the same-named field on `type: anthropic`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        referer: Option<String>,
+        /// Optional custom headers, shared by both endpoints. See the
+        /// same-named field on `type: anthropic` for the sentinels and
+        /// the reserved-name rules.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        /// Client-side rate limiting for this provider. One limiter for
+        /// the provider name, so both endpoints share one budget (the
+        /// upstream account is shared). See `RateLimitConfig`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_limit: Option<RateLimitConfig>,
+    },
+}
+
+/// Which OpenAI dialect an `openai:` endpoint block speaks.
+///
+/// Required (no default): the two choices differ in fidelity — `Responses`
+/// is a native passthrough on the `/v1/responses` route while `Chat` is
+/// converted — so the operator states it rather than inheriting a lossy
+/// guess. A wrong choice surfaces as an upstream 400/404, never as a
+/// silent degradation (D3 in plans/feat-dual-protocol-gateway.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    Chat,
+    Responses,
+}
+
+/// The Anthropic-Messages endpoint of a `gateway` provider.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnthropicEndpoint {
+    /// Base URL; requests go to `{api_base}/messages`. Required and
+    /// non-empty — the `anthropic` type's OpenRouter default is not
+    /// inherited (a gateway must state its addresses).
+    pub api_base: String,
+    /// Overrides the provider-level `api_key` for this endpoint (some
+    /// gateways issue one key per protocol). Absent ⇒ the provider key
+    /// is used.
+    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+    pub api_key: Option<SecretString>,
+    /// Same meaning as on `type: anthropic` — see [`ThinkingWhenAbsent`].
+    #[serde(default)]
+    pub thinking_when_absent: ThinkingWhenAbsent,
+}
+
+/// The OpenAI endpoint of a `gateway` provider. Speaks either Chat
+/// Completions or the Responses API, per `api`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiEndpoint {
+    /// Base URL; requests go to `{api_base}/chat/completions` or
+    /// `{api_base}/responses`, according to `api`.
+    pub api_base: String,
+    /// Overrides the provider-level `api_key` for this endpoint. Absent
+    /// ⇒ the provider key is used.
+    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+    pub api_key: Option<SecretString>,
+    /// Which OpenAI dialect `api_base` speaks (required).
+    pub api: OpenAiApi,
+    /// Chat-only knob (same meaning as on `type: openai_compat`),
+    /// rejected together with `api: responses`.
+    #[serde(default)]
+    pub reasoning_echo: bool,
 }
 
 fn default_vscode_version() -> String {
@@ -1065,6 +1182,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { name, .. } => name,
             ProviderConfig::OpenaiCompat { name, .. } => name,
             ProviderConfig::OpenaiResponses { name, .. } => name,
+            ProviderConfig::Gateway { name, .. } => name,
         }
     }
 
@@ -1079,6 +1197,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { .. } => "anthropic",
             ProviderConfig::OpenaiCompat { .. } => "openai_compat",
             ProviderConfig::OpenaiResponses { .. } => "openai_responses",
+            ProviderConfig::Gateway { .. } => "gateway",
         }
     }
 
@@ -1090,6 +1209,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { use_proxy, .. }
             | ProviderConfig::OpenaiCompat { use_proxy, .. }
             | ProviderConfig::OpenaiResponses { use_proxy, .. } => *use_proxy,
+            ProviderConfig::Gateway { use_proxy, .. } => *use_proxy,
         }
     }
 
@@ -1103,6 +1223,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { model_rewrite, .. }
             | ProviderConfig::OpenaiCompat { model_rewrite, .. }
             | ProviderConfig::OpenaiResponses { model_rewrite, .. } => model_rewrite,
+            ProviderConfig::Gateway { model_rewrite, .. } => model_rewrite,
         }
     }
 
@@ -1115,6 +1236,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { rate_limit, .. }
             | ProviderConfig::OpenaiCompat { rate_limit, .. }
             | ProviderConfig::OpenaiResponses { rate_limit, .. } => rate_limit.as_ref(),
+            ProviderConfig::Gateway { rate_limit, .. } => rate_limit.as_ref(),
         }
     }
 
@@ -1126,6 +1248,17 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { api_base, .. }
             | ProviderConfig::OpenaiCompat { api_base, .. }
             | ProviderConfig::OpenaiResponses { api_base, .. } => Some(api_base),
+            // A gateway has up to two bases. Its only consumer today is
+            // the router's 503-routing warning, which cannot tell which
+            // endpoint served the request; report the Anthropic base
+            // first and the OpenAI base when there is no Anthropic side
+            // (plans/feat-dual-protocol-gateway.md, risk 7).
+            ProviderConfig::Gateway {
+                anthropic, openai, ..
+            } => anthropic
+                .as_ref()
+                .map(|ep| ep.api_base.as_str())
+                .or_else(|| openai.as_ref().map(|ep| ep.api_base.as_str())),
         }
     }
 
@@ -1140,6 +1273,9 @@ impl ProviderConfig {
                 provider_routing, ..
             }
             | ProviderConfig::OpenaiCompat {
+                provider_routing, ..
+            } => provider_routing.as_ref(),
+            ProviderConfig::Gateway {
                 provider_routing, ..
             } => provider_routing.as_ref(),
         }
@@ -1378,6 +1514,78 @@ impl Config {
                 continue;
             };
             validate_provider_routing(p.name(), routing)?;
+        }
+
+        // A `gateway` block must describe at least one endpoint; every
+        // configured endpoint must carry a non-empty api_base and resolve
+        // to a credential (its own override, else the provider-level
+        // key); and the Chat-only knob must not be paired with the
+        // Responses API. An **empty** `${VAR}` expansion is deliberately
+        // accepted, matching the existing provider types (only
+        // `server.api_key` rejects an empty value).
+        for p in &self.providers {
+            let ProviderConfig::Gateway {
+                name,
+                api_key,
+                anthropic,
+                openai,
+                provider_routing,
+                ..
+            } = p
+            else {
+                continue;
+            };
+            if anthropic.is_none() && openai.is_none() {
+                return Err(ProxyError::Config(format!(
+                    "provider '{name}': gateway requires at least one of 'anthropic:' or 'openai:'"
+                )));
+            }
+            if let Some(ep) = anthropic {
+                if ep.api_base.trim().is_empty() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': anthropic.api_base must not be empty"
+                    )));
+                }
+                if ep.api_key.is_none() && api_key.is_none() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': anthropic endpoint has no credential; set \
+                         anthropic.api_key or the provider-level api_key"
+                    )));
+                }
+            }
+            if let Some(ep) = openai {
+                if ep.api_base.trim().is_empty() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': openai.api_base must not be empty"
+                    )));
+                }
+                if ep.api_key.is_none() && api_key.is_none() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': openai endpoint has no credential; set \
+                         openai.api_key or the provider-level api_key"
+                    )));
+                }
+                if ep.reasoning_echo && matches!(ep.api, OpenAiApi::Responses) {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': openai.reasoning_echo has no meaning with \
+                         api: responses; remove it or use api: chat"
+                    )));
+                }
+                // D6: the Responses passthrough never injects the
+                // OpenRouter `provider` object (the old `openai_responses`
+                // type rejects the key outright). A gateway accepts the
+                // shared block for its Anthropic side but must say that
+                // this endpoint ignores it — warning, not silence.
+                if provider_routing.is_some() && matches!(ep.api, OpenAiApi::Responses) {
+                    tracing::warn!(
+                        provider = %name,
+                        "provider_routing is ignored on the gateway's openai endpoint \
+                         (api: responses does not inject the OpenRouter provider object); \
+                         the block still applies to the anthropic endpoint when its base \
+                         is openrouter.ai"
+                    );
+                }
+            }
         }
 
         for m in &self.models {
@@ -2520,6 +2728,31 @@ models:
                 },
                 "openai_responses",
             ),
+            (
+                ProviderConfig::Gateway {
+                    name: "gateway".into(),
+                    api_key: Some(secret_string("k")),
+                    anthropic: Some(AnthropicEndpoint {
+                        api_base: "https://example.test/anthropic".into(),
+                        api_key: None,
+                        thinking_when_absent: ThinkingWhenAbsent::Omit,
+                    }),
+                    openai: Some(OpenAiEndpoint {
+                        api_base: "https://example.test/v1".into(),
+                        api_key: None,
+                        api: OpenAiApi::Chat,
+                        reasoning_echo: false,
+                    }),
+                    model_rewrite: HashMap::new(),
+                    provider_routing: None,
+                    use_proxy: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+                "gateway",
+            ),
         ];
         for (provider, expected) in cases {
             assert_eq!(provider.type_label(), expected);
@@ -2748,6 +2981,313 @@ providers:
 models:
   - name: gpt-5
     primary: openai_direct
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
+    }
+
+    // ─── `type: gateway` (dual-protocol) ──────────────────────────────
+
+    /// A gateway carrying both protocol endpoints parses, and the
+    /// provider-level accessors report the values the router and the
+    /// admin endpoints consume. `api_base()` reports the Anthropic base
+    /// first (its only consumer cannot tell which endpoint served).
+    #[test]
+    fn gateway_with_both_endpoints_parses_and_accessors_report_provider_level_values() {
+        let raw = r#"
+providers:
+  - name: deepseek
+    type: gateway
+    api_key: "shared-key"
+    anthropic:
+      api_base: "https://api.deepseek.com/anthropic"
+      thinking_when_absent: effort_low
+    openai:
+      api_base: "https://api.deepseek.com/v1"
+      api: chat
+      reasoning_echo: true
+    model_rewrite:
+      "claude-sonnet-4.6": "deepseek-chat"
+    provider_routing:
+      ignore: [deepinfra]
+    use_proxy: true
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: "omp"
+    rate_limit:
+      max_concurrency: 8
+models:
+  - name: claude-sonnet-4.6
+    primary: deepseek
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        let p = &cfg.providers[0];
+        assert_eq!(p.name(), "deepseek");
+        assert_eq!(p.type_label(), "gateway");
+        assert!(p.use_proxy());
+        assert_eq!(p.api_base(), Some("https://api.deepseek.com/anthropic"));
+        assert!(p.provider_routing().is_some());
+        assert_eq!(
+            p.model_rewrite().get("claude-sonnet-4.6").map(String::as_str),
+            Some("deepseek-chat")
+        );
+        assert_eq!(p.rate_limit().and_then(|r| r.max_concurrency), Some(8));
+
+        let ProviderConfig::Gateway {
+            api_key,
+            anthropic,
+            openai,
+            ..
+        } = p
+        else {
+            panic!("expected Gateway, got {p:?}");
+        };
+        assert_eq!(api_key.as_ref().unwrap().expose_secret(), "shared-key");
+        let anthropic = anthropic.as_ref().expect("anthropic endpoint");
+        assert_eq!(anthropic.api_base, "https://api.deepseek.com/anthropic");
+        assert_eq!(
+            anthropic.thinking_when_absent,
+            ThinkingWhenAbsent::EffortLow
+        );
+        assert!(anthropic.api_key.is_none());
+        let openai = openai.as_ref().expect("openai endpoint");
+        assert_eq!(openai.api_base, "https://api.deepseek.com/v1");
+        assert_eq!(openai.api, OpenAiApi::Chat);
+        assert!(openai.reasoning_echo);
+
+        // Serialization redacts the credential (secrecy has no
+        // Serialize impl on purpose) without exposing which key is set.
+        let value = serde_json::to_value(p).unwrap();
+        assert_eq!(value["type"], "gateway");
+        assert_eq!(value["api_key"], "[REDACTED]");
+        assert!(value["anthropic"]["api_key"].is_null());
+        assert!(value["openai"]["api_key"].is_null());
+    }
+
+    #[test]
+    fn gateway_with_only_one_endpoint_parses() {
+        // OpenAI-only gateway: the OpenAI base is what `api_base()`
+        // reports.
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    openai:
+      api_base: "https://example.test/v1"
+      api: responses
+models:
+  - name: m
+    primary: gw
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        assert_eq!(cfg.providers[0].api_base(), Some("https://example.test/v1"));
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { openai, anthropic, .. } => {
+            assert!(anthropic.is_none());
+            assert_eq!(openai.as_ref().unwrap().api, OpenAiApi::Responses);
+        });
+
+        // Anthropic-only gateway.
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "https://example.test/anthropic"
+models:
+  - name: m
+    primary: gw
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        assert_eq!(
+            cfg.providers[0].api_base(),
+            Some("https://example.test/anthropic")
+        );
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { openai, anthropic, .. } => {
+            assert!(openai.is_none());
+            assert!(anthropic.is_some());
+        });
+    }
+
+    #[test]
+    fn gateway_without_any_endpoint_is_a_startup_error() {
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+models:
+  - name: m
+    primary: gw
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(
+            err.to_string().contains("at least one of 'anthropic:' or 'openai:'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn gateway_rejects_empty_endpoint_api_base() {
+        for endpoint in [
+            "    anthropic:\n      api_base: \"  \"\n",
+            "    openai:\n      api_base: \"\"\n      api: chat\n",
+        ] {
+            let raw = format!(
+                "providers:\n  - name: gw\n    type: gateway\n    api_key: k\n{endpoint}models:\n  - name: m\n    primary: gw\n"
+            );
+            let err = Config::parse(&raw).unwrap_err();
+            assert!(err.to_string().contains("api_base must not be empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn gateway_requires_a_credential_for_every_endpoint() {
+        // Provider-level key absent, endpoint key absent → error naming
+        // the endpoint.
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    anthropic:
+      api_base: "https://example.test/anthropic"
+    openai:
+      api_base: "https://example.test/v1"
+      api: chat
+models:
+  - name: m
+    primary: gw
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(err.to_string().contains("anthropic endpoint has no credential"), "got: {err}");
+
+        // The provider-level key alone satisfies both endpoints.
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "https://example.test/anthropic"
+    openai:
+      api_base: "https://example.test/v1"
+      api: chat
+models:
+  - name: m
+    primary: gw
+"#;
+        Config::parse(raw).unwrap();
+
+        // Per-endpoint overrides work without a provider-level key.
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      api_key: anthropic-key
+    openai:
+      api_base: "https://example.test/v1"
+      api: chat
+      api_key: openai-key
+models:
+  - name: m
+    primary: gw
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { api_key, anthropic, openai, .. } => {
+            assert!(api_key.is_none());
+            assert_eq!(
+                anthropic.as_ref().unwrap().api_key.as_ref().unwrap().expose_secret(),
+                "anthropic-key"
+            );
+            assert_eq!(
+                openai.as_ref().unwrap().api_key.as_ref().unwrap().expose_secret(),
+                "openai-key"
+            );
+        });
+    }
+
+    #[test]
+    fn gateway_accepts_an_empty_env_expanded_endpoint_key() {
+        // Matches the existing provider types: an unset `${VAR}` expands
+        // to "" and is accepted (only `server.api_key` rejects empty).
+        // Rejecting it here would break the no-migration promise (D5).
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      api_key: "${LLMPROXY_TEST_UNSET_GATEWAY_KEY}"
+models:
+  - name: m
+    primary: gw
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { anthropic, .. } => {
+            let key = anthropic.as_ref().unwrap().api_key.as_ref().unwrap();
+            assert_eq!(key.expose_secret(), "");
+        });
+    }
+
+    #[test]
+    fn gateway_openai_endpoint_requires_api() {
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    openai:
+      api_base: "https://example.test/v1"
+models:
+  - name: m
+    primary: gw
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn gateway_rejects_reasoning_echo_with_responses_api() {
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    openai:
+      api_base: "https://example.test/v1"
+      api: responses
+      reasoning_echo: true
+models:
+  - name: m
+    primary: gw
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(
+            err.to_string().contains("reasoning_echo has no meaning with api: responses"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn gateway_endpoint_blocks_reject_unknown_fields() {
+        // deny_unknown_fields on the endpoint structs, not just the
+        // variant: a typo inside `anthropic:` must not be silently
+        // ignored (the block is the operator's whole intent).
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      bogus: true
+models:
+  - name: m
+    primary: gw
 "#;
         let err = Config::parse(raw).unwrap_err();
         assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
@@ -3836,6 +4376,12 @@ models:
                     ..
                 }
                 | ProviderConfig::OpenaiResponses {
+                    user_agent,
+                    referer,
+                    headers,
+                    ..
+                }
+                | ProviderConfig::Gateway {
                     user_agent,
                     referer,
                     headers,
