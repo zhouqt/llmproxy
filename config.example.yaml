@@ -176,10 +176,10 @@ server:
 # the built-in default above with a warning.
 #
 # ───────────────────────────────────────────────────────────────────────
-# per-provider identity (anthropic / openai_compat / openai_responses)
+# per-provider identity (anthropic / openai_compat / openai_responses / gateway)
 # ───────────────────────────────────────────────────────────────────────
-# Each of these three provider types accepts three optional keys, applied
-# to that provider only:
+# Each of these provider types accepts three optional keys, applied to
+# that provider only (a `gateway` applies them to both of its endpoints):
 #
 #   user_agent — overrides the global `user_agent:` for this provider.
 #                Unset (default) ⇒ the global default applies.
@@ -677,6 +677,84 @@ providers:
       "gpt-5-mini": "gpt-5-mini"
       "gpt-5.5":    "gpt-5.5"
     use_proxy: false
+
+  # ─── gateway (dual-protocol: one entry, two endpoints) ───────────────
+  # One upstream account that exposes BOTH an Anthropic-compatible
+  # endpoint and an OpenAI-compatible one. Each inbound request is sent
+  # to the endpoint that speaks its protocol natively:
+  #
+  #   POST /v1/messages  → {anthropic.api_base}/messages        (verbatim)
+  #   POST /v1/responses → {openai.api_base}/responses          (api: responses, verbatim)
+  #                      → {openai.api_base}/chat/completions   (api: chat, converted)
+  #
+  # Conversion only happens when the matching endpoint is absent: a
+  # gateway with no `anthropic:` block serves /v1/messages through the
+  # OpenAI side's converter; with no `openai:` block, /v1/responses is a
+  # protocol skip (no cooldown, no retry budget) and the chain moves on.
+  #
+  # One provider name = ONE cooldown entry and ONE rate-limit window for
+  # both endpoints, because both belong to the same upstream account: a
+  # 429 from the Anthropic endpoint also skips the OpenAI endpoint. The
+  # `model_rewrite` table is shared by both endpoints; a non-empty table
+  # is an explicit allow-list, exactly as on the single-protocol types.
+  #
+  # The old single-protocol types are unchanged and stay supported: they
+  # are, semantically, single-endpoint gateways. Use `type: gateway` when
+  # one upstream account serves both dialects and you want one entry.
+  #
+  # Fields:
+  #   name          — internal key
+  #   api_key       — default credential for both endpoints (optional
+  #                   when every configured endpoint sets its own)
+  #   anthropic     — optional block: { api_base, api_key?,
+  #                   thinking_when_absent? } — the `thinking_when_absent`
+  #                   meanings are those of `type: anthropic` above
+  #   openai        — optional block: { api_base, api_key?, api
+  #                   (required: chat|responses), reasoning_echo? }
+  #                   `reasoning_echo` is Chat-only; it is a startup error
+  #                   together with `api: responses`
+  #   model_rewrite — shared allow-list (see the anthropic section above)
+  #   provider_routing — OpenRouter's `provider` object, applied per
+  #                   endpoint when that endpoint's api_base is
+  #                   openrouter.ai. Ignored with a startup warning on an
+  #                   `api: responses` endpoint (that passthrough does not
+  #                   inject the block).
+  #   use_proxy / user_agent / referer / headers / rate_limit — shared by
+  #                   both endpoints (one identity, one pacing budget).
+  #
+  # Pick `api` per upstream: OpenRouter and OpenAI speak `/responses`
+  # (`api: responses`, native passthrough); DeepSeek, MiniMax and Zhipu
+  # v4 expose Chat Completions only (`api: chat`). A wrong choice is not
+  # negotiated — it surfaces as an upstream 400/404.
+  #
+  # Example A — DeepSeek exposes both protocols under one key:
+  - name: deepseek_dual
+    type: gateway
+    api_key: "${DEEPSEEK_API_KEY}"
+    anthropic:
+      api_base: "https://api.deepseek.com/anthropic"
+    openai:
+      api_base: "https://api.deepseek.com/v1"
+      api: chat
+    model_rewrite:
+      "claude-haiku-4.6":  "deepseek-v4-flash"
+      "claude-sonnet-4.6": "deepseek-v4-flash"
+      "claude-opus-4.6":   "deepseek-v4-pro"
+
+  # Example B — OpenRouter as one gateway: the Anthropic and Responses
+  # endpoints share one cooldown/pacing budget. `provider_routing` applies
+  # to the Anthropic endpoint; the Responses endpoint ignores it (warning).
+  - name: openrouter_dual
+    type: gateway
+    api_key: "${OPENROUTER_API_KEY}"
+    anthropic:
+      api_base: "https://openrouter.ai/api/v1"
+    openai:
+      api_base: "https://openrouter.ai/api/v1"
+      api: responses
+    provider_routing:
+      ignore: ["deepinfra"]
+    use_proxy: true
 
 # ───────────────────────────────────────────────────────────────────────
 # models: client-facing model names mapped to a routing chain

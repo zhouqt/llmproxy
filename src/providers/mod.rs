@@ -7,6 +7,7 @@
 
 pub mod anthropic;
 pub mod copilot;
+pub mod gateway;
 pub mod openai_compat;
 pub mod openai_responses;
 
@@ -326,6 +327,105 @@ pub fn build(
                 headers,
             ));
             Ok(Arc::new(inner))
+        }
+        ProviderConfig::Gateway {
+            name,
+            api_key,
+            anthropic,
+            openai,
+            model_rewrite,
+            provider_routing,
+            user_agent,
+            referer,
+            headers,
+            ..
+        } => {
+            // Materialise the shared identity ONCE and clone it onto both
+            // sides: `OutboundIdentity::from_parts` mints a fresh session
+            // id on every call, and the documented `"auto"` sentinel
+            // promises one stable id per provider — two calls would hand
+            // one provider two session ids.
+            let identity =
+                OutboundIdentity::from_parts(name, user_agent.as_deref(), referer.as_deref(), headers);
+
+            // The endpoint key override wins over the provider-level key;
+            // config validation guarantees at least one is present for
+            // every configured endpoint (checked again here so a
+            // programmatically built config cannot bypass it).
+            let resolve_key = |endpoint_key: &Option<secrecy::SecretString>| {
+                endpoint_key
+                    .clone()
+                    .or_else(|| api_key.clone())
+                    .ok_or_else(|| {
+                        ProxyError::Config(format!(
+                            "provider '{name}': endpoint has no api_key and the provider-level \
+                             api_key is unset"
+                        ))
+                    })
+            };
+
+            let anthropic_side = match anthropic {
+                Some(endpoint) => {
+                    let mut inner = anthropic::AnthropicProvider::new(
+                        name.clone(),
+                        resolve_key(&endpoint.api_key)?,
+                        endpoint.api_base.clone(),
+                        model_rewrite.clone(),
+                        provider_routing.clone(),
+                        endpoint.thinking_when_absent,
+                        http.clone(),
+                    )?;
+                    inner.set_outbound_identity(identity.clone());
+                    Some(inner)
+                }
+                None => None,
+            };
+
+            let openai_side = match openai {
+                Some(endpoint) => {
+                    let key = resolve_key(&endpoint.api_key)?;
+                    match endpoint.api {
+                        crate::config::OpenAiApi::Chat => {
+                            let mut inner = openai_compat::OpenAiCompatProvider::new(
+                                name.clone(),
+                                endpoint.api_base.clone(),
+                                key,
+                                model_rewrite.clone(),
+                                provider_routing.clone(),
+                                endpoint.reasoning_echo,
+                                http.clone(),
+                            )?;
+                            inner.set_expose_upstream_details(expose_upstream_details);
+                            inner.set_outbound_identity(identity.clone());
+                            Some(gateway::OpenAiSide::Chat(inner))
+                        }
+                        crate::config::OpenAiApi::Responses => {
+                            // The Responses passthrough has no OpenRouter
+                            // `provider` injection (D6): the routing block
+                            // is not passed, and config validation emits
+                            // the one-shot warning.
+                            let mut inner = openai_responses::OpenaiResponsesProvider::new(
+                                name.clone(),
+                                endpoint.api_base.clone(),
+                                key,
+                                model_rewrite.clone(),
+                                http.clone(),
+                            )?;
+                            inner.set_expose_upstream_details(expose_upstream_details);
+                            inner.set_outbound_identity(identity.clone());
+                            Some(gateway::OpenAiSide::Responses(inner))
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            Ok(Arc::new(gateway::GatewayProvider::new(
+                name.clone(),
+                model_rewrite.clone(),
+                anthropic_side,
+                openai_side,
+            )))
         }
     }
 }
