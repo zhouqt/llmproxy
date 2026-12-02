@@ -1839,8 +1839,8 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
     let data = body["data"].as_array().unwrap();
     assert_eq!(
         data.len(),
-        3,
-        "expected 3 entries: gpt-4o, claude-shared, claude-extra"
+        2,
+        "expected only the routable names: gpt-4o, claude-shared"
     );
 
     // gpt-4o: the routing primary wins the id collision. Intentional
@@ -1868,12 +1868,15 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
         .expect("claude-shared must be present");
     assert_eq!(shared["owned_by"], "llmproxy");
 
-    // claude-extra: from provider only.
-    let extra = data
-        .iter()
-        .find(|m| m["id"] == "claude-extra")
-        .expect("claude-extra must be present");
-    assert_eq!(extra["owned_by"], "primary");
+    // claude-extra: discovered by `primary` but **not** a name in
+    // `config.models`, so the router cannot dispatch it (`find_model`
+    // returns `None` and the request would be a 400 "unknown model").
+    // `/v1/models` must therefore not advertise it; the provider's full
+    // catalog is served by `/admin/models` instead.
+    assert!(
+        !data.iter().any(|m| m["id"] == "claude-extra"),
+        "an upstream id that is not a config.models name must be filtered out"
+    );
 }
 
 #[tokio::test]
