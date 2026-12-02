@@ -2954,3 +2954,291 @@ async fn responses_stream_falls_back_across_protocols() {
     assert!(text.contains("event: response.completed"), "got {text}");
     assert!(text.contains("\"text\":\"hi\""), "got {text}");
 }
+
+// ────────────────────────────────────────────────────────────────────────
+// `type: gateway` (dual-protocol providers) — chain-level semantics.
+//
+// The composite selects an existing provider implementation per inbound
+// protocol; these tests pin what the *router* observes: a protocol skip
+// on the Responses route, one cooldown/rate-limit window per provider
+// name, and the §5.0 allow-list skip on the Anthropic side.
+// ────────────────────────────────────────────────────────────────────────
+
+/// Build a router from a parsed config, constructing every provider
+/// through the real factory (`providers::build`).
+fn router_from_yaml(yaml: &str, cooldown: CooldownCache) -> Router {
+    let cfg = Arc::new(Config::parse(yaml).expect("test config parses"));
+    let http = reqwest::Client::new();
+    let mut providers: HashMap<String, SharedProvider> = HashMap::new();
+    for p in &cfg.providers {
+        providers.insert(
+            p.name().to_string(),
+            llmproxy::providers::build(p, http.clone(), true).expect("provider builds"),
+        );
+    }
+    Router::new(cfg, providers, cooldown)
+}
+
+fn messages_req(model: &str) -> MessagesRequest {
+    serde_json::from_value(json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn anthropic_provider_with_an_allow_list_skips_an_unmapped_model_locally() {
+    // §5.0: with a non-empty model_rewrite, the Anthropic passthrough
+    // provider must be skipped like the other provider types — not
+    // called and then rescued by the runtime `is_model_unsupported`
+    // heuristic. No upstream call may fire.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let yaml = format!(
+        r#"
+providers:
+  - name: ant
+    type: anthropic
+    api_key: k
+    api_base: "{}"
+    model_rewrite:
+      claude-known: upstream-model
+models:
+  - name: claude-unknown
+    primary: ant
+"#,
+        server.uri()
+    );
+    let router = router_from_yaml(&yaml, CooldownCache::new());
+    let model = router.find_model("claude-unknown").unwrap();
+
+    let err = router
+        .complete(model, &messages_req("claude-unknown"))
+        .await
+        .err()
+        .expect("no provider can serve the model");
+    let ProxyError::RouterBadRequest { message, attempts } = &err else {
+        panic!("expected RouterBadRequest, got {err:?}");
+    };
+    assert!(message.contains("can serve"), "got {message}");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].render(), "ant:model_skip");
+}
+
+#[tokio::test]
+async fn gateway_chain_skips_a_protocol_and_serves_on_the_next_gateway() {
+    // First gateway is Anthropic-only (protocol skip on /v1/responses);
+    // the second serves the route through its Chat converter. The skip
+    // must not cool anything down.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let yaml = format!(
+        r#"
+providers:
+  - name: gw-ant
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "{uri}"
+  - name: gw-chat
+    type: gateway
+    api_key: k
+    openai:
+      api_base: "{uri}"
+      api: chat
+models:
+  - name: claude-test
+    primary: gw-ant
+    fallback_chain: [gw-chat]
+    max_retries_per_provider: 1
+    max_retries_total: 1
+"#,
+        uri = server.uri()
+    );
+    let cooldown = CooldownCache::new();
+    let router = router_from_yaml(&yaml, cooldown.clone());
+    let model = router.find_model("claude-test").unwrap();
+    let (req, raw) = responses_req("claude-test");
+
+    let (out, attempts, served_by, _ticket) = router
+        .responses_complete(model, &req, &raw)
+        .await
+        .expect("the chat gateway must serve the request");
+    assert_eq!(served_by.as_deref(), Some("gw-chat"));
+    assert_eq!(attempts.len(), 1, "got {attempts:?}");
+    assert_eq!(attempts[0].render(), "gw-ant:protocol_skip");
+    assert!(!attempts[0].is_upstream_failure());
+    assert!(
+        !cooldown.is_cooling_down("gw-ant").await,
+        "a protocol skip must not cool the provider down"
+    );
+
+    let llmproxy::providers::ResponsesOutput::Json(body) = out else {
+        panic!("expected a JSON Responses body");
+    };
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hi there");
+}
+
+#[tokio::test]
+async fn gateway_with_only_an_anthropic_endpoint_is_a_protocol_skip_on_responses() {
+    let server = MockServer::start().await;
+    let yaml = format!(
+        r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "{}"
+models:
+  - name: claude-test
+    primary: gw
+"#,
+        server.uri()
+    );
+    let cooldown = CooldownCache::new();
+    let router = router_from_yaml(&yaml, cooldown.clone());
+    let model = router.find_model("claude-test").unwrap();
+    let (req, raw) = responses_req("claude-test");
+
+    let err = router
+        .responses_complete(model, &req, &raw)
+        .await
+        .err()
+        .expect("nothing can serve the Responses protocol");
+    let ProxyError::RouterBadRequest { message, attempts } = &err else {
+        panic!("expected RouterBadRequest, got {err:?}");
+    };
+    assert!(message.contains("gw:protocol_skip"), "got {message}");
+    assert_eq!(attempts.len(), 1);
+    assert!(!cooldown.is_cooling_down("gw").await);
+}
+
+#[tokio::test]
+async fn gateway_429_on_the_anthropic_endpoint_cools_the_openai_route_too() {
+    // D2: one provider name = one cooldown entry. A 429 from the
+    // Anthropic endpoint must make the next /v1/responses request skip
+    // the same provider (its OpenAI endpoint shares the upstream
+    // account and therefore the quota).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let yaml = format!(
+        r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "{uri}"
+    openai:
+      api_base: "{uri}"
+      api: chat
+models:
+  - name: claude-test
+    primary: gw
+    max_retries_per_provider: 1
+    max_retries_total: 1
+"#,
+        uri = server.uri()
+    );
+    let cooldown = CooldownCache::new();
+    let router = router_from_yaml(&yaml, cooldown.clone());
+    let model = router.find_model("claude-test").unwrap();
+
+    // The Anthropic call gets a 429 → cooldown recorded for `gw`.
+    let err = router
+        .complete(model, &messages_req("claude-test"))
+        .await
+        .err()
+        .expect("the upstream is rate limited");
+    assert!(matches!(err, ProxyError::AllProvidersFailed { .. }), "got {err:?}");
+    assert!(cooldown.is_cooling_down("gw").await);
+
+    // The OpenAI endpoint of the same provider is now skipped.
+    let (req, raw) = responses_req("claude-test");
+    let err = router
+        .responses_complete(model, &req, &raw)
+        .await
+        .err()
+        .expect("the provider is cooling down");
+    let ProxyError::AllProvidersCoolingDown { attempts, .. } = &err else {
+        panic!("expected AllProvidersCoolingDown, got {err:?}");
+    };
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].render(), "gw:cooldown");
+}
+
+#[tokio::test]
+async fn gateway_rate_limit_window_is_shared_by_both_endpoints() {
+    // D2: one limiter per provider name. With rpm=1 and no waiting,
+    // the first dispatch (Anthropic inbound) consumes the window and
+    // the second (Responses inbound) is a local throttle skip — even
+    // though it would have used the other endpoint.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_ok("hi", "m")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let yaml = format!(
+        r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: "{uri}"
+    openai:
+      api_base: "{uri}"
+      api: chat
+    rate_limit:
+      rpm: 1
+      max_wait_ms: 0
+models:
+  - name: claude-test
+    primary: gw
+"#,
+        uri = server.uri()
+    );
+    let router = router_from_yaml(&yaml, CooldownCache::new());
+    let model = router.find_model("claude-test").unwrap();
+
+    router
+        .complete(model, &messages_req("claude-test"))
+        .await
+        .expect("the first request fits the window");
+
+    let (req, raw) = responses_req("claude-test");
+    let err = router
+        .responses_complete(model, &req, &raw)
+        .await
+        .err()
+        .expect("the shared window is exhausted");
+    let ProxyError::AllProvidersCoolingDown { attempts, .. } = &err else {
+        panic!("expected AllProvidersCoolingDown, got {err:?}");
+    };
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].render(), "gw:throttled");
+}

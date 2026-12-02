@@ -1,0 +1,951 @@
+//! Dual-protocol gateway provider.
+//!
+//! One provider entry that owns up to two protocol-specific upstream
+//! implementations for the same account: an Anthropic-Messages endpoint
+//! ([`AnthropicProvider`]) and an OpenAI endpoint (either
+//! [`OpenAiCompatProvider`] for `api: chat` or [`OpenaiResponsesProvider`]
+//! for `api: responses`).
+//!
+//! The gateway adds **no conversion code and no HTTP code of its own**:
+//! every dispatch is delegated to the wrapper that already implements that
+//! protocol. The composite exists so that one provider *name* — one
+//! cooldown entry, one client-side rate-limit window, one `model_rewrite`
+//! table — can own both dialects, which is what lets the router and the
+//! server stay protocol-agnostic and untouched. See
+//! plans/feat-dual-protocol-gateway.md.
+//!
+//! Routing matrix (each cell maps to an existing implementation):
+//!
+//! | inbound | `anthropic:` present | otherwise |
+//! |---|---|---|
+//! | `/v1/messages` | native passthrough to `{base}/messages` | the OpenAI side's converter |
+//! | `/v1/responses` | the OpenAI side (or protocol skip when absent) | same |
+//!
+//! `unreachable` states: config validation rejects a gateway with neither
+//! endpoint, so `build` always produces at least one side. The dispatch
+//! methods still fail closed (an `Internal` error) instead of panicking if
+//! that invariant is ever violated programmatically.
+
+use std::collections::{HashMap, HashSet};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::anthropic::MessagesRequest;
+use crate::error::{ProxyError, Result};
+use crate::providers::anthropic::AnthropicProvider;
+use crate::providers::openai_compat::OpenAiCompatProvider;
+use crate::providers::openai_responses::OpenaiResponsesProvider;
+use crate::providers::{Provider, ProviderOutput, ResponsesOutput};
+use crate::responses::ResponsesRequest;
+
+/// The OpenAI side of a gateway — the wrapper selected by `openai.api`.
+pub enum OpenAiSide {
+    /// `api: chat` — Chat Completions upstream.
+    Chat(OpenAiCompatProvider),
+    /// `api: responses` — Responses-API upstream.
+    Responses(OpenaiResponsesProvider),
+}
+
+pub struct GatewayProvider {
+    name: String,
+    /// One table for both endpoints (D1): empty = pass any name through
+    /// verbatim, non-empty = explicit allow-list, exactly as on the
+    /// single-protocol provider types.
+    model_rewrite: HashMap<String, String>,
+    /// The Anthropic-Messages endpoint, when configured.
+    anthropic: Option<AnthropicProvider>,
+    /// The OpenAI endpoint, when configured.
+    openai: Option<OpenAiSide>,
+}
+
+impl GatewayProvider {
+    pub fn new(
+        name: String,
+        model_rewrite: HashMap<String, String>,
+        anthropic: Option<AnthropicProvider>,
+        openai: Option<OpenAiSide>,
+    ) -> Self {
+        Self {
+            name,
+            model_rewrite,
+            anthropic,
+            openai,
+        }
+    }
+
+    /// The no-endpoint state config validation rejects. Fail closed with a
+    /// 500 rather than panic on the request path.
+    fn no_endpoint(&self) -> ProxyError {
+        ProxyError::Internal(format!(
+            "gateway provider '{}' has no endpoint configured",
+            self.name
+        ))
+    }
+}
+
+/// Append `models` to `out`, skipping entries whose `id` was already
+/// seen. The sub-provider catalogs are normalised and always carry an
+/// `id`; an entry without one is kept rather than silently dropped.
+fn push_deduped(out: &mut Vec<Value>, seen: &mut HashSet<String>, models: Vec<Value>) {
+    for model in models {
+        if let Some(id) = model.get("id").and_then(Value::as_str) {
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+        }
+        out.push(model);
+    }
+}
+
+#[async_trait]
+impl Provider for GatewayProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn can_serve_model(&self, model: &str) -> bool {
+        // The rule is enforced once, from the gateway's own shared table,
+        // so both endpoints agree by construction. Delegating to a side
+        // would work too, but keeping it here documents that the table is
+        // protocol-agnostic (D1) and avoids picking a side arbitrarily.
+        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
+    }
+
+    fn merged_rewrite<'a>(
+        &'a self,
+        runtime: &'a HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut merged = self.model_rewrite.clone();
+        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
+        merged
+    }
+
+    async fn list_models(&self) -> Option<Vec<Value>> {
+        // Union of both catalogs, deduped by `id` (Anthropic first). The
+        // `/v1/models` aggregator already tolerates `None` and merges
+        // across providers; this is the only new aggregation.
+        let mut out: Vec<Value> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(anthropic) = &self.anthropic {
+            if let Some(models) = anthropic.list_models().await {
+                push_deduped(&mut out, &mut seen, models);
+            }
+        }
+        if let Some(openai) = &self.openai {
+            let models = match openai {
+                OpenAiSide::Chat(p) => p.list_models().await,
+                OpenAiSide::Responses(p) => p.list_models().await,
+            };
+            if let Some(models) = models {
+                push_deduped(&mut out, &mut seen, models);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    async fn complete(
+        &self,
+        req: &MessagesRequest,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        // Native protocol first (D4): an Anthropic inbound never falls
+        // over to the OpenAI side within one provider — the routing chain
+        // is the failover mechanism.
+        if let Some(anthropic) = &self.anthropic {
+            return anthropic.complete(req, model_rewrite).await;
+        }
+        match &self.openai {
+            Some(OpenAiSide::Chat(p)) => p.complete(req, model_rewrite).await,
+            Some(OpenAiSide::Responses(p)) => p.complete(req, model_rewrite).await,
+            None => Err(self.no_endpoint()),
+        }
+    }
+
+    async fn stream(
+        &self,
+        req: &MessagesRequest,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        if let Some(anthropic) = &self.anthropic {
+            return anthropic.stream(req, model_rewrite).await;
+        }
+        match &self.openai {
+            Some(OpenAiSide::Chat(p)) => p.stream(req, model_rewrite).await,
+            Some(OpenAiSide::Responses(p)) => p.stream(req, model_rewrite).await,
+            None => Err(self.no_endpoint()),
+        }
+    }
+
+    async fn responses_complete(
+        &self,
+        req: &ResponsesRequest,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        // `/v1/responses` is served by the OpenAI side only. An
+        // anthropic-only gateway is a protocol skip (the same answer the
+        // trait default gives, which is why no cooldown is recorded).
+        match &self.openai {
+            Some(OpenAiSide::Chat(p)) => p.responses_complete(req, raw, model_rewrite).await,
+            Some(OpenAiSide::Responses(p)) => p.responses_complete(req, raw, model_rewrite).await,
+            None => Err(ProxyError::ResponsesProtocolUnsupported),
+        }
+    }
+
+    async fn responses_stream(
+        &self,
+        req: &ResponsesRequest,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ResponsesOutput> {
+        match &self.openai {
+            Some(OpenAiSide::Chat(p)) => p.responses_stream(req, raw, model_rewrite).await,
+            Some(OpenAiSide::Responses(p)) => p.responses_stream(req, raw, model_rewrite).await,
+            None => Err(ProxyError::ResponsesProtocolUnsupported),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, ThinkingWhenAbsent};
+    use crate::expect_variant;
+    use crate::test_support::{chat_response, openai_request as request, JsonFieldAbsent};
+    use crate::providers::{build, ProviderOutput, ResponsesOutput};
+    use crate::secrets::secret_string;
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn anthropic_body() -> Value {
+        json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "world"}],
+            "model": "m",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })
+    }
+
+    fn responses_body() -> Value {
+        json!({
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 0,
+            "model": "m",
+            "status": "completed",
+            "output": [],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        })
+    }
+
+    fn anthropic_side(server: &MockServer, name: &str) -> AnthropicProvider {
+        AnthropicProvider::new(
+            name.to_string(),
+            secret_string("anthropic-key"),
+            server.uri(),
+            HashMap::new(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn chat_side(server: &MockServer, rewrite: HashMap<String, String>) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(
+            "gw".to_string(),
+            server.uri(),
+            secret_string("openai-key"),
+            rewrite,
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn responses_side(server: &MockServer, rewrite: HashMap<String, String>) -> OpenaiResponsesProvider {
+        OpenaiResponsesProvider::new(
+            "gw".to_string(),
+            server.uri(),
+            secret_string("openai-key"),
+            rewrite,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn upstream_rewrite() -> HashMap<String, String> {
+        let mut rewrite = HashMap::new();
+        rewrite.insert("claude-model".to_string(), "upstream-model".to_string());
+        rewrite
+    }
+
+    fn typed_responses(raw: &Value) -> ResponsesRequest {
+        serde_json::from_value(raw.clone()).unwrap()
+    }
+
+    async fn drain(output: ProviderOutput) -> String {
+        expect_variant!(output, ProviderOutput::Stream(mut stream) => {
+            let mut body = String::new();
+            while let Some(item) = stream.next().await {
+                body.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
+            }
+            body
+        })
+    }
+
+    async fn drain_responses(output: ResponsesOutput) -> String {
+        expect_variant!(output, ResponsesOutput::Stream(mut stream) => {
+            let mut body = String::new();
+            while let Some(item) = stream.next().await {
+                body.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
+            }
+            body
+        })
+    }
+
+    fn chat_sse() -> &'static str {
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn messages_route_serves_through_the_anthropic_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("authorization", "Bearer anthropic-key"))
+            .and(body_partial_json(json!({
+                "model": "claude-sonnet-4-20250514",
+                "messages": [{"role": "user", "content": "hello"}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The OpenAI side must not be touched on the native path (D4).
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+
+        let out = gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        expect_variant!(out, ProviderOutput::Json(v) => {
+            assert_eq!(v["content"][0]["text"], "world");
+        });
+    }
+
+    #[tokio::test]
+    async fn messages_stream_route_serves_through_the_anthropic_endpoint() {
+        let server = MockServer::start().await;
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+                   event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+
+        let out = gateway.stream(&request(true), &HashMap::new()).await.unwrap();
+        assert_eq!(drain(out).await, sse);
+    }
+
+    #[tokio::test]
+    async fn responses_route_passes_through_the_responses_endpoint_verbatim() {
+        let server = MockServer::start().await;
+        let raw = json!({
+            "model": "claude-model",
+            "input": "hello",
+            "store": true,
+            "future_field": {"nested": [1, 2, 3]}
+        });
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(header("authorization", "Bearer openai-key"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(responses_body())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The Anthropic side exists but must not serve this route.
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Responses(responses_side(&server, upstream_rewrite()))),
+        );
+
+        let out = gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, ResponsesOutput::Json(v) => {
+            assert_eq!(v["id"], "resp_1");
+        });
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        let mut expected = raw.clone();
+        expected["model"] = json!("upstream-model");
+        assert_eq!(
+            sent, expected,
+            "passthrough must forward the client's body verbatim apart from the model"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_stream_route_passes_through_the_responses_endpoint() {
+        let server = MockServer::start().await;
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        let sse = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                   event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_partial_json(json!({"model": "upstream-model", "stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Responses(responses_side(&server, upstream_rewrite()))),
+        );
+
+        let out = gateway
+            .responses_stream(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(drain_responses(out).await, sse);
+    }
+
+    #[tokio::test]
+    async fn responses_route_converts_through_the_chat_endpoint() {
+        let server = MockServer::start().await;
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer openai-key"))
+            .and(body_partial_json(json!({"model": "upstream-model"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, upstream_rewrite()))),
+        );
+
+        let out = gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, ResponsesOutput::Json(v) => {
+            assert_eq!(v["object"], "response");
+            assert_eq!(v["output"][0]["content"][0]["text"], "world");
+        });
+    }
+
+    #[tokio::test]
+    async fn responses_stream_route_converts_through_the_chat_endpoint() {
+        let server = MockServer::start().await;
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(chat_sse(), "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, upstream_rewrite()))),
+        );
+
+        let out = gateway
+            .responses_stream(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+        let body = drain_responses(out).await;
+        assert!(body.contains("event: response.created"), "got {body}");
+        assert!(body.contains("event: response.completed"), "got {body}");
+        assert!(body.contains("\"text\":\"hello\""), "got {body}");
+    }
+
+    #[tokio::test]
+    async fn responses_route_on_an_anthropic_only_gateway_is_a_protocol_skip() {
+        let server = MockServer::start().await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            None,
+        );
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        let typed = typed_responses(&raw);
+
+        assert!(matches!(
+            gateway.responses_complete(&typed, &raw, &HashMap::new()).await,
+            Err(ProxyError::ResponsesProtocolUnsupported)
+        ));
+        assert!(matches!(
+            gateway.responses_stream(&typed, &raw, &HashMap::new()).await,
+            Err(ProxyError::ResponsesProtocolUnsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn messages_route_on_an_openai_only_gateway_uses_the_converter() {
+        // Chat side serves /v1/messages by converting.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            None,
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+        let out = gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        expect_variant!(out, ProviderOutput::Json(v) => {
+            assert_eq!(v["content"][0]["text"], "world");
+        });
+
+        // Responses side serves /v1/messages by converting too.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "model": "m",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "world"}]
+                }],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            None,
+            Some(OpenAiSide::Responses(responses_side(&server, HashMap::new()))),
+        );
+        let out = gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        expect_variant!(out, ProviderOutput::Json(v) => {
+            assert_eq!(v["content"][0]["text"], "world");
+        });
+
+    }
+
+    #[tokio::test]
+    async fn stream_dispatches_to_each_openai_side() {
+        // Chat side stream.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(chat_sse(), "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            None,
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+        let body = drain(gateway.stream(&request(true), &HashMap::new()).await.unwrap()).await;
+        assert!(body.contains("event: message_start"), "got {body}");
+
+        // Responses side stream.
+        let server = MockServer::start().await;
+        let sse = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"object\":\"response\",\"created_at\":0,\"model\":\"m\",\"status\":\"in_progress\",\"output\":[],\"usage\":{}}}\n\n\
+                   data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"object\":\"response\",\"created_at\":0,\"model\":\"m\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(body_partial_json(json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            None,
+            Some(OpenAiSide::Responses(responses_side(&server, HashMap::new()))),
+        );
+        let body = drain(gateway.stream(&request(true), &HashMap::new()).await.unwrap()).await;
+        assert!(body.contains("event: message_start"), "got {body}");
+        assert!(body.contains("event: message_stop"), "got {body}");
+    }
+
+    #[tokio::test]
+    async fn gateway_without_endpoints_fails_closed() {
+        // Config validation rejects this, but a programmatic build must
+        // not panic.
+        let gateway = GatewayProvider::new("gw".to_string(), HashMap::new(), None, None);
+        assert!(matches!(
+            gateway.complete(&request(false), &HashMap::new()).await,
+            Err(ProxyError::Internal(_))
+        ));
+        assert!(matches!(
+            gateway.stream(&request(true), &HashMap::new()).await,
+            Err(ProxyError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn can_serve_model_uses_the_shared_table() {
+        let empty = GatewayProvider::new("gw".to_string(), HashMap::new(), None, None);
+        assert!(empty.can_serve_model("any-name"));
+
+        let gateway = GatewayProvider::new("gw".to_string(), upstream_rewrite(), None, None);
+        assert!(gateway.can_serve_model("claude-model"));
+        assert!(!gateway.can_serve_model("other-model"));
+    }
+
+    #[test]
+    fn merged_rewrite_combines_configured_and_runtime_maps() {
+        let gateway = GatewayProvider::new("gw".to_string(), upstream_rewrite(), None, None);
+        let mut runtime = HashMap::new();
+        runtime.insert("extra".to_string(), "runtime-model".to_string());
+
+        let merged = gateway.merged_rewrite(&runtime);
+        assert_eq!(
+            merged.get("claude-model").map(String::as_str),
+            Some("upstream-model")
+        );
+        assert_eq!(merged.get("extra").map(String::as_str), Some("runtime-model"));
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_models_unions_both_catalogs_and_dedupes_by_id() {
+        let server = MockServer::start().await;
+        // The Anthropic wrapper lists `{base}/v1/models`, the OpenAI one
+        // `{base}/models`. Both return the same catalog, which must not
+        // duplicate entries in the union.
+        let catalog = json!({
+            "data": [
+                {"id": "model-a", "display_name": "A"},
+                {"id": "model-b", "display_name": "B"}
+            ]
+        });
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(catalog.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+        let models = gateway.list_models().await.expect("catalog");
+        let ids: Vec<&str> = models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["model-a", "model-b"]);
+    }
+
+    #[tokio::test]
+    async fn list_models_returns_none_when_both_catalogs_are_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let gateway = GatewayProvider::new(
+            "gw".to_string(),
+            HashMap::new(),
+            Some(anthropic_side(&server, "gw")),
+            Some(OpenAiSide::Chat(chat_side(&server, HashMap::new()))),
+        );
+        assert!(gateway.list_models().await.is_none());
+    }
+
+    /// Build the gateway through the real factory so the identity
+    /// materialisation (once, cloned twice) is what is under test.
+    fn built_gateway(yaml: &str) -> crate::providers::SharedProvider {
+        let cfg = Config::parse(yaml).expect("gateway config parses");
+        build(&cfg.providers[0], reqwest::Client::new(), true).expect("gateway builds")
+    }
+
+    fn gateway_yaml(server: &MockServer, openai_block: &str, extra: &str) -> String {
+        format!(
+            r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: provider-key
+    anthropic:
+      api_base: "{}"
+    openai:
+      api_base: "{}"
+{openai_block}{extra}models:
+  - name: claude-model
+    primary: gw
+"#,
+            server.uri(),
+            server.uri(),
+        )
+    }
+
+    #[tokio::test]
+    async fn build_materialises_one_identity_for_both_endpoints() {
+        let server = MockServer::start().await;
+        let session_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let sink = session_headers.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                sink.lock().unwrap().push(
+                    req.headers
+                        .get("x-session")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                ResponseTemplate::new(200).set_body_json(anthropic_body())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session_headers2 = session_headers.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(move |req: &wiremock::Request| {
+                session_headers2.lock().unwrap().push(
+                    req.headers
+                        .get("x-session")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                ResponseTemplate::new(200).set_body_json(responses_body())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = gateway_yaml(
+            &server,
+            "      api: responses\n",
+            "    user_agent: \"ua-test/1.0\"\n    referer: \"https://ref.test/\"\n    headers:\n      x-session: auto\n      x-title: custom\n",
+        );
+        let gateway = built_gateway(&yaml);
+
+        gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+
+        let sessions = session_headers.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 2, "both endpoints must be hit");
+        assert!(sessions[0].is_some(), "the auto sentinel must emit an id");
+        assert_eq!(
+            sessions[0], sessions[1],
+            "one provider must carry one stable id on both endpoints"
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_key_override_wins_on_the_wire() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("authorization", "Bearer anthropic-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer provider-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = format!(
+            r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: provider-key
+    anthropic:
+      api_base: "{}"
+      api_key: anthropic-key
+    openai:
+      api_base: "{}"
+      api: chat
+models:
+  - name: claude-model
+    primary: gw
+"#,
+            server.uri(),
+            server.uri(),
+        );
+        let gateway = built_gateway(&yaml);
+
+        gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_when_absent_stays_on_the_anthropic_side() {
+        let server = MockServer::start().await;
+        // Default `disabled`: the Anthropic endpoint sees the injection.
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({"thinking": {"type": "disabled"}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The Chat endpoint — used only for the Responses inbound — must
+        // never see Anthropic vocabulary.
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(JsonFieldAbsent("thinking"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = gateway_yaml(&server, "      api: chat\n", "");
+        let gateway = built_gateway(&yaml);
+
+        gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_side_uses_the_configured_api_variant() {
+        // A gateway with `api: chat` must not post to /responses.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = gateway_yaml(&server, "      api: chat\n", "");
+        let gateway = built_gateway(&yaml);
+        let raw = json!({"model": "claude-model", "input": "hello"});
+        gateway
+            .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
+            .await
+            .unwrap();
+    }
+}

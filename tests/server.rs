@@ -4962,3 +4962,107 @@ async fn responses_route_falls_back_and_reports_the_failed_provider_in_the_heade
     assert_eq!(recs[0]["provider"], "backup");
     assert_eq!(recs[0]["failed_providers"][0], "primary:500");
 }
+
+#[tokio::test]
+async fn gateway_serves_both_routes_through_their_native_endpoints() {
+    // One `gateway` provider, both endpoint blocks: /v1/messages must
+    // reach the Anthropic endpoint natively and /v1/responses the
+    // Responses endpoint natively — the whole point of the composite.
+    use llmproxy::providers::anthropic::AnthropicProvider;
+    use llmproxy::providers::gateway::{GatewayProvider, OpenAiSide};
+    use llmproxy::providers::openai_responses::OpenaiResponsesProvider;
+    use llmproxy::secrets::secret_string;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "from anthropic"}],
+            "model": "upstream-model",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(responses_json_body()))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let anthropic = AnthropicProvider::new(
+        "primary".to_string(),
+        secret_string("k"),
+        upstream.uri(),
+        HashMap::new(),
+        None,
+        llmproxy::config::ThinkingWhenAbsent::Omit,
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    let responses = OpenaiResponsesProvider::new(
+        "primary".to_string(),
+        upstream.uri(),
+        secret_string("k"),
+        HashMap::new(),
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    let gateway = Arc::new(GatewayProvider::new(
+        "primary".to_string(),
+        HashMap::new(),
+        Some(anthropic),
+        Some(OpenAiSide::Responses(responses)),
+    ));
+
+    let app = build_app_with_usage(None, gateway, None, UsageStats::new(8));
+
+    // Anthropic inbound → `/v1/messages` on the upstream, response passed
+    // through verbatim.
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(messages_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["content"][0]["text"], "from anthropic");
+    // The messages handler echoes the client model, like the Responses
+    // route does (server.rs patches `model` on the non-streaming path).
+    assert_eq!(body["model"], "claude-test");
+
+    // Responses inbound → `/responses` on the upstream, model echoed.
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/responses",
+            Some(responses_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["id"], "resp_1");
+    assert_eq!(body["model"], "claude-test");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hi");
+
+    // Both routes recorded a success under the same provider name.
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 2);
+    assert!(recs
+        .iter()
+        .all(|r| r["provider"] == "primary" && r["outcome"] == "success"));
+}
