@@ -2012,6 +2012,21 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
 
     dedup_models_by_routing_priority(&mut entries, &priority);
 
+    // `/v1/models` is the router's view, so it must not advertise a name the
+    // router would reject. A provider catalog reports **upstream** ids — the
+    // *values* of `model_rewrite` — while `Router::find_model` dispatches on
+    // the client-facing `config.models[*].name` (the rewrite keys). The two
+    // differ whenever a rewrite is configured, so an unregistered discovered
+    // id would hand a discovery client a name that `messages_inner` /
+    // `responses_inner` answer with 400 "unknown model". The full
+    // per-provider catalog stays available at `/admin/models`.
+    entries.retain(|entry| {
+        entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| state.router.find_model(id).is_some())
+    });
+
     Json(serde_json::json!({
         "object": "list",
         "data": entries,
