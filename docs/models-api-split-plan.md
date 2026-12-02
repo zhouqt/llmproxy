@@ -107,6 +107,15 @@ current behaviour: skipped, with a warning.
   `"openai"` (discovered, last-wins) to the primary's name; the test has to be
   updated and its comment has to state that this is an intentional behaviour
   change.
+- **Addendum (implemented later)**: the endpoint also drops every entry whose
+  `id` is not a `config.models[*].name`. A provider catalog reports
+  **upstream** ids — the *values* of `model_rewrite` — while
+  `Config::find_model` matches the client-facing names (the rewrite *keys*)
+  exactly, so an unregistered discovered id was advertised as a model that
+  `/v1/messages` and `/v1/responses` rejected with 400 `unknown model`. The
+  full catalog, upstream ids included, remains on `/admin/models`. The
+  priority table is unaffected: it only ranks ids that survive this filter
+  (and ids the router actually dispatches).
 
 ## Requirement 2: a new `/admin/models` (the full per-provider model list)
 
