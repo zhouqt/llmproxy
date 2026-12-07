@@ -8,6 +8,8 @@
 //! - `response.created`             → `message_start` (placeholder)
 //! - `response.output_item.added`   → `content_block_start` (text or tool_use)
 //! - `response.output_text.delta`   → `content_block_delta` (text_delta)
+//! - `response.reasoning_text.delta` / `response.reasoning_summary_text.delta`
+//!                                  → `content_block_delta` (thinking_delta)
 //! - `response.function_call_arguments.delta`
 //!                                  → `content_block_delta` (input_json_delta)
 //! - `response.output_item.done`    → `content_block_stop`
@@ -19,6 +21,19 @@ use crate::anthropic::{
 };
 use crate::conversion::util::build_usage;
 use crate::responses::{OutputItem, ResponsesStreamEvent};
+
+/// Which upstream channel supplied the text of a thinking block: raw
+/// `reasoning_text` content or a `reasoning_summary_text` summary.
+///
+/// A reasoning item may emit both. Streaming cannot retract text that was
+/// already sent to the client, so the **first channel that emits text
+/// wins** for an item; deltas from the other channel are dropped (see
+/// `push_reasoning_delta`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingChannel {
+    Raw,
+    Summary,
+}
 
 pub struct ResponsesStreamTranslator {
     message_id: String,
@@ -73,6 +88,11 @@ pub struct ResponsesStreamTranslator {
     /// Set of reasoning item IDs whose thinking blocks were already closed,
     /// so `finalize` doesn't emit a second `content_block_stop`.
     closed_thinking_items: std::collections::HashSet<String>,
+    /// Maps a reasoning item ID to the channel that owns its thinking
+    /// block (first channel to emit text wins). Kept after the block
+    /// closes so a late delta from the losing channel can neither append
+    /// to an already-sent block nor reopen it.
+    reasoning_channel: std::collections::HashMap<String, ThinkingChannel>,
     /// Anthropic block index of the currently-open text block. Thinking
     /// and text blocks are mutually exclusive: opening one closes the
     /// other.
@@ -122,6 +142,7 @@ impl ResponsesStreamTranslator {
             thinking_block_index: None,
             thinking_item_id: None,
             closed_thinking_items: std::collections::HashSet::new(),
+            reasoning_channel: std::collections::HashMap::new(),
             text_block_index: None,
             finalized: false,
             expose_upstream_details: true,
@@ -192,6 +213,62 @@ impl ResponsesStreamTranslator {
         if self.closed_blocks.insert(idx) {
             out.push(StreamEvent::ContentBlockStop { index: idx });
         }
+    }
+
+    /// Push a reasoning delta (raw `reasoning_text` or a summary) into
+    /// the thinking-block state machine.
+    ///
+    /// Channel arbitration is per reasoning item: the first channel that
+    /// emits text owns the item's thinking block, and any delta from the
+    /// other channel for that item is dropped. The rule exists because
+    /// streaming cannot retract text already sent to the client — folding
+    /// both channels in would duplicate the reasoning in the client's
+    /// thinking block.
+    fn push_reasoning_delta(
+        &mut self,
+        item_id: &str,
+        delta: &str,
+        channel: ThinkingChannel,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        if self.reasoning_channel.get(item_id).is_some_and(|owner| *owner != channel) {
+            return;
+        }
+        // An empty summary delta carries no text: it must not open a block
+        // nor claim the item's channel (so a raw delta that follows still
+        // wins). Raw deltas keep their historical behaviour.
+        if channel == ThinkingChannel::Summary && delta.is_empty() {
+            return;
+        }
+        self.reasoning_channel.insert(item_id.to_string(), channel);
+        // First delta of a reasoning item opens a fresh thinking block
+        // (mutually exclusive with any open text block); a new reasoning
+        // item closes the previous thinking block.
+        let idx = match self.thinking_block_index {
+            Some(idx) if self.thinking_item_id.as_deref() == Some(item_id) => idx,
+            _ => {
+                self.close_open_thinking_block(out);
+                self.close_open_text_block(out);
+                let idx = self.block_index;
+                self.block_index += 1;
+                self.thinking_block_index = Some(idx);
+                self.thinking_item_id = Some(item_id.to_string());
+                out.push(StreamEvent::ContentBlockStart {
+                    index: idx,
+                    content_block: ResponseBlock::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                    },
+                });
+                idx
+            }
+        };
+        out.push(StreamEvent::ContentBlockDelta {
+            index: idx,
+            delta: BlockDelta::ThinkingDelta {
+                thinking: delta.to_string(),
+            },
+        });
     }
 
     pub fn push_event(&mut self, event: &ResponsesStreamEvent) -> Vec<StreamEvent> {
@@ -297,34 +374,16 @@ impl ResponsesStreamTranslator {
             }
             ResponsesStreamEvent::ResponseReasoningTextDelta { item_id, delta, .. } => {
                 self.ensure_started(&mut out);
-                // First delta of a reasoning item opens a fresh thinking
-                // block (mutually exclusive with any open text block); a
-                // new reasoning item closes the previous thinking block.
-                let idx = match self.thinking_block_index {
-                    Some(idx) if self.thinking_item_id.as_deref() == Some(item_id.as_str()) => idx,
-                    _ => {
-                        self.close_open_thinking_block(&mut out);
-                        self.close_open_text_block(&mut out);
-                        let idx = self.block_index;
-                        self.block_index += 1;
-                        self.thinking_block_index = Some(idx);
-                        self.thinking_item_id = Some(item_id.clone());
-                        out.push(StreamEvent::ContentBlockStart {
-                            index: idx,
-                            content_block: ResponseBlock::Thinking {
-                                thinking: String::new(),
-                                signature: None,
-                            },
-                        });
-                        idx
-                    }
-                };
-                out.push(StreamEvent::ContentBlockDelta {
-                    index: idx,
-                    delta: BlockDelta::ThinkingDelta {
-                        thinking: delta.clone(),
-                    },
-                });
+                self.push_reasoning_delta(item_id, delta, ThinkingChannel::Raw, &mut out);
+            }
+            ResponsesStreamEvent::ResponseReasoningSummaryTextDelta {
+                item_id, delta, ..
+            } => {
+                // Summary-only upstreams (chat-backed Responses shims) emit
+                // no raw reasoning_text at all; the summary is the only
+                // text channel and becomes the thinking block.
+                self.ensure_started(&mut out);
+                self.push_reasoning_delta(item_id, delta, ThinkingChannel::Summary, &mut out);
             }
             ResponsesStreamEvent::ResponseReasoningTextDone { item_id, .. } => {
                 // The reasoning item finished — close its thinking block.
@@ -332,11 +391,19 @@ impl ResponsesStreamTranslator {
                     self.close_open_thinking_block(&mut out);
                 }
             }
-            // Anthropic has no reasoning-summary concept; the summary events
-            // are tolerated (modeled) but produce no output.
-            ResponsesStreamEvent::ResponseReasoningSummaryTextDelta { .. }
-            | ResponsesStreamEvent::ResponseReasoningSummaryTextDone { .. }
-            | ResponsesStreamEvent::ResponseReasoningSummaryPartAdded { .. }
+            ResponsesStreamEvent::ResponseReasoningSummaryTextDone { item_id, .. } => {
+                // Close only a block the summary channel opened; a block
+                // opened by raw `reasoning_text` is closed by its own
+                // `.done` (or by `finalize`).
+                if self.thinking_item_id.as_deref() == Some(item_id.as_str())
+                    && self.reasoning_channel.get(item_id) == Some(&ThinkingChannel::Summary)
+                {
+                    self.close_open_thinking_block(&mut out);
+                }
+            }
+            // `summary_part.*` events only bracket a summary part; the text
+            // itself arrives through `reasoning_summary_text.*`.
+            ResponsesStreamEvent::ResponseReasoningSummaryPartAdded { .. }
             | ResponsesStreamEvent::ResponseReasoningSummaryPartDone { .. } => {}
             ResponsesStreamEvent::ResponseRefusalDelta {
                 output_index,
@@ -1305,32 +1372,224 @@ mod tests {
         );
     }
 
+    fn summary_delta(item_id: &str, delta: &str, seq: u64) -> ResponsesStreamEvent {
+        ResponsesStreamEvent::ResponseReasoningSummaryTextDelta {
+            item_id: item_id.into(),
+            output_index: 0,
+            summary_index: 0,
+            delta: delta.into(),
+            sequence_number: seq,
+        }
+    }
+
+    fn summary_done(item_id: &str, text: &str, seq: u64) -> ResponsesStreamEvent {
+        ResponsesStreamEvent::ResponseReasoningSummaryTextDone {
+            item_id: item_id.into(),
+            output_index: 0,
+            summary_index: 0,
+            text: text.into(),
+            sequence_number: seq,
+        }
+    }
+
+    /// Collects the thinking text of every `ThinkingDelta` in `events`.
+    fn thinking_text(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ContentBlockDelta {
+                    delta: BlockDelta::ThinkingDelta { thinking },
+                    ..
+                } => Some(thinking.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn reasoning_summary_events_emit_nothing() {
+    fn reasoning_summary_delta_opens_thinking_block_and_done_closes() {
+        // Summary-only upstreams emit no reasoning_text; the summary delta
+        // must open the thinking block and stream its text.
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
         let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
             response: Box::new(placeholder_response("in_progress")),
             sequence_number: 0,
         });
-        let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningSummaryTextDelta {
-            item_id: "rsn_1".into(),
-            output_index: 0,
-            summary_index: 0,
-            delta: "sum".into(),
-            sequence_number: 1,
+        let evs = t.push_event(&summary_delta("rsn_1", "the summary", 1));
+        assert_eq!(evs.len(), 2, "expected start + delta, got {evs:?}");
+        assert!(
+            matches!(
+                &evs[0],
+                StreamEvent::ContentBlockStart {
+                    index: 0,
+                    content_block: ResponseBlock::Thinking { .. }
+                }
+            ),
+            "summary delta must open a Thinking block, got {:?}",
+            evs[0]
+        );
+        assert_eq!(thinking_text(&evs), "the summary");
+        // A later delta for the same item reuses the open block.
+        let evs2 = t.push_event(&summary_delta("rsn_1", " more", 2));
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(thinking_text(&evs2), " more");
+        // `summary_text.done` closes the block it opened.
+        let evs3 = t.push_event(&summary_done("rsn_1", "the summary more", 3));
+        assert!(
+            matches!(evs3.as_slice(), [StreamEvent::ContentBlockStop { index: 0 }]),
+            "summary done must close block 0, got {evs3:?}"
+        );
+        // Finalize must not double-close.
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCompleted {
+            response: Box::new(placeholder_response("completed")),
+            sequence_number: 0,
         });
-        assert!(evs.is_empty(), "summary delta must be ignored, got {evs:?}");
-        let evs2 = t.push_event(&ResponsesStreamEvent::ResponseReasoningSummaryTextDone {
+        let tail = t.finalize();
+        assert!(
+            !tail
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ContentBlockStop { .. })),
+            "finalize must not re-close a summary-opened block, got {tail:?}"
+        );
+    }
+
+    #[test]
+    fn empty_reasoning_summary_delta_emits_nothing() {
+        let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
+            response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
+        });
+        let evs = t.push_event(&summary_delta("rsn_1", "", 1));
+        assert!(evs.is_empty(), "empty summary delta must emit nothing, got {evs:?}");
+        // It must not claim the item either: a raw delta still opens the
+        // block afterwards.
+        let evs = t.push_event(&reasoning_delta("rsn_1", "raw text", 2));
+        assert!(
+            matches!(
+                evs.first(),
+                Some(StreamEvent::ContentBlockStart {
+                    index: 0,
+                    content_block: ResponseBlock::Thinking { .. }
+                })
+            ),
+            "raw delta must still open the block, got {evs:?}"
+        );
+        assert_eq!(thinking_text(&evs), "raw text");
+    }
+
+    #[test]
+    fn raw_then_summary_same_item_emits_only_raw_text() {
+        let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
+            response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
+        });
+        let first = t.push_event(&reasoning_delta("rsn_1", "raw thought", 1));
+        // The summary channel loses the item; its deltas are dropped.
+        let evs = t.push_event(&summary_delta("rsn_1", "summary text", 2));
+        assert!(
+            evs.is_empty(),
+            "summary deltas for a raw-owned item must be ignored, got {evs:?}"
+        );
+        assert_eq!(thinking_text(&first), "raw thought");
+        // `summary_text.done` must not close a raw-opened block.
+        let evs = t.push_event(&summary_done("rsn_1", "summary text", 3));
+        assert!(
+            evs.is_empty(),
+            "summary done must not close a raw-opened block, got {evs:?}"
+        );
+        // The raw channel's own done closes it.
+        let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningTextDone {
             item_id: "rsn_1".into(),
             output_index: 0,
-            summary_index: 0,
-            text: "sum".into(),
-            sequence_number: 2,
+            content_index: 0,
+            text: "raw thought".into(),
+            sequence_number: 4,
         });
         assert!(
-            evs2.is_empty(),
-            "summary done must be ignored, got {evs2:?}"
+            matches!(evs.as_slice(), [StreamEvent::ContentBlockStop { index: 0 }]),
+            "raw done must close block 0, got {evs:?}"
         );
+    }
+
+    #[test]
+    fn summary_then_raw_same_item_emits_only_summary_text() {
+        let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
+            response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
+        });
+        let first = t.push_event(&summary_delta("rsn_1", "summary text", 1));
+        let evs = t.push_event(&reasoning_delta("rsn_1", "raw thought", 2));
+        assert!(
+            evs.is_empty(),
+            "raw deltas for a summary-owned item must be ignored, got {evs:?}"
+        );
+        assert_eq!(thinking_text(&first), "summary text");
+        // The summary channel's done closes it.
+        let evs = t.push_event(&summary_done("rsn_1", "summary text", 3));
+        assert!(
+            matches!(evs.as_slice(), [StreamEvent::ContentBlockStop { index: 0 }]),
+            "summary done must close block 0, got {evs:?}"
+        );
+    }
+
+    #[test]
+    fn two_summary_reasoning_items_get_distinct_thinking_blocks() {
+        let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
+            response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
+        });
+        let _ = t.push_event(&summary_delta("rsn_1", "first", 1));
+        let _ = t.push_event(&summary_done("rsn_1", "first", 2));
+        // A new reasoning item opens a fresh block and closes nothing
+        // (the previous one was already closed by its done event).
+        let evs = t.push_event(&summary_delta("rsn_2", "second", 3));
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                StreamEvent::ContentBlockStart {
+                    index: 1,
+                    content_block: ResponseBlock::Thinking { .. }
+                }
+            )),
+            "second summary item must open block 1, got {evs:?}"
+        );
+        assert_eq!(thinking_text(&evs), "second");
+    }
+
+    #[test]
+    fn reasoning_summary_part_events_are_noops() {
+        use crate::responses::SummaryTextContent;
+
+        let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
+        let _ = t.push_event(&ResponsesStreamEvent::ResponseCreated {
+            response: Box::new(placeholder_response("in_progress")),
+            sequence_number: 0,
+        });
+        let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningSummaryPartAdded {
+            item_id: "rsn_1".into(),
+            output_index: 0,
+            summary_index: 0,
+            part: SummaryTextContent::SummaryText {
+                text: String::new(),
+            },
+            sequence_number: 1,
+        });
+        assert!(evs.is_empty(), "summary_part.added must be a no-op, got {evs:?}");
+        let evs = t.push_event(&ResponsesStreamEvent::ResponseReasoningSummaryPartDone {
+            item_id: "rsn_1".into(),
+            output_index: 0,
+            summary_index: 0,
+            part: SummaryTextContent::SummaryText {
+                text: "sum".into(),
+            },
+            status: None,
+            sequence_number: 2,
+        });
+        assert!(evs.is_empty(), "summary_part.done must be a no-op, got {evs:?}");
     }
 
     /// P2-9: a completed response carrying only reasoning (no text/tool
