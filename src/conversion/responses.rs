@@ -29,8 +29,9 @@ use crate::conversion::util::{build_usage, strictify_schema};
 use crate::error::{ProxyError, Result};
 use crate::responses::{
     KnownInputItem, KnownInputPart, OutputContentPart, OutputItem, ReasoningConfig,
-    ReasoningSummary, ResponseInput, ResponseInputContent, ResponseInputItem, ResponseInputPart,
-    ResponsesRequest, ResponsesResponse, ResponsesTool,
+    ReasoningSummary, ReasoningTextContent, ResponseInput, ResponseInputContent,
+    ResponseInputItem, ResponseInputPart, ResponsesRequest, ResponsesResponse, ResponsesTool,
+    SummaryTextContent,
 };
 
 /// Smallest `max_output_tokens` the Responses API accepts.
@@ -564,13 +565,31 @@ pub fn responses_to_anthropic_response(
                 });
                 has_tool_calls = true;
             }
-            // PR-5: OutputItem::Reasoning is the response-side mirror of
-            // KnownInputItem::Reasoning. We don't fold reasoning into
-            // Anthropic `ContentBlock::Thinking` here (the streaming
-            // translator owns that surface; non-streaming responses that
-            // arrive with a `reasoning` item but no text/tool blocks are
-            // reported as end_turn with empty content).
-            OutputItem::Reasoning { .. } => {}
+            // A reasoning item surfaces as an Anthropic thinking block so
+            // `/v1/messages` clients served by an `openai_responses`
+            // provider (or an anthropic-less gateway) see the model's
+            // reasoning. The raw `reasoning_text` content is preferred;
+            // summary-only upstreams (chat-backed Responses shims) carry
+            // their text in `summary[]`, which is the next channel
+            // available. An item with no text in either channel emits no
+            // block. Reasoning items arrive before the message item, so
+            // the block order stays thinking → text.
+            OutputItem::Reasoning {
+                content: reasoning,
+                summary,
+                ..
+            } => {
+                let mut text = reasoning_text(reasoning);
+                if text.is_empty() {
+                    text = summary_text(summary);
+                }
+                if !text.is_empty() {
+                    content.push(ResponseBlock::Thinking {
+                        thinking: text,
+                        signature: None,
+                    });
+                }
+            }
             // WebSearchCall doesn't carry result text directly —
             // search results appear as url_citation annotations on
             // the subsequent output_text block. No block to emit.
@@ -662,6 +681,29 @@ pub fn responses_to_anthropic_response(
     })
 }
 
+/// Concatenates the `reasoning_text` content of a reasoning item, in
+/// encounter order. Empty when the item carries no raw reasoning (the
+/// summary-only shape a chat-backed Responses shim produces).
+fn reasoning_text(parts: &[ReasoningTextContent]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            ReasoningTextContent::ReasoningText { text } => text.as_str(),
+        })
+        .collect()
+}
+
+/// Concatenates the `summary_text` parts of a reasoning item, in
+/// encounter order.
+fn summary_text(parts: &[SummaryTextContent]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            SummaryTextContent::SummaryText { text } => text.as_str(),
+        })
+        .collect()
+}
+
 /// Synthesize an Anthropic-style `msg_<uuid>` id, matching the convention
 /// used by `openai_compat.rs` for Chat Completions responses.
 pub fn make_message_id() -> String {
@@ -672,6 +714,7 @@ pub fn make_message_id() -> String {
 mod tests {
     use super::*;
     use crate::anthropic::{ContentBlock, Message};
+    use crate::expect_variant;
     use std::collections::HashMap;
 
     fn req_with_text() -> MessagesRequest {
@@ -829,6 +872,132 @@ mod tests {
         assert!(matches!(out.content[0], ResponseBlock::Text { .. }));
         assert!(matches!(out.content[1], ResponseBlock::ToolUse { .. }));
         assert_eq!(out.usage.input_tokens, 10);
+    }
+
+    #[test]
+    fn reasoning_content_becomes_thinking_block_before_text() {
+        // B1: raw `reasoning_text` content maps to a Thinking block, and
+        // the reasoning item precedes the message item so the block order
+        // is thinking → text. Multiple content parts concatenate.
+        let raw = json!({
+            "id": "resp_r",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rsn_1",
+                 "content": [
+                    {"type": "reasoning_text", "text": "raw "},
+                    {"type": "reasoning_text", "text": "thought"}
+                 ],
+                 "summary": []},
+                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "answer"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        let out = responses_to_anthropic_response(&resp, "gpt-5", "msg_r").unwrap();
+        assert_eq!(out.content.len(), 2, "expected thinking + text: {out:?}");
+        expect_variant!(&out.content[0], ResponseBlock::Thinking { thinking, signature } => {
+            assert_eq!(thinking, "raw thought");
+            assert!(signature.is_none());
+        });
+        expect_variant!(&out.content[1], ResponseBlock::Text { text, .. } => {
+            assert_eq!(text, "answer");
+        });
+    }
+
+    #[test]
+    fn reasoning_summary_becomes_thinking_block_when_content_is_absent() {
+        // Summary-only upstreams (chat-backed Responses shims) carry the
+        // reasoning text in `summary[]`; it must still surface as Thinking.
+        let raw = json!({
+            "id": "resp_rs",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rsn_1", "content": [],
+                 "summary": [
+                    {"type": "summary_text", "text": "the "},
+                    {"type": "summary_text", "text": "summary"}
+                 ]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        let out = responses_to_anthropic_response(&resp, "gpt-5", "msg_rs").unwrap();
+        assert_eq!(out.content.len(), 1, "expected one thinking block: {out:?}");
+        expect_variant!(&out.content[0], ResponseBlock::Thinking { thinking, .. } => {
+            assert_eq!(thinking, "the summary");
+        });
+    }
+
+    #[test]
+    fn reasoning_content_is_preferred_over_summary() {
+        // Both channels present: the raw reasoning text wins; the summary
+        // is not emitted alongside it.
+        let raw = json!({
+            "id": "resp_rb",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rsn_1",
+                 "content": [{"type": "reasoning_text", "text": "raw thought"}],
+                 "summary": [{"type": "summary_text", "text": "summary text"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        let out = responses_to_anthropic_response(&resp, "gpt-5", "msg_rb").unwrap();
+        assert_eq!(out.content.len(), 1, "expected one thinking block: {out:?}");
+        expect_variant!(&out.content[0], ResponseBlock::Thinking { thinking, .. } => {
+            assert_eq!(thinking, "raw thought");
+        });
+    }
+
+    #[test]
+    fn empty_reasoning_item_produces_no_block() {
+        // No text in either channel → no Thinking block, and the rest of
+        // the response is untouched.
+        let raw = json!({
+            "id": "resp_re",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rsn_1", "content": [], "summary": []},
+                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "answer"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        let out = responses_to_anthropic_response(&resp, "gpt-5", "msg_re").unwrap();
+        assert_eq!(out.content.len(), 1, "empty reasoning must emit no block: {out:?}");
+        expect_variant!(&out.content[0], ResponseBlock::Text { text, .. } => {
+            assert_eq!(text, "answer");
+        });
+
+        // A reasoning-only response with an empty item has empty content.
+        let raw = json!({
+            "id": "resp_re2",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [{"type": "reasoning", "id": "rsn_1"}],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        });
+        let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
+        let out = responses_to_anthropic_response(&resp, "gpt-5", "msg_re2").unwrap();
+        assert!(out.content.is_empty(), "got {:?}", out.content);
     }
 
     #[test]
