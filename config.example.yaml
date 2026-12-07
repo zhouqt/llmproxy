@@ -686,11 +686,15 @@ providers:
   #   POST /v1/messages  → {anthropic.api_base}/messages        (verbatim)
   #   POST /v1/responses → {openai.api_base}/responses          (api: responses, verbatim)
   #                      → {openai.api_base}/chat/completions   (api: chat, converted)
+  #   POST /v1/chat/completions
+  #                      → {openai.api_base}/chat/completions   (api: chat, verbatim)
+  #                      → protocol skip when api: responses or no openai block
   #
   # Conversion only happens when the matching endpoint is absent: a
   # gateway with no `anthropic:` block serves /v1/messages through the
-  # OpenAI side's converter; with no `openai:` block, /v1/responses is a
-  # protocol skip (no cooldown, no retry budget) and the chain moves on.
+  # OpenAI side's converter; with no `openai:` block, /v1/responses and
+  # /v1/chat/completions are protocol skips (no cooldown, no retry budget)
+  # and the chain moves on.
   #
   # One provider name = ONE cooldown entry and ONE rate-limit window for
   # both endpoints, because both belong to the same upstream account: a
