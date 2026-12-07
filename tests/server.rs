@@ -1215,6 +1215,63 @@ fn build_app_with_sse_error_provider(
     })
 }
 
+/// App whose single provider is a real `OpenaiResponsesProvider` pointed
+/// at `api_base` — exercises the `/v1/messages` → Responses conversion.
+fn build_app_with_responses_provider(api_base: String) -> axum::Router {
+    use llmproxy::secrets::secret_string;
+
+    let provider_config = ProviderConfig::OpenaiResponses {
+        name: "primary".to_string(),
+        api_key: secret_string("unused"),
+        api_base,
+        model_rewrite: HashMap::new(),
+        use_proxy: false,
+        user_agent: None,
+        referer: None,
+        headers: std::collections::BTreeMap::new(),
+        rate_limit: None,
+    };
+    let provider =
+        llmproxy::providers::build(&provider_config, reqwest::Client::new(), true).unwrap();
+
+    let mut providers = HashMap::new();
+    providers.insert("primary".to_string(), provider);
+
+    let config = Arc::new(Config {
+        server: ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            api_key: None,
+            expose_upstream_details: true,
+            max_request_bytes: llmproxy::config::default_max_request_bytes(),
+        },
+        proxy: Default::default(),
+        user_agent: llmproxy::config::default_user_agent(),
+        secrets: Default::default(),
+        providers: vec![provider_config],
+        models: vec![ModelConfig {
+            name: "claude-test".to_string(),
+            primary: "primary".to_string(),
+            fallback_chain: vec![],
+            cooldown_seconds: 60,
+            max_retries_per_provider: 1,
+            max_retries_total: 2,
+        }],
+        ..Config::default()
+    });
+    let cooldown = CooldownCache::new();
+    let router = Arc::new(Router::new(config.clone(), providers, cooldown.clone()));
+    llmproxy::server::build_router(AppState {
+        config,
+        router,
+        cooldown,
+        http: reqwest::Client::new(),
+        copilot: None,
+        usage: UsageStats::new(0),
+        auth_limiter: llmproxy::auth::AuthRateLimiter::new(),
+        expose_upstream_details: true,
+    })
+}
+
 /// App whose single OpenAiCompat provider sends the client's conversation
 /// id as `x-opencode-session` — the OpenCode Go requirement.
 fn build_app_with_client_session_provider(api_base: String) -> axum::Router {
@@ -1396,6 +1453,172 @@ async fn sse_error_envelope_respects_expose_upstream_details() {
     assert!(
         body_str.contains("upstream leaked detail"),
         "the default must keep the upstream text verbatim, got: {body_str}"
+    );
+}
+
+/// B1 end-to-end: a summary-only reasoning item from an
+/// `openai_responses` upstream must surface as an Anthropic `thinking`
+/// block on `/v1/messages` (non-streaming), before the text block.
+#[tokio::test]
+async fn responses_provider_reasoning_summary_reaches_messages_client() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "resp_rs",
+            "object": "response",
+            "created_at": 0,
+            "model": "upstream-model",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rsn_1", "content": [],
+                 "summary": [{"type": "summary_text", "text": "summary-only thought"}]},
+                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "answer"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let app = build_app_with_responses_provider(upstream.uri());
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(messages_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["content"][0]["type"], "thinking");
+    assert_eq!(body["content"][0]["thinking"], "summary-only thought");
+    assert!(
+        body["content"][0].get("signature").is_none(),
+        "no upstream signature exists; the key must be omitted: {}",
+        body["content"][0]
+    );
+    assert_eq!(body["content"][1]["type"], "text");
+    assert_eq!(body["content"][1]["text"], "answer");
+}
+
+/// B2 end-to-end: an upstream that streams only
+/// `response.reasoning_summary_text.*` events must still produce a
+/// `thinking` block on the Anthropic SSE stream.
+#[tokio::test]
+async fn responses_provider_reasoning_summary_streams_as_thinking_block() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let created = json!({
+        "type": "response.created",
+        "response": {"id": "resp_s", "object": "response", "created_at": 0,
+                     "model": "upstream-model", "status": "in_progress"},
+        "sequence_number": 0
+    });
+    let reasoning_added = json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"type": "reasoning", "id": "rsn_1", "content": [], "summary": []},
+        "sequence_number": 1
+    });
+    let summary_delta = json!({
+        "type": "response.reasoning_summary_text.delta",
+        "item_id": "rsn_1", "output_index": 0, "summary_index": 0,
+        "delta": "summary-only thought",
+        "sequence_number": 2
+    });
+    let summary_done = json!({
+        "type": "response.reasoning_summary_text.done",
+        "item_id": "rsn_1", "output_index": 0, "summary_index": 0,
+        "text": "summary-only thought",
+        "sequence_number": 3
+    });
+    let message_added = json!({
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                 "status": "in_progress", "content": []},
+        "sequence_number": 4
+    });
+    let text_delta = json!({
+        "type": "response.output_text.delta",
+        "item_id": "msg_1", "output_index": 1, "content_index": 0,
+        "delta": "answer",
+        "sequence_number": 5
+    });
+    let text_done = json!({
+        "type": "response.output_text.done",
+        "item_id": "msg_1", "output_index": 1, "content_index": 0,
+        "text": "answer",
+        "sequence_number": 6
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": {"id": "resp_s", "object": "response", "created_at": 0,
+                     "model": "upstream-model", "status": "completed",
+                     "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}},
+        "sequence_number": 7
+    });
+    let events = [
+        created,
+        reasoning_added,
+        summary_delta,
+        summary_done,
+        message_added,
+        text_delta,
+        text_done,
+        completed,
+    ];
+    let sse = events
+        .iter()
+        .map(|ev| format!("data: {ev}\n\n"))
+        .collect::<String>();
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(sse, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let app = build_app_with_responses_provider(upstream.uri());
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(messages_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_str = std::str::from_utf8(&body_bytes).unwrap();
+    assert!(
+        body_str.contains(r#""type":"thinking""#),
+        "the SSE must open a thinking block, got: {body_str}"
+    );
+    assert!(
+        body_str.contains("thinking_delta"),
+        "the summary text must stream as a thinking_delta, got: {body_str}"
+    );
+    assert!(
+        body_str.contains("summary-only thought"),
+        "the summary text must reach the client, got: {body_str}"
+    );
+    assert!(
+        body_str.contains("answer"),
+        "the text block must still stream, got: {body_str}"
     );
 }
 

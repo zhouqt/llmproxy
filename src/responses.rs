@@ -693,9 +693,10 @@ pub enum ResponsesStreamEvent {
         #[serde(default)]
         sequence_number: u64,
     },
-    /// SSE event carrying a reasoning-summary delta. Anthropic has no
-    /// summary concept, so the translator ignores it (modeled to tolerate
-    /// the event rather than falling to `Unknown`).
+    /// SSE event carrying a reasoning-summary delta. The translator maps
+    /// it into the thinking block of `item_id` (the raw
+    /// `reasoning_text` channel wins if it emitted text for the same
+    /// item first).
     #[serde(rename = "response.reasoning_summary_text.delta")]
     ResponseReasoningSummaryTextDelta {
         item_id: String,
@@ -706,7 +707,8 @@ pub enum ResponsesStreamEvent {
         #[serde(default)]
         sequence_number: u64,
     },
-    /// SSE event closing a reasoning-summary part. Ignored (see the delta
+    /// SSE event closing a reasoning-summary part. Closes the thinking
+    /// block only when the summary channel opened it (see the delta
     /// variant).
     #[serde(rename = "response.reasoning_summary_text.done")]
     ResponseReasoningSummaryTextDone {
