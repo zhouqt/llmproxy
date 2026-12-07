@@ -164,6 +164,25 @@ impl OpenAiCompatProvider {
         }
     }
 
+    /// Value-based twin of [`Self::inject_provider_routing`] for the raw
+    /// Chat Completions passthrough, where the client body is never
+    /// round-tripped through the typed request. Same gate and same
+    /// "config wins over a client-supplied `provider` object" rule; the
+    /// serialized block comes from the one shared helper, so the two
+    /// paths cannot drift.
+    fn inject_provider_routing_raw(&self, body: &mut Value) {
+        if !self.is_openrouter {
+            return;
+        }
+        let Some(provider) = crate::providers::openrouter_provider_object(self.routing.as_ref())
+        else {
+            return;
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("provider".to_string(), provider);
+        }
+    }
+
     /// Test-only constructor that bypasses the `is_openrouter` host
     /// detection so wire-level tests can assert both the ON and OFF
     /// paths of the gate without depending on `openrouter.ai` DNS or
@@ -776,6 +795,115 @@ impl Provider for OpenAiCompatProvider {
                 body: text,
             });
         }
+    }
+
+    /// Serve a client-facing Chat Completions request natively.
+    ///
+    /// This provider speaks the protocol, so the client's body is forwarded
+    /// (raw-value fidelity: unmodelled and vendor fields survive) with only
+    /// the protocol-layer patches from
+    /// [`crate::providers::chat_passthrough_body`], plus this provider's
+    /// own outbound fixes: the OpenRouter `provider` routing object and the
+    /// per-request identity. Translation fixes (`response_format`
+    /// downgrade, reasoning-echo strip, thinking injection) deliberately do
+    /// **not** run here — the body is the client's, not a conversion of
+    /// ours.
+    async fn chat_complete(
+        &self,
+        req: &crate::chat::ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ChatOutput> {
+        let merged = self.merged_rewrite(model_rewrite);
+        let mut body = crate::providers::chat_passthrough_body(req.raw, &merged, false);
+        self.inject_provider_routing_raw(&mut body);
+
+        let rb = self
+            .http
+            .post(self.chat_url())
+            .bearer_auth(self.api_key.expose_secret())
+            .header("content-type", "application/json")
+            .json(&body);
+        let resp = self
+            .identity
+            .apply_with_session(rb, req.client_session.as_deref())
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                // A 200 body that is not JSON is an upstream contract
+                // violation: a 502 (cooldownable, falls back), not the 500
+                // an internal parse error would produce.
+                tracing::warn!(
+                    provider = %self.name,
+                    error = %e,
+                    "upstream Chat response failed to parse; treating it as a gateway failure"
+                );
+                return Err(ProxyError::Upstream { status: 502, body: text });
+            }
+        };
+        // A real completion wins: some aggregators attach an informational
+        // `error` object beside valid `choices`. Only a body with no
+        // `choices` can be an error envelope / contract violation.
+        if value.get("choices").and_then(Value::as_array).is_some() {
+            return Ok(crate::providers::ChatOutput::Json(value));
+        }
+        if crate::openai::looks_like_error_envelope(&value) {
+            return Err(ProxyError::Upstream { status: 400, body: text });
+        }
+        Err(ProxyError::Upstream { status: 502, body: text })
+    }
+
+    /// Streaming twin of [`Self::chat_complete`]: the upstream already
+    /// emits Chat SSE, so bytes are forwarded unchanged (plus the
+    /// exposure scrub when configured).
+    async fn chat_stream(
+        &self,
+        req: &crate::chat::ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ChatOutput> {
+        let merged = self.merged_rewrite(model_rewrite);
+        let mut body = crate::providers::chat_passthrough_body(req.raw, &merged, true);
+        self.inject_provider_routing_raw(&mut body);
+
+        let rb = self
+            .http
+            .post(self.chat_url())
+            .bearer_auth(self.api_key.expose_secret())
+            .header("content-type", "application/json")
+            .json(&body);
+        let resp = self
+            .identity
+            .apply_with_session(rb, req.client_session.as_deref())
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await?;
+            return Err(ProxyError::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        // A 200 `application/json` body is not a stream (some backends
+        // report an unknown model that way); make it an upstream error so
+        // the chain falls back instead of forwarding an empty "success".
+        let resp = crate::providers::reject_json_stream(resp).await?;
+        let stream = crate::providers::PassthroughErrorScrub::new(
+            resp.bytes_stream(),
+            self.expose_upstream_details,
+        );
+        Ok(crate::providers::ChatOutput::Stream(Box::new(stream)))
     }
 }
 
@@ -4882,6 +5010,300 @@ data: [DONE]\n\n";
         };
         let _ = stream.next().await;
     }
+
+    // ── Client-facing Chat Completions passthrough ────────────────────
+
+    fn chat_provider(server: &MockServer) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(
+            "p".to_string(),
+            format!("{}/v1/", server.uri()),
+            secret_string("key"),
+            HashMap::new(),
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn chat_body(model: &str) -> Value {
+        json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}],
+            "vendor_extension": {"keep": [1, 2]},
+            "n": 2,
+        })
+    }
+
+    #[tokio::test]
+    async fn chat_complete_forwards_the_raw_body_with_only_model_patched() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(chat_response())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = chat_provider(&server);
+        let raw = chat_body("client-model");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let merged = HashMap::from([(
+            "client-model".to_string(),
+            "upstream-model".to_string(),
+        )]);
+        let out = provider.chat_complete(&req, &merged).await.unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["model"], "upstream-model");
+        assert_eq!(sent["stream"], false);
+        assert_eq!(
+            sent["vendor_extension"]["keep"],
+            json!([1, 2]),
+            "unmodelled client fields must survive"
+        );
+        assert_eq!(sent["n"], 2);
+        assert!(
+            sent.get("stream_options").is_none(),
+            "non-streaming requests must not carry stream_options: {sent}"
+        );
+
+        expect_variant!(out, crate::providers::ChatOutput::Json(v) => {
+            assert_eq!(v["object"], "chat.completion");
+            assert_eq!(v["choices"][0]["message"]["content"], "world");
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_complete_replaces_a_client_provider_object_with_the_config_policy() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(chat_response())
+            })
+            .mount(&server)
+            .await;
+
+        let routing = crate::config::ProviderRouting {
+            ignore: Some(vec!["Azure".to_string()]),
+            ..Default::default()
+        };
+        let provider = OpenAiCompatProvider::new_for_test(
+            "p".to_string(),
+            format!("{}/v1/", server.uri()),
+            secret_string("key"),
+            HashMap::new(),
+            Some(routing),
+            false,
+            true,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let mut raw = chat_body("m");
+        raw["provider"] = json!({"only": ["ClientChoice"]});
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        provider.chat_complete(&req, &HashMap::new()).await.unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["provider"], json!({"ignore": ["Azure"]}));
+    }
+
+    #[tokio::test]
+    async fn chat_complete_200_envelope_is_400_and_missing_choices_is_502() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": {"message": "model not found"}
+            })))
+            .mount(&server)
+            .await;
+        let provider = chat_provider(&server);
+        let raw = chat_body("m");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let err = provider
+            .chat_complete(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("an error envelope must surface");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "x"})))
+            .mount(&server)
+            .await;
+        let provider = chat_provider(&server);
+        let err = provider
+            .chat_complete(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("a body without choices is a contract violation");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 502);
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_complete_serves_a_completion_that_also_carries_an_error_object() {
+        // Aggregators sometimes attach an informational `error` beside
+        // valid choices; the completion must win.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "served"},
+                    "finish_reason": "stop"
+                }],
+                "error": {"message": "provider X failed; using Y"}
+            })))
+            .mount(&server)
+            .await;
+        let provider = chat_provider(&server);
+        let raw = chat_body("m");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_complete(&req, &HashMap::new()).await.unwrap();
+        expect_variant!(out, crate::providers::ChatOutput::Json(v) => {
+            assert_eq!(v["choices"][0]["message"]["content"], "served");
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_stream_forwards_sse_verbatim_and_injects_include_usage() {
+        use std::sync::{Arc, Mutex};
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200)
+                    .set_body_raw(CHAT_SSE.as_bytes(), "text/event-stream")
+            })
+            .mount(&server)
+            .await;
+
+        let provider = chat_provider(&server);
+        let raw = chat_body("m");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_stream(&req, &HashMap::new()).await.unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["stream_options"]["include_usage"], true);
+
+        let crate::providers::ChatOutput::Stream(mut stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            CHAT_SSE,
+            "passthrough must not alter a single SSE byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_200_json_is_an_upstream_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": {"message": "no such model"}
+            })))
+            .mount(&server)
+            .await;
+        let provider = chat_provider(&server);
+        let raw = chat_body("m");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let err = provider
+            .chat_stream(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("a JSON body on a stream call is an upstream failure");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+            .mount(&server)
+            .await;
+        let provider = chat_provider(&server);
+        let err = provider
+            .chat_stream(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("a non-streamed completion cannot be forwarded as SSE");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 502);
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_stream_scrubs_in_band_error_chunks_when_details_are_hidden() {
+        use futures_util::StreamExt;
+        let server = MockServer::start().await;
+        let frame = "data: {\"error\":{\"message\":\"secret upstream text\",\"code\":\"quota\",\"param\":\"input[0]\"}}\n\ndata: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(frame.as_bytes(), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+
+        let mut provider = chat_provider(&server);
+        provider.set_expose_upstream_details(false);
+        let raw = chat_body("m");
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_stream(&req, &HashMap::new()).await.unwrap();
+        let crate::providers::ChatOutput::Stream(mut stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let body = String::from_utf8(bytes).unwrap();
+        assert!(!body.contains("secret upstream text"), "{body}");
+        assert!(!body.contains("quota"), "{body}");
+        assert!(!body.contains("input[0]"), "{body}");
+        assert!(
+            body.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE),
+            "{body}"
+        );
+        assert!(body.contains("[DONE]"), "non-error bytes pass through: {body}");
+    }
+
 }
 
 #[cfg(test)]

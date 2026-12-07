@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::anthropic::MessagesRequest;
+use crate::chat::ChatInbound;
 use crate::config::{Config, ModelConfig};
 
 use crate::cooldown::CooldownCache;
 use crate::error::{ProxyError, Result};
-use crate::providers::{ProviderOutput, ResponsesOutput, SharedProvider};
+use crate::providers::{ChatOutput, ProviderOutput, ResponsesOutput, SharedProvider};
 use crate::rate_limit::{ProviderRateLimiters, RateTicket, Throttled};
 use crate::responses::ResponsesRequest;
 use serde::Serialize;
@@ -292,7 +293,9 @@ impl SkipReason {
 /// provider) or a real failure.
 fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
     match err {
-        ProxyError::ResponsesProtocolUnsupported => Some(SkipReason::InboundProtocol),
+        ProxyError::ResponsesProtocolUnsupported | ProxyError::ChatProtocolUnsupported => {
+            Some(SkipReason::InboundProtocol)
+        }
         ProxyError::RequestNotConvertible { .. } => Some(SkipReason::NotConvertible),
         // `Schema` is produced by the Responses→Chat conversion (a
         // schema that cannot be strictified). It is provider-specific:
@@ -1108,6 +1111,27 @@ impl Router {
         limiter.acquire(est).await.map(Some)
     }
 
+    /// The Chat Completions twin of
+    /// [`Router::acquire_responses_rate_ticket`]: same limiter, same
+    /// throttle semantics, a different estimate source (the raw Chat
+    /// body).
+    async fn acquire_chat_rate_ticket(
+        &self,
+        name: &str,
+        raw: &serde_json::Value,
+        est_cache: Option<u64>,
+    ) -> std::result::Result<Option<RateTicket>, Throttled> {
+        let Some(limiter) = self.rate_limits.get(name) else {
+            return Ok(None);
+        };
+        let est = if limiter.needs_token_estimate() {
+            est_cache.unwrap_or_else(|| Self::chat_text_estimate(raw))
+        } else {
+            0
+        };
+        limiter.acquire(est).await.map(Some)
+    }
+
     /// [`Router::chain_token_estimate`] for the Responses route.
     ///
     /// Same shape as the Messages estimate: the request-text heuristic
@@ -1144,6 +1168,47 @@ impl Router {
         input.saturating_add(reserve)
     }
 
+    /// [`Router::chain_token_estimate`] for the Chat Completions route.
+    ///
+    /// Same shape as the other two: request-text heuristic plus the output
+    /// reserve. The reserve is `max_completion_tokens` when present (the
+    /// GPT-5 family's field) and `max_tokens` otherwise, so a `tpm` sized
+    /// as "typical input + max_tokens" stays binding the way the
+    /// documented invariant assumes.
+    fn chat_token_estimate(
+        &self,
+        chain: &[String],
+        raw: &serde_json::Value,
+    ) -> Option<u64> {
+        let needed = chain.iter().any(|name| {
+            self.rate_limits
+                .get(name)
+                .map(|l| l.needs_token_estimate())
+                .unwrap_or(false)
+        });
+        if needed {
+            Some(Self::chat_text_estimate(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Input heuristic + the output reserve for one raw Chat body.
+    fn chat_text_estimate(raw: &serde_json::Value) -> u64 {
+        let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
+        // Resolve each key independently: a present-but-null
+        // `max_completion_tokens` must not shadow a real `max_tokens`.
+        let reserve = raw
+            .get("max_completion_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                raw.get("max_tokens")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or(0);
+        input.saturating_add(reserve)
+    }
+
     /// Total tokens a Responses JSON output reports — the figure that
     /// replaces the pre-flight estimate in the rate-limit token window.
     /// The Responses API carries an explicit `total_tokens`; when it is
@@ -1163,7 +1228,30 @@ impl Router {
         if explicit > 0 {
             return explicit;
         }
-        num(&usage["input_tokens"]) + num(&usage["output_tokens"])
+        num(&usage["input_tokens"]).saturating_add(num(&usage["output_tokens"]))
+    }
+
+    /// Total tokens a Chat Completions JSON output reports — the figure
+    /// that replaces the pre-flight estimate in the rate-limit token
+    /// window. `usage.total_tokens` when present, else
+    /// `prompt_tokens + completion_tokens` (same precedence as the
+    /// Responses twin). A stream settles from the `include_usage` chunk
+    /// instead, in the server wrapper.
+    pub(crate) fn extract_chat_usage_total(out: &ChatOutput) -> u64 {
+        let ChatOutput::Json(v) = out else {
+            return 0;
+        };
+        let num = |v: &serde_json::Value| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0)
+        };
+        let usage = &v["usage"];
+        let explicit = num(&usage["total_tokens"]);
+        if explicit > 0 {
+            return explicit;
+        }
+        num(&usage["prompt_tokens"]).saturating_add(num(&usage["completion_tokens"]))
     }
 
     /// Total tokens (input + output + cache writes) the upstream
@@ -1185,8 +1273,8 @@ impl Router {
         }
         let usage = &v["usage"];
         num(&usage["input_tokens"])
-            + num(&usage["output_tokens"])
-            + num(&usage["cache_creation_input_tokens"])
+            .saturating_add(num(&usage["output_tokens"]))
+            .saturating_add(num(&usage["cache_creation_input_tokens"]))
     }
 
     /// Execute a client-facing OpenAI Responses request (`POST
@@ -1437,6 +1525,228 @@ impl Router {
             return Err(ProxyError::RouterBadRequest {
                 message: format!(
                     "no provider in chain '{}' can serve model '{}' through the OpenAI Responses API ({})",
+                    model.name, req.model, detail
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        Err(ProxyError::AllProvidersCoolingDown {
+            model: model.name.clone(),
+            attempts: std::mem::take(&mut attempts),
+            retry_after_secs: None,
+        })
+    }
+
+    /// Execute a client-facing OpenAI Chat Completions request
+    /// (`POST /v1/chat/completions`) with retries across the chain.
+    ///
+    /// Same return shape as [`Router::responses_complete`]: the response,
+    /// the attempt log and the serving provider's name, plus the rate-limit
+    /// ticket (already settled for a JSON answer; the caller only needs it
+    /// to release the concurrency slot).
+    pub async fn chat_complete(
+        &self,
+        model: &ModelConfig,
+        req: &ChatInbound<'_>,
+    ) -> Result<(ChatOutput, Vec<RouteStep>, Option<String>, Option<RateTicket>)> {
+        let (provider, output, attempts, ticket) = self.chat_chain(model, req, false).await?;
+        let name = provider.name().to_string();
+        Ok((output, attempts, Some(name), ticket))
+    }
+
+    /// Streaming counterpart of [`Router::chat_complete`]. Returns the
+    /// serving provider alongside the stream so the server can report it,
+    /// plus the rate-limit ticket, which rides with the stream exactly as
+    /// it does on the Messages/Responses paths.
+    pub async fn chat_stream(
+        &self,
+        model: &ModelConfig,
+        req: &ChatInbound<'_>,
+    ) -> Result<(SharedProvider, ChatOutput, Vec<RouteStep>, Option<RateTicket>)> {
+        self.chat_chain(model, req, true).await
+    }
+
+    /// The shared chain walk behind the client-facing Chat Completions
+    /// path.
+    ///
+    /// Behaves like `responses_chain` — same pre-dispatch classification,
+    /// cooldown policy, retry accounting and pacing gate — with the same
+    /// addition: a provider that speaks another protocol (or cannot express
+    /// the request) is **skipped**, not failed. A skip records no cooldown,
+    /// spends no retry budget and refunds the rate ticket.
+    async fn chat_chain(
+        &self,
+        model: &ModelConfig,
+        req: &ChatInbound<'_>,
+        streaming: bool,
+    ) -> Result<(SharedProvider, ChatOutput, Vec<RouteStep>, Option<RateTicket>)> {
+        let mut attempts: Vec<RouteStep> = Vec::new();
+        let mut last_error: Option<ProxyError> = None;
+        let mut tried: Vec<String> = Vec::new();
+        let mut unmappable: Vec<String> = Vec::new();
+        let chain: Vec<String> = model.chain().map(String::from).collect();
+        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
+        let token_estimate = self.chat_token_estimate(&chain, req.raw);
+
+        for name in &chain {
+            if tried.contains(name) {
+                continue;
+            }
+            tried.push(name.clone());
+            let provider = match self
+                .classify_chain_entry(name, req.model, &mut attempts)
+                .await
+            {
+                ChainEntry::Ready(provider) => provider,
+                ChainEntry::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                ChainEntry::Cooling | ChainEntry::Unknown => continue,
+            };
+
+            if !attempts.is_empty() {
+                let last = attempts.last().expect("non-empty checked above");
+                tracing::info!(
+                    model = req.model,
+                    provider = %last.provider(),
+                    failure = %last.failure(),
+                    "fallback triggered"
+                );
+            }
+
+            // Streaming has no inner retry (a stream is one HTTP request
+            // whose bytes belong to the client); the non-streaming path
+            // retries the same provider up to `max_retries_per_provider`.
+            let attempts_allowed = if streaming {
+                1
+            } else {
+                model.max_retries_per_provider
+            };
+            for _ in 0..attempts_allowed {
+                let ticket = match self
+                    .acquire_chat_rate_ticket(name, req.raw, token_estimate)
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(th) => {
+                        tracing::warn!(
+                            provider = name.as_str(),
+                            eta_ms = th.eta.as_millis() as u64,
+                            "provider throttled by local rate limit; moving to the next chain entry"
+                        );
+                        attempts.push(RouteStep::LocalSkip {
+                            provider: name.clone(),
+                            reason: LocalSkipReason::Throttled,
+                        });
+                        break;
+                    }
+                };
+                let result = if streaming {
+                    provider.chat_stream(req, &HashMap::new()).await
+                } else {
+                    provider.chat_complete(req, &HashMap::new()).await
+                };
+                match result {
+                    Ok(out) => {
+                        // Non-streaming answers settle their window estimate
+                        // here; a stream hands the ticket to the server
+                        // wrapper so the estimate is replaced by the final
+                        // `include_usage` chunk. `settle` consumes the
+                        // ticket (it carries the concurrency permit).
+                        let ticket = if streaming {
+                            ticket
+                        } else {
+                            if let Some(t) = ticket {
+                                t.settle(Self::extract_chat_usage_total(&out));
+                            }
+                            None
+                        };
+                        return Ok((provider, out, attempts, ticket));
+                    }
+                    Err(e) => {
+                        if let Some(skip) = classify_provider_error(&e) {
+                            let reason = skip.as_local_skip();
+                            tracing::debug!(
+                                provider = name.as_str(),
+                                model = req.model,
+                                failure = %reason_label(reason),
+                                "provider skipped for the Chat Completions protocol; advancing the chain"
+                            );
+                            attempts.push(RouteStep::LocalSkip {
+                                provider: name.clone(),
+                                reason,
+                            });
+                            // Nothing was sent: give the rpm/tpm capacity
+                            // back instead of leaving the estimate charged
+                            // for the window.
+                            if let Some(t) = ticket {
+                                t.refund();
+                            }
+                            break;
+                        }
+                        match self
+                            .record_attempt_error(name, model, &e, &mut attempts)
+                            .await
+                        {
+                            AttemptOutcome::Recorded => {
+                                last_error = Some(e);
+                            }
+                            AttemptOutcome::Abort => return Err(e),
+                        }
+                    }
+                }
+            }
+
+            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
+            if failed_count >= max_total {
+                break;
+            }
+        }
+
+        if let Some(err) = last_error {
+            return Err(ProxyError::AllProvidersFailed {
+                model: model.name.clone(),
+                attempts,
+                last: Box::new(err),
+            });
+        }
+        if !unmappable.is_empty() && unmappable.len() == chain.len() {
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
+                    model.name,
+                    req.model,
+                    unmappable.len()
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        // Every provider answered "I cannot serve this request" (wrong
+        // protocol). No upstream call fired, so this is a client-visible
+        // configuration problem, not an outage: a 400 naming each provider
+        // and its reason. A chain mixing skips with cooldowns stays
+        // `AllProvidersCoolingDown` (transient).
+        let all_protocol_skips = !attempts.is_empty()
+            && attempts.iter().all(|step| {
+                matches!(
+                    step,
+                    RouteStep::LocalSkip {
+                        reason: LocalSkipReason::InboundProtocol
+                            | LocalSkipReason::NotConvertible,
+                        ..
+                    }
+                )
+            });
+        if all_protocol_skips {
+            let detail = attempts
+                .iter()
+                .map(RouteStep::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' through the OpenAI Chat Completions API ({})",
                     model.name, req.model, detail
                 ),
                 attempts: std::mem::take(&mut attempts),
@@ -4437,6 +4747,449 @@ mod tests {
             }
             other => panic!("expected RouterBadRequest, got {other:?}"),
         }
+    }
+
+    // --- OpenAI Chat Completions chain walk ----------------------------
+
+    /// A provider whose `chat_*` behaviour is configurable: serve, skip
+    /// for a protocol reason, or fail like a normal upstream.
+    struct ChatMockProvider {
+        name: String,
+        /// `None` → serve. `Some(reason)` → skip with that reason.
+        skip: Option<SkipReason>,
+        /// Serve but fail the upstream call with this status.
+        fail_status: Option<u16>,
+        calls: AtomicU32,
+    }
+
+    impl ChatMockProvider {
+        fn serving(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: None,
+                fail_status: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn skipping(name: &str, reason: SkipReason) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: Some(reason),
+                fail_status: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn outcome(&self) -> std::result::Result<(), ProxyError> {
+            if let Some(status) = self.fail_status {
+                return Err(ProxyError::Upstream {
+                    status,
+                    body: "upstream said no".into(),
+                });
+            }
+            match self.skip {
+                Some(SkipReason::InboundProtocol) => Err(ProxyError::ChatProtocolUnsupported),
+                Some(SkipReason::NotConvertible) => Err(ProxyError::RequestNotConvertible {
+                    detail: "cannot be expressed".into(),
+                }),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ChatMockProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn chat_complete(
+            &self,
+            _req: &ChatInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ChatOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.outcome()?;
+            Ok(ChatOutput::Json(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+            })))
+        }
+        async fn chat_stream(
+            &self,
+            _req: &ChatInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ChatOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.outcome()?;
+            Ok(ChatOutput::Stream(Box::new(futures_util::stream::iter([
+                Ok(Bytes::from_static(b"data: {\"choices\":[]}\n\n")),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ]))))
+        }
+    }
+
+    /// Build a router whose chain is `primary` → `backup`.
+    fn build_chat_router(
+        primary: Arc<ChatMockProvider>,
+        backup: Arc<ChatMockProvider>,
+    ) -> Router {
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary as SharedProvider);
+        providers.insert("backup".to_string(), backup as SharedProvider);
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 2,
+                max_retries_total: 3,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    fn chat_raw() -> serde_json::Value {
+        serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    }
+
+    #[tokio::test]
+    async fn chat_protocol_skip_advances_the_chain_without_cooldown() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let router = build_chat_router(primary.clone(), backup.clone());
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let (out, attempts, served, _ticket) = router
+            .chat_complete(model, &req)
+            .await
+            .expect("the backup provider serves the request");
+
+        assert!(matches!(out, ChatOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].render(), "primary:protocol_skip");
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn chat_all_skipped_is_a_400_naming_the_chat_protocol() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ChatMockProvider::skipping(
+            "backup",
+            SkipReason::NotConvertible,
+        ));
+        let router = build_chat_router(primary, backup);
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let err = router
+            .chat_complete(model, &req)
+            .await
+            .err()
+            .expect("every provider skipped");
+
+        expect_variant!(err, ProxyError::RouterBadRequest { message, attempts } => {
+            assert!(message.contains("OpenAI Chat Completions API"), "{message}");
+            assert!(message.contains("primary:protocol_skip"), "{message}");
+            assert!(message.contains("backup:not_convertible"), "{message}");
+            assert_eq!(attempts.len(), 2);
+        });
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+        assert!(!router.cooldown().is_cooling_down("backup").await);
+    }
+
+    #[tokio::test]
+    async fn chat_skip_spends_no_retry_budget() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let router = build_chat_router(primary.clone(), backup);
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let (_, _, served, _ticket) = router
+            .chat_complete(model, &req)
+            .await
+            .expect("the backup provider serves the request");
+
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(
+            primary.calls.load(Ordering::SeqCst),
+            1,
+            "a skip is not retried against the same provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_cooldown_mixed_with_a_protocol_skip_stays_cooling_down() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let router = build_chat_router(primary, backup.clone());
+        router
+            .cooldown()
+            .mark_cooldown("backup", Duration::from_secs(60), 429, "rate limited")
+            .await;
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let err = router.chat_complete(model, &req).await.err().expect("unusable");
+
+        expect_variant!(err, ProxyError::AllProvidersCoolingDown { attempts, .. } => {
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0].render(), "primary:protocol_skip");
+            assert_eq!(attempts[1].render(), "backup:cooldown");
+        });
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_uses_the_same_skip_rules() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let router = build_chat_router(primary, backup);
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let (provider, out, attempts, _ticket) = router
+            .chat_stream(model, &req)
+            .await
+            .expect("the backup provider serves the stream");
+
+        assert_eq!(provider.name(), "backup");
+        assert!(matches!(out, ChatOutput::Stream(_)));
+        assert_eq!(attempts[0].render(), "primary:protocol_skip");
+    }
+
+    #[tokio::test]
+    async fn chat_upstream_failure_still_falls_back_and_cools_down() {
+        let primary = Arc::new(ChatMockProvider {
+            name: "primary".into(),
+            skip: None,
+            fail_status: Some(429),
+            calls: AtomicU32::new(0),
+        });
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let router = build_chat_router(primary.clone(), backup);
+
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+        let (_, _, served, _ticket) = router
+            .chat_complete(model, &req)
+            .await
+            .expect("the backup provider serves the request");
+
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert!(router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[test]
+    fn chat_token_estimate_prefers_max_completion_tokens_then_max_tokens() {
+        let with_both = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "max_completion_tokens": 1000,
+        });
+        let with_max_tokens = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+        });
+        let no_reserve = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        // A present-but-null `max_completion_tokens` must not shadow a real
+        // `max_tokens`.
+        let null_completion = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": null,
+            "max_tokens": 10,
+        });
+        let input = u64::from(crate::tokenize::estimate_request_tokens(&no_reserve));
+        assert_eq!(Router::chat_text_estimate(&with_both), input + 1000);
+        assert_eq!(Router::chat_text_estimate(&with_max_tokens), input + 10);
+        assert_eq!(Router::chat_text_estimate(&null_completion), input + 10);
+        assert_eq!(Router::chat_text_estimate(&no_reserve), input);
+    }
+
+    #[test]
+    fn chat_usage_total_prefers_total_tokens_then_prompt_plus_completion() {
+        let explicit = ChatOutput::Json(serde_json::json!({
+            "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 20}
+        }));
+        assert_eq!(Router::extract_chat_usage_total(&explicit), 20);
+
+        let summed = ChatOutput::Json(serde_json::json!({
+            "usage": {"prompt_tokens": 5, "completion_tokens": 7}
+        }));
+        assert_eq!(Router::extract_chat_usage_total(&summed), 12);
+
+        let absent = ChatOutput::Json(serde_json::json!({}));
+        assert_eq!(Router::extract_chat_usage_total(&absent), 0);
+
+        // Upstream-controlled numbers must not overflow the sum.
+        let saturated = ChatOutput::Json(serde_json::json!({
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1}
+        }));
+        assert_eq!(Router::extract_chat_usage_total(&saturated), u64::MAX);
+
+        let stream = ChatOutput::Stream(Box::new(futures_util::stream::empty()));
+        assert_eq!(Router::extract_chat_usage_total(&stream), 0);
+    }
+
+    /// A chat router whose `primary` carries a tight rate limit.
+    fn build_chat_rate_limited_router(primary: Arc<ChatMockProvider>) -> Router {
+        let backup = Arc::new(ChatMockProvider::serving("backup"));
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary as SharedProvider);
+        providers.insert("backup".to_string(), backup as SharedProvider);
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![
+                ProviderConfig::OpenaiCompat {
+                    name: "primary".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: Some(RateLimitConfig {
+                        rpm: Some(1),
+                        tpm: None,
+                        max_concurrency: None,
+                        max_wait_ms: Some(0),
+                    }),
+                },
+                ProviderConfig::OpenaiCompat {
+                    name: "backup".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+            ],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 3,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    #[tokio::test]
+    async fn chat_throttle_is_a_local_skip_without_cooldown() {
+        let primary = Arc::new(ChatMockProvider::serving("primary"));
+        let router = build_chat_rate_limited_router(primary.clone());
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+
+        let (_, _, served, _ticket) = router
+            .chat_complete(model, &req)
+            .await
+            .expect("the primary serves the first request");
+        assert_eq!(served.as_deref(), Some("primary"));
+
+        let (_, attempts, served, _ticket) = router
+            .chat_complete(model, &req)
+            .await
+            .expect("the backup serves the throttled request");
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts[0].render(), "primary:throttled");
+        assert!(!attempts[0].is_upstream_failure());
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn chat_skip_refunds_the_rate_ticket() {
+        let primary = Arc::new(ChatMockProvider::skipping(
+            "primary",
+            SkipReason::InboundProtocol,
+        ));
+        let router = build_chat_rate_limited_router(primary);
+        let raw = chat_raw();
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let model = router.find_model("m").unwrap();
+
+        for _ in 0..3 {
+            let (_, attempts, served, _ticket) = router
+                .chat_complete(model, &req)
+                .await
+                .expect("the backup serves the request");
+            assert_eq!(served.as_deref(), Some("backup"));
+            assert_eq!(attempts[0].render(), "primary:protocol_skip");
+        }
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 0, "a skip returns the estimate");
     }
 
     /// A schema the Responses→Chat conversion cannot strictify is a
