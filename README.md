@@ -20,6 +20,10 @@ automatic fallback when a provider hits its rate limit.
   `/v1/chat/completions` for GPT-5.x with `unsupported_api_for_model`).
 - **OpenAI Responses API passthrough** via `type: openai_responses` for
   upstreams that expose `/v1/responses` (direct OpenAI GPT-5.x, etc.).
+- **OpenAI Chat Completions inbound** via `POST /v1/chat/completions`:
+  generic OpenAI SDK / chat-completions clients get a protocol-native
+  passthrough to `openai_compat` and Copilot backends, with the same
+  fallback, pacing and usage accounting as the other routes.
 - **Dual-protocol gateways** via `type: gateway`: one upstream account
   that exposes both an Anthropic and an OpenAI endpoint is served by the
   endpoint native to each client protocol, under one cooldown and pacing
@@ -62,6 +66,19 @@ export ANTHROPIC_AUTH_TOKEN=sk-local-xxx
 claude-code "hello"
 ```
 
+An OpenAI SDK client uses the same bearer token with the proxy as its
+base URL:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-local-xxx")
+client.chat.completions.create(
+    model="claude-sonnet-4.6",
+    messages=[{"role": "user", "content": "hello"}],
+)
+```
+
 Or test directly:
 
 ```bash
@@ -80,8 +97,10 @@ For full configuration field reference see `config.example.yaml`.
 ## API reference
 
 All routes are mounted under the address set by `server.listen`. Routes
-under `/v1/messages` and `/admin/` require the bearer token from
-`server.api_key` (when set); `/health` is public.
+under `/v1/` and `/admin/` require the bearer token from `server.api_key`
+(when set); `/health` is public. Errors on `/v1/messages` use the
+Anthropic envelope; `/v1/responses` and `/v1/chat/completions` use the
+OpenAI envelope.
 
 ### `POST /v1/messages`
 
@@ -159,6 +178,61 @@ truncation from a clean end:
 event: error
 data: {"type":"error","error":{"type":"upstream_error","message":"..."}}
 ```
+
+### `POST /v1/chat/completions`
+
+OpenAI Chat Completions API, for generic OpenAI SDK and chat-completions
+clients. The route is a **protocol-native passthrough**: providers that
+speak Chat receive the client's body as-is, and providers that do not are
+skipped (never converted, never cooled down).
+
+Request body: standard Chat Completions shape. `model` (must match a
+`name` in the `models:` config block) and `messages` are required;
+everything else is forwarded untouched.
+
+```json
+{
+  "model": "claude-sonnet-4.6",
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "stream": false
+}
+```
+
+What the proxy patches in a passthrough body:
+
+- `model` through the provider's `model_rewrite` table;
+- `stream` to match the entry point;
+- on a streaming request only, `stream_options.include_usage: true` when
+  the client did not specify it. The upstream then emits one extra final
+  chunk with `choices: []` and the token usage (and `usage: null` on the
+  other chunks), which is the only source for `/admin/usage` and the
+  `tpm` window. Pass `stream_options: {"include_usage": false}`
+  explicitly to opt out and keep the stream byte-identical.
+
+**Non-streaming response**: the upstream's own JSON with `model` echoed
+back as the client-facing name; unmodelled upstream fields survive
+verbatim. `x-llmproxy-failed-providers` is set when a fallback happened.
+
+**Streaming response**: the upstream's SSE chunks forwarded verbatim
+(including `data: [DONE]`). If the transport fails mid-stream, one
+`data: {"error":{...}}` chunk is appended and no `[DONE]` follows, so an
+OpenAI SDK raises instead of seeing a truncated success.
+
+Which providers serve this route:
+
+| Provider type | Behaviour |
+|---|---|
+| `openai_compat` | native passthrough to `/chat/completions` |
+| `github_copilot` | native passthrough to `/chat/completions` (never endpoint-negotiated) |
+| `gateway` with `openai: { api: chat }` | native passthrough through that side |
+| `gateway` with `openai: { api: responses }` | protocol skip |
+| `openai_responses` | protocol skip (no Chat↔Responses converter yet) |
+| `anthropic` | protocol skip |
+
+A chain in which every provider is skipped returns HTTP 400 naming each
+provider and its reason (`protocol_skip`). Skips never trigger a cooldown
+or consume retry budget. Provider-side outbound fixes still apply to a
+passthrough body (e.g. Copilot's high-risk field strip).
 
 ### `POST /v1/messages/count_tokens`
 
@@ -303,9 +377,15 @@ HTTP status codes:
 For 502/503, the response also includes `x-llmproxy-failed-providers` so
 clients can see which providers were tried.
 
+On `/v1/responses` and `/v1/chat/completions` the same status codes apply
+but the body is the OpenAI envelope
+(`{"error":{"message","type","code","param"}}`) instead of the Anthropic
+one.
+
 ## How fallback works
 
-For each `/v1/messages` request the router:
+For every `/v1/messages`, `/v1/responses` and `/v1/chat/completions`
+request the router:
 
 1. Looks up the model config to get `[primary, fallback1, fallback2, ...]`.
 2. Filters providers that can't serve the requested model — see
@@ -349,6 +429,11 @@ adjustments (`max_completion_tokens` instead of `max_tokens`,
 `in_memory` → `24h` cache retention escalation) to o-series on the
 Chat Completions path.
 
+That GPT-5 auto-routing is a `/v1/messages` path behaviour. A client
+calling `/v1/chat/completions` directly asked for Chat Completions, so
+Copilot is posted to `/chat/completions` and nothing else; a
+responses-only model surfaces its own 400 (use `/v1/responses` instead).
+
 | Field           | Default      | Notes                                                |
 |-----------------|--------------|------------------------------------------------------|
 | `name`          | (required)   | Internal key referenced by `models:`                 |
@@ -362,7 +447,8 @@ Chat Completions path.
 Native Anthropic Messages passthrough. Forwards `/v1/messages` requests
 verbatim to `{api_base}/messages` and streams the response unchanged.
 Used for OpenRouter's `/api/v1/messages` endpoint and any other gateway
-that speaks Anthropic Messages without translation.
+that speaks Anthropic Messages without translation. It speaks no OpenAI
+protocol, so `/v1/responses` and `/v1/chat/completions` skip it.
 
 | Field           | Default                          | Notes                                                |
 |-----------------|----------------------------------|------------------------------------------------------|
@@ -375,7 +461,8 @@ that speaks Anthropic Messages without translation.
 ### `openai_compat`
 
 Any OpenAI-Chat-Completions-compatible endpoint (DeepSeek, MiniMax,
-OpenCode Zen, etc.).
+OpenCode Zen, etc.). Serves `/v1/chat/completions` natively (the client
+body is forwarded as-is) and the other two routes by conversion.
 
 | Field           | Default   | Notes                                                |
 |-----------------|-----------|------------------------------------------------------|
@@ -390,7 +477,8 @@ OpenCode Zen, etc.).
 Any backend exposing OpenAI's Responses API (`POST /v1/responses`).
 Used for direct OpenAI GPT-5.x access (which requires `/v1/responses`
 rather than `/v1/chat/completions`) and any reverse proxy that exposes
-the same endpoint.
+the same endpoint. It does not serve `/v1/chat/completions` (protocol
+skip): there is no Chat↔Responses converter yet.
 
 Conversion is Anthropic Messages ↔ Responses API: `system` →
 `instructions`, `messages[]` → flat `input[]` (with `tool_use`/`tool_result`
@@ -418,6 +506,7 @@ matching endpoint is absent:
 |---------------------|---------------------------|---------------------------------|
 | `POST /v1/messages` | native passthrough        | the OpenAI side's converter     |
 | `POST /v1/responses`| not served by this block  | `openai:` side, else protocol skip |
+| `POST /v1/chat/completions` | not served by this block | `openai: { api: chat }`, else protocol skip |
 
 Because the provider name is what the router keys on, both endpoints
 share a single cooldown entry, a single `rate_limit` window and a single
