@@ -27,7 +27,7 @@ use crate::conversion::responses::{
 use crate::conversion::responses_stream::ResponsesStreamTranslator;
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
-use crate::providers::{Provider, ProviderOutput, ResponsesOutput, ResponsesPassthroughScrub};
+use crate::providers::{Provider, ProviderOutput, ResponsesOutput, PassthroughErrorScrub};
 use crate::responses::{ResponsesRequest, ResponsesResponse};
 
 pub struct OpenaiResponsesProvider {
@@ -343,7 +343,7 @@ impl Provider for OpenaiResponsesProvider {
         // forwarding a "successful" empty stream (the non-streaming
         // twin above does the same).
         let resp = crate::providers::reject_json_stream(resp).await?;
-        let stream = ResponsesPassthroughScrub::new(
+        let stream = PassthroughErrorScrub::new(
             resp.bytes_stream(),
             self.expose_upstream_details,
         );

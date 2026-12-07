@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::anthropic::MessagesRequest;
+use crate::chat::ChatInbound;
 use crate::config::ProviderConfig;
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
@@ -42,6 +43,20 @@ pub enum ResponsesOutput {
     /// A complete Responses-shaped JSON body.
     Json(serde_json::Value),
     /// A byte stream of Responses-shaped SSE events.
+    Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
+}
+
+/// Output of a provider call on the client-facing OpenAI Chat Completions
+/// path (`POST /v1/chat/completions`).
+///
+/// A third distinct type for the same reason [`ResponsesOutput`] is
+/// separate from [`ProviderOutput`]: the stream contract is *Chat* SSE
+/// bytes, and one shared enum would let a Chat stream leak into a
+/// Messages or Responses handler without a type error.
+pub enum ChatOutput {
+    /// A complete Chat Completions JSON body (`chat.completion`).
+    Json(serde_json::Value),
+    /// A byte stream of Chat Completions SSE chunks (`chat.completion.chunk`).
     Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
 }
 
@@ -90,6 +105,34 @@ pub trait Provider: Send + Sync {
         _model_rewrite: &std::collections::HashMap<String, String>,
     ) -> Result<ResponsesOutput> {
         Err(ProxyError::ResponsesProtocolUnsupported)
+    }
+    /// Serve a client-facing OpenAI Chat Completions request
+    /// (`POST /v1/chat/completions`).
+    ///
+    /// `req.raw` is the untouched client body; a provider that speaks the
+    /// protocol forwards it (patched only for `model`/`stream` and its own
+    /// outbound fixes) rather than translating it.
+    ///
+    /// The default implementation reports that this provider does not
+    /// speak the Chat Completions protocol. The router turns that into a
+    /// protocol skip: the provider is healthy, it just speaks another
+    /// dialect, so the chain moves on without a cooldown and without
+    /// spending retry budget.
+    async fn chat_complete(
+        &self,
+        _req: &ChatInbound<'_>,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        Err(ProxyError::ChatProtocolUnsupported)
+    }
+    /// Streaming counterpart of [`Provider::chat_complete`]. Same default
+    /// (protocol skip).
+    async fn chat_stream(
+        &self,
+        _req: &ChatInbound<'_>,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        Err(ProxyError::ChatProtocolUnsupported)
     }
     /// Whether this provider can serve `model` without the proxy sending an
     /// unmapped name upstream. Providers with an empty rewrite table accept
@@ -430,6 +473,79 @@ pub fn build(
     }
 }
 
+// ─── Shared Chat Completions passthrough helpers ──────────────────────────
+
+/// Clone a client's raw Chat Completions body and apply the
+/// protocol-layer patches every passthrough provider needs:
+///
+/// - `model` through the provider's merged rewrite table (the client-facing
+///   name in, the upstream name out);
+/// - `stream` pinned to the entry point's value;
+/// - on the streaming entry point only, [`ensure_chat_include_usage`].
+///
+/// Everything else is the client's own bytes — passthrough means the body
+/// is not reshaped by conversion, not that the provider's outbound fixes
+/// are skipped. The caller then applies those fixes (OpenRouter `provider`
+/// injection, Copilot's PR-9 strip) to the returned value.
+pub(crate) fn chat_passthrough_body(
+    raw: &serde_json::Value,
+    merged_rewrite: &HashMap<String, String>,
+    streaming: bool,
+) -> serde_json::Value {
+    let mut body = raw.clone();
+    let model = raw.get("model").and_then(serde_json::Value::as_str).unwrap_or("");
+    let effective = merged_rewrite
+        .get(model)
+        .cloned()
+        .unwrap_or_else(|| model.to_string());
+    body["model"] = serde_json::Value::String(effective);
+    body["stream"] = serde_json::Value::Bool(streaming);
+    if streaming {
+        ensure_chat_include_usage(&mut body);
+    }
+    body
+}
+
+/// Ask the upstream for the streaming usage chunk when the client did not
+/// express a preference.
+///
+/// Per the Chat Completions spec, `stream_options.include_usage: true`
+/// adds one final chunk (`choices: []`, real `usage`) before
+/// `data: [DONE]` and a `usage: null` on every other chunk. That is the
+/// only way to settle `/admin/usage` and the `tpm` window for a stream.
+///
+/// - absent or `null` `stream_options` → insert `{"include_usage": true}`;
+/// - object without `include_usage` → insert it, preserving every other
+///   key (`include_obfuscation`, …);
+/// - explicit `false` → respected (no injection);
+/// - a malformed non-object value → left untouched for the upstream to
+///   reject; overwriting it would hide a client error.
+fn ensure_chat_include_usage(body: &mut serde_json::Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("stream_options") {
+        None | Some(serde_json::Value::Null) => {
+            obj.insert(
+                "stream_options".to_string(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        }
+        Some(serde_json::Value::Object(opts)) => match opts.get("include_usage") {
+            // An explicit boolean — `true` or `false` — is the client's
+            // choice; only an absent or malformed value is filled in.
+            Some(serde_json::Value::Bool(_)) => {}
+            Some(_) => {
+                opts.insert("include_usage".to_string(), serde_json::Value::Bool(true));
+            }
+            None => {
+                opts.insert("include_usage".to_string(), serde_json::Value::Bool(true));
+            }
+        },
+        Some(_) => {}
+    }
+}
+
 // ─── Shared SSE stream wrappers ───────────────────────────────────────────
 
 /// Pass-through SSE stream (the provider already speaks the target
@@ -455,23 +571,6 @@ where
     }
 }
 
-/// Byte-transparent wrapper over a **Responses** SSE stream that scrubs
-/// upstream error text when `server.expose_upstream_details=false`.
-///
-/// The passthrough providers forward upstream bytes as `Ok(bytes)`, so the
-/// server-level exposure handling (which only ever sees `Err`) cannot
-/// touch an in-stream `response.failed` / `error` frame — exactly why
-/// [`crate::providers::openai_responses::ResponsesSseToAnthropic`] and
-/// [`crate::conversion::responses_stream::ResponsesStreamTranslator`] take
-/// the flag themselves.
-///
-/// Behaviour:
-/// - `expose_upstream_details = true` (default): every byte is forwarded
-///   untouched — no framing, no buffering beyond reqwest's chunks.
-/// - `false`: complete SSE blocks are inspected; a `response.failed` /
-///   `error` block has its message replaced with the generic wording and
-///   its code dropped (both are upstream text), everything else is
-///   forwarded byte-identically.
 /// Reject a streaming call the upstream answered with
 /// `application/json` instead of an SSE stream.
 ///
@@ -516,13 +615,35 @@ pub(crate) async fn reject_json_stream(
     })
 }
 
-/// Upper bound on the bytes [`ResponsesPassthroughScrub`] buffers while
+/// Upper bound on the bytes [`PassthroughErrorScrub`] buffers while
 /// waiting for an SSE block terminator. A backend that streams without
 /// blank-line separators (or one unterminated giant frame) would
 /// otherwise grow the buffer without limit.
 const MAX_SCRUB_PENDING: usize = 1 << 20;
 
-pub(crate) struct ResponsesPassthroughScrub<S> {
+/// Byte-transparent wrapper over a **Responses or Chat Completions** SSE
+/// stream that scrubs upstream error text when
+/// `server.expose_upstream_details=false`.
+///
+/// The passthrough providers forward upstream bytes as `Ok(bytes)`, so the
+/// server-level exposure handling (which only ever sees `Err`) cannot
+/// touch an in-stream `response.failed` / `error` frame, nor a Chat
+/// `data: {"error":{…}}` chunk — exactly why
+/// [`crate::providers::openai_responses::ResponsesSseToAnthropic`] and
+/// [`crate::conversion::responses_stream::ResponsesStreamTranslator`] take
+/// the flag themselves.
+///
+/// Behaviour:
+/// - `expose_upstream_details = true` (default): every byte is forwarded
+///   untouched — no framing, no buffering beyond reqwest's chunks.
+/// - `false`: complete SSE blocks are inspected; a block carrying a
+///   `response.failed` / `error` type, an `event: error` line, a nested
+///   `error` value of any JSON type, or the vLLM-style
+///   `{"object":"error","message":…}` shape has its message/code replaced
+///   with the generic wording and its `param` dropped, everything else is
+///   forwarded byte-identically. `data: [DONE]` never matches and passes
+///   through untouched.
+pub(crate) struct PassthroughErrorScrub<S> {
     inner: S,
     expose_upstream_details: bool,
     /// Bytes carried over from the previous chunk that do not yet form a
@@ -532,7 +653,7 @@ pub(crate) struct ResponsesPassthroughScrub<S> {
     finished: bool,
 }
 
-impl<S> ResponsesPassthroughScrub<S>
+impl<S> PassthroughErrorScrub<S>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
@@ -562,8 +683,14 @@ where
         // `response.failed` frames are walked even when they carry no
         // literal `"error"` key: a failed frame without an error object
         // must still be scrubbed, not forwarded with its original text.
+        // `event: error` (with either spacing) is the same identity signal
+        // for frames whose payload carries only `{message,code}`.
         if !contains_subslice(&chunk, b"\"error\"")
             && !contains_subslice(&chunk, b"\"response.failed\"")
+            && !contains_subslice(&chunk, b"event: error")
+            && !contains_subslice(&chunk, b"event:error")
+            && !contains_subslice(&chunk, b"event: response.failed")
+            && !contains_subslice(&chunk, b"event:response.failed")
         {
             self.output.push_back(chunk.freeze());
             return;
@@ -617,7 +744,7 @@ where
     }
 }
 
-impl<S> Stream for ResponsesPassthroughScrub<S>
+impl<S> Stream for PassthroughErrorScrub<S>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
@@ -773,8 +900,18 @@ fn scrub_error_block(block: &[u8]) -> Option<Bytes> {
                     "message".to_string(),
                     serde_json::Value::String(generic.to_string()),
                 );
-                if let Some(serde_json::Value::Object(err)) = obj.get_mut("error") {
-                    scrub_error_object(err, generic);
+                match obj.get_mut("error") {
+                    Some(serde_json::Value::Object(err)) => scrub_error_object(err, generic),
+                    // A non-object `error` (a bare string is common on
+                    // Chat-compatible gateways) still carries upstream
+                    // wording; replace it rather than leave it.
+                    Some(err @ (serde_json::Value::String(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Bool(_)
+                    | serde_json::Value::Array(_))) => {
+                        *err = serde_json::Value::String(generic.to_string());
+                    }
+                    _ => {}
                 }
             } else {
                 payload = serde_json::json!({
@@ -785,12 +922,37 @@ fn scrub_error_block(block: &[u8]) -> Option<Bytes> {
             }
         }
         _ => {
-            // No usable kind. If the payload still carries an error
-            // object (a bare `{"error":{...}}` envelope) scrub it;
-            // otherwise the block is clean.
-            match payload.get_mut("error") {
-                Some(serde_json::Value::Object(err)) => scrub_error_object(err, generic),
-                _ => return None,
+            // No usable kind. Scrub a nested `error` whatever its JSON
+            // type (object or bare string), and the vLLM-style
+            // `{"object":"error","message":…}` shape. Anything else is a
+            // clean block.
+            let is_error_object =
+                payload.get("object").and_then(serde_json::Value::as_str) == Some("error");
+            let nested_scrubbed = match payload.get_mut("error") {
+                Some(serde_json::Value::Object(err)) => {
+                    scrub_error_object(err, generic);
+                    true
+                }
+                Some(err @ (serde_json::Value::String(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Array(_))) => {
+                    *err = serde_json::Value::String(generic.to_string());
+                    true
+                }
+                _ => false,
+            };
+            if !nested_scrubbed {
+                if !is_error_object {
+                    return None;
+                }
+                let obj = payload.as_object_mut()?;
+                obj.insert(
+                    "message".to_string(),
+                    serde_json::Value::String(generic.to_string()),
+                );
+                obj.insert("code".to_string(), serde_json::Value::Null);
+                obj.remove("param");
             }
         }
     }
@@ -856,7 +1018,7 @@ mod tests {
         // No blank-line terminator ever arrives: once the buffer passes
         // the cap its bytes are forwarded instead of growing forever.
         let big = vec![b'x'; MAX_SCRUB_PENDING + 1];
-        let stream = ResponsesPassthroughScrub::new(
+        let stream = PassthroughErrorScrub::new(
             futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(big.clone()))]),
             false,
         );
@@ -1048,7 +1210,7 @@ mod tests {
         handle.abort();
     }
 
-    // ── ResponsesPassthroughScrub ──────────────────────────────────
+    // ── PassthroughErrorScrub ──────────────────────────────────
 
     use futures_util::StreamExt;
 
@@ -1065,7 +1227,7 @@ mod tests {
         expose: bool,
         items: Vec<&'static [u8]>,
     ) -> Vec<u8> {
-        let stream = ResponsesPassthroughScrub::new(chunks(items), expose);
+        let stream = PassthroughErrorScrub::new(chunks(items), expose);
         let out: Vec<Bytes> = stream.map(|b| b.unwrap()).collect().await;
         out.concat()
     }
@@ -1076,7 +1238,7 @@ mod tests {
         // come out, in order, even when the bytes contain error text.
         let a: &[u8] = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"secret upstream text\"}}}\n\n";
         let b: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
-        let stream = ResponsesPassthroughScrub::new(chunks(vec![a, b]), true);
+        let stream = PassthroughErrorScrub::new(chunks(vec![a, b]), true);
         let out: Vec<Bytes> = stream.map(|c| c.unwrap()).collect().await;
         assert_eq!(out.len(), 2, "expose=true must forward chunk-for-chunk");
         assert_eq!(&out[0][..], a);
@@ -1115,6 +1277,41 @@ mod tests {
         // `param` points at the upstream's own request shape and is
         // dropped rather than nulled (both top-level and nested).
         assert!(!text.contains("\"param\""), "the param path is dropped");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_string_valued_error() {
+        // Some Chat-compatible gateways send `error` as a bare string
+        // rather than an object. The upstream wording must still be
+        // replaced.
+        let frame: &[u8] = b"data: {\"error\":\"secret upstream text\"}\n\n";
+        let out = collect_scrubbed(false, vec![frame]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_an_event_error_frame_without_a_nested_error_object() {
+        // `event: error` + a flat `{message,code}` payload: the event
+        // line is the only identity signal, so the fast-path gate must
+        // recognise it.
+        let frame: &[u8] = b"event: error\ndata: {\"message\":\"secret upstream text\",\"code\":401}\n\n";
+        let out = collect_scrubbed(false, vec![frame]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
+    }
+
+    #[tokio::test]
+    async fn scrub_rewrites_a_vllm_style_error_object() {
+        // `{"object":"error","message":…}` carries no `error` key at all.
+        let frame: &[u8] = b"data: {\"object\":\"error\",\"message\":\"secret upstream text\",\"code\":401,\"param\":\"x\"}\n\n";
+        let out = collect_scrubbed(false, vec![frame]).await;
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("secret upstream text"), "{text}");
+        assert!(!text.contains("\"param\""), "{text}");
         assert!(text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE));
     }
 
@@ -1211,5 +1408,104 @@ mod tests {
             routing_summary(&routing),
             "allow_fallbacks:false,data_collection:deny,ignore:1,only:2"
         );
+    }
+
+    // ── chat_passthrough_body ─────────────────────────────────────────
+
+    #[test]
+    fn chat_passthrough_body_rewrites_model_and_pins_stream() {
+        let raw = serde_json::json!({
+            "model": "client-name",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        });
+        let merged = HashMap::from([("client-name".to_string(), "upstream-name".to_string())]);
+
+        let body = chat_passthrough_body(&raw, &merged, true);
+        assert_eq!(body["model"], "upstream-name");
+        assert_eq!(body["stream"], true);
+
+        let body = chat_passthrough_body(&raw, &merged, false);
+        assert_eq!(body["stream"], false);
+        // Non-streaming never gets a `stream_options` block.
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn chat_passthrough_body_preserves_unmodelled_fields() {
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "vendor_extension": {"keep": [1, 2, 3]},
+            "n": 3,
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), false);
+        assert_eq!(body["vendor_extension"]["keep"], serde_json::json!([1, 2, 3]));
+        assert_eq!(body["n"], 3);
+    }
+
+    #[test]
+    fn chat_passthrough_body_injects_include_usage_when_absent() {
+        let raw = serde_json::json!({"model": "m", "messages": []});
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"], serde_json::json!({"include_usage": true}));
+    }
+
+    #[test]
+    fn chat_passthrough_body_adds_include_usage_preserving_other_options() {
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream_options": {"include_obfuscation": false},
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["stream_options"]["include_obfuscation"], false);
+    }
+
+    #[test]
+    fn chat_passthrough_body_respects_an_explicit_false() {
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream_options": {"include_usage": false},
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"]["include_usage"], false);
+    }
+
+    #[test]
+    fn chat_passthrough_body_treats_a_null_include_usage_as_absent() {
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream_options": {"include_usage": null},
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn chat_passthrough_body_leaves_a_malformed_stream_options_untouched() {
+        // Overwriting the malformed value would hide a client error the
+        // upstream should report.
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream_options": "not-an-object",
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"], "not-an-object");
+    }
+
+    #[test]
+    fn chat_passthrough_body_replaces_null_stream_options() {
+        let raw = serde_json::json!({
+            "model": "m",
+            "messages": [],
+            "stream_options": null,
+        });
+        let body = chat_passthrough_body(&raw, &HashMap::new(), true);
+        assert_eq!(body["stream_options"], serde_json::json!({"include_usage": true}));
     }
 }

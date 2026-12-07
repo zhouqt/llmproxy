@@ -89,7 +89,8 @@ where
     }
 }
 
-/// JSON extractor for the client-facing OpenAI Responses route.
+/// JSON extractor for the client-facing OpenAI routes
+/// (`/v1/responses`, `/v1/chat/completions`).
 ///
 /// Mirrors [`AppJson`] but renders rejections in the **OpenAI** error
 /// envelope (`{"error":{"message","type","code","param"}}`) instead of

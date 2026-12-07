@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod auth;
+pub mod chat;
 pub mod config;
 pub mod conversion;
 pub mod cooldown;
