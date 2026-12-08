@@ -19,6 +19,7 @@ pub mod router;
 pub mod secrets;
 pub mod server;
 pub mod state;
+pub mod systemone;
 #[cfg(test)]
 pub mod test_support;
 pub mod timestamp;

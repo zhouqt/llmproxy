@@ -134,6 +134,28 @@ pub enum ProxyError {
     #[error("provider does not support the OpenAI Chat Completions protocol")]
     ChatProtocolUnsupported,
 
+    /// The provider does not implement the Jev / TypeSafe System One
+    /// protocol (it speaks one of the LLM dialects). The provider trait's
+    /// default `systemone_complete` returns this so every provider that
+    /// does not override it is skipped automatically.
+    ///
+    /// This never reaches a client on its own: the router turns it into a
+    /// `LocalSkip` (protocol skip), moves to the next provider in the
+    /// chain, and records no cooldown — the provider is healthy, it just
+    /// speaks a different protocol.
+    #[error("provider does not support the Jev System One protocol")]
+    SystemOneProtocolUnsupported,
+
+    /// Local validation failure of a System One request, rendered in the
+    /// upstream's 422 shape (`{"detail":[{loc,msg,type}]}`).
+    ///
+    /// The official API distinguishes 400 (request-rule violations) from
+    /// 422 (body validation), and its SDKs map the two to different
+    /// exception classes. `ProxyError::BadRequest` is always 400, so schema
+    /// failures on this route need a variant whose `status_code()` is 422.
+    #[error("request validation failed")]
+    SystemOneValidation { detail: Vec<serde_json::Value> },
+
     /// The inbound request cannot be expressed in the target provider's
     /// protocol (e.g. an OpenAI Responses request carrying
     /// `previous_response_id` or an input item the Chat Completions
@@ -176,6 +198,7 @@ impl ProxyError {
         match self {
             ProxyError::Unauthorized => StatusCode::UNAUTHORIZED,
             ProxyError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ProxyError::SystemOneValidation { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             ProxyError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             ProxyError::RouterBadRequest { .. } => StatusCode::BAD_REQUEST,
             ProxyError::ProviderNotFound(_) => StatusCode::NOT_FOUND,
@@ -490,6 +513,92 @@ impl IntoResponse for OpenAiError {
     }
 }
 
+/// An error rendered in the System One envelope.
+///
+/// The client-facing `/v1/systemone` route speaks the TypeSafe dialect:
+/// request-rule failures are `{"detail": <string|object>}` and body
+/// validation failures are `{"detail": [{"loc","msg","type"}]}`. The
+/// Anthropic-shaped body `ProxyError::into_response` produces would break
+/// SDK clients, so the route renders through this type instead.
+///
+/// `expose` mirrors `server.expose_upstream_details`; with `false`, the
+/// upstream's own wording never reaches the client. The operator keeps the
+/// full detail in the logs and in `/admin/usage`.
+#[derive(Debug)]
+pub struct SystemOneError {
+    pub err: ProxyError,
+    pub expose: bool,
+}
+
+impl SystemOneError {
+    pub fn new(err: ProxyError, expose: bool) -> Self {
+        Self { err, expose }
+    }
+}
+
+/// The System One status code for an error: the same mapping as the OpenAI
+/// routes, where the two variants that carry upstream text without a status
+/// of their own are gateway failures (502), not proxy failures (500).
+fn systemone_status(err: &ProxyError) -> StatusCode {
+    match err {
+        ProxyError::UpstreamText { .. } | ProxyError::Http(_) => StatusCode::BAD_GATEWAY,
+        other => other.status_code(),
+    }
+}
+
+impl IntoResponse for SystemOneError {
+    fn into_response(self) -> Response {
+        if let ProxyError::AllProvidersFailed { attempts, last, .. } = self.err {
+            let mut resp = SystemOneError {
+                err: *last,
+                expose: self.expose,
+            }
+            .into_response();
+            // Same gating as the OpenAI route: the header names deployment
+            // topology, so it exists only when details are exposed.
+            if self.expose && !attempts.is_empty() {
+                if let Ok(v) = format_attempts_header(&attempts).parse() {
+                    resp.headers_mut().insert("x-llmproxy-failed-providers", v);
+                }
+            }
+            return resp;
+        }
+
+        // Local schema failures keep the upstream's 422 array shape
+        // (loc/msg/type), so SDK clients classify them like the upstream's
+        // own validation errors.
+        if let ProxyError::SystemOneValidation { detail } = &self.err {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "detail": detail })),
+            )
+                .into_response();
+        }
+
+        // With upstream details exposed, the upstream body is passed
+        // through verbatim — it is the upstream's own error shape.
+        if let ProxyError::Upstream { body, .. } = &self.err {
+            if self.expose {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+                    return (systemone_status(&self.err), Json(parsed)).into_response();
+                }
+                return (
+                    systemone_status(&self.err),
+                    Json(json!({ "detail": body })),
+                )
+                    .into_response();
+            }
+        }
+
+        let message = self.err.client_message(self.expose);
+        (
+            systemone_status(&self.err),
+            Json(json!({ "detail": message })),
+        )
+            .into_response()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +619,17 @@ mod tests {
             }
             .status_code(),
             StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            ProxyError::SystemOneValidation {
+                detail: vec![json!({"loc": ["body"], "msg": "x", "type": "missing"})]
+            }
+            .status_code(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ProxyError::SystemOneProtocolUnsupported.status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(
             ProxyError::ProviderNotFound("x".into()).status_code(),

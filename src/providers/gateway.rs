@@ -21,11 +21,15 @@
 //! | `/v1/messages` | native passthrough to `{base}/messages` | the OpenAI side's converter |
 //! | `/v1/responses` | the OpenAI side (or protocol skip when absent) | same |
 //! | `/v1/chat/completions` | the OpenAI side when `api: chat`, else protocol skip | same |
+//! | `/v1/systemone` | the System One side (or protocol skip when absent) | same |
 //!
-//! `unreachable` states: config validation rejects a gateway with neither
-//! endpoint, so `build` always produces at least one side. The dispatch
-//! methods still fail closed (an `Internal` error) instead of panicking if
-//! that invariant is ever violated programmatically.
+//! `unreachable` states: config validation rejects a gateway with neither an
+//! `anthropic:` nor an `openai:` endpoint, so `build` always produces at
+//! least one LLM side. The `systemone:` side is strictly additive — a
+//! systemone-only gateway would leave `/v1/messages` with no side and no
+//! protocol-skip path, so it is rejected too. The dispatch methods still fail
+//! closed (an `Internal` error) instead of panicking if that invariant is
+//! ever violated programmatically.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,8 +41,10 @@ use crate::error::{ProxyError, Result};
 use crate::providers::anthropic::AnthropicProvider;
 use crate::providers::openai_compat::OpenAiCompatProvider;
 use crate::providers::openai_responses::OpenaiResponsesProvider;
+use crate::providers::systemone::SystemOneProvider;
 use crate::providers::{ChatOutput, Provider, ProviderOutput, ResponsesOutput};
 use crate::responses::ResponsesRequest;
+use crate::systemone::SystemOneInbound;
 
 /// The OpenAI side of a gateway — the wrapper selected by `openai.api`.
 pub enum OpenAiSide {
@@ -58,6 +64,8 @@ pub struct GatewayProvider {
     anthropic: Option<AnthropicProvider>,
     /// The OpenAI endpoint, when configured.
     openai: Option<OpenAiSide>,
+    /// The System One endpoint, when configured. Strictly additive.
+    systemone: Option<SystemOneProvider>,
 }
 
 impl GatewayProvider {
@@ -72,7 +80,15 @@ impl GatewayProvider {
             model_rewrite,
             anthropic,
             openai,
+            systemone: None,
         }
+    }
+
+    /// Attach the optional System One side. Kept as a builder so the many
+    /// existing two-side call sites (tests included) stay untouched.
+    pub fn with_systemone(mut self, systemone: Option<SystemOneProvider>) -> Self {
+        self.systemone = systemone;
+        self
     }
 
     /// The no-endpoint state config validation rejects. Fail closed with a
@@ -139,6 +155,11 @@ impl Provider for GatewayProvider {
                 OpenAiSide::Responses(p) => p.list_models().await,
             };
             if let Some(models) = models {
+                push_deduped(&mut out, &mut seen, models);
+            }
+        }
+        if let Some(systemone) = &self.systemone {
+            if let Some(models) = systemone.list_models().await {
                 push_deduped(&mut out, &mut seen, models);
             }
         }
@@ -237,6 +258,20 @@ impl Provider for GatewayProvider {
             Some(OpenAiSide::Chat(p)) => p.chat_stream(req, model_rewrite).await,
             Some(OpenAiSide::Responses(_)) => Err(ProxyError::ChatProtocolUnsupported),
             None => Err(ProxyError::ChatProtocolUnsupported),
+        }
+    }
+
+    /// `/v1/systemone` is served by the System One side only. An
+    /// LLM-only gateway is a protocol skip (the same answer the trait
+    /// default gives, which is why no cooldown is recorded).
+    async fn systemone_complete(
+        &self,
+        req: &SystemOneInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<Value> {
+        match &self.systemone {
+            Some(p) => p.systemone_complete(req, model_rewrite).await,
+            None => Err(ProxyError::SystemOneProtocolUnsupported),
         }
     }
 }
@@ -1109,5 +1144,169 @@ models:
             .responses_complete(&typed_responses(&raw), &raw, &HashMap::new())
             .await
             .unwrap();
+    }
+
+    // --- System One side -------------------------------------------------
+
+    fn systemone_side(server: &MockServer) -> crate::providers::systemone::SystemOneProvider {
+        crate::providers::systemone::SystemOneProvider::new(
+            "gw".to_string(),
+            server.uri(),
+            secret_string("systemone-key"),
+            HashMap::new(),
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn typed_systemone<'a>(raw: &'a Value) -> crate::systemone::SystemOneInbound<'a> {
+        crate::systemone::SystemOneInbound {
+            raw,
+            model: "jev-1.14",
+            client_session: None,
+            danger_zone_images: false,
+            danger_zone_long_context: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_systemone_side_serves_the_route_and_unions_the_catalog() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "jev-1.14.0",
+                "answers": {},
+                "usage": {"input_tokens": 1, "output_tokens": 0}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{"name": "jev-latest", "description": "jev", "release_date": "2026-09-15"}]
+            })))
+            .mount(&server)
+            .await;
+
+        let gateway = GatewayProvider::new("gw".into(), HashMap::new(), None, None)
+            .with_systemone(Some(systemone_side(&server)));
+        let raw = json!({
+            "model": "jev-1.14", "state": "x",
+            "questions": {"q": {"type": "noul", "instructions": "yes?"}}
+        });
+        let out = gateway
+            .systemone_complete(&typed_systemone(&raw), &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(out["model"], "jev-1.14.0");
+
+        let models = gateway.list_models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "jev-latest");
+    }
+
+    #[tokio::test]
+    async fn an_llm_only_gateway_skips_the_systemone_route() {
+        let gateway = GatewayProvider::new("gw".into(), HashMap::new(), None, None);
+        let raw = json!({
+            "model": "jev-1.14", "state": "x",
+            "questions": {"q": {"type": "noul", "instructions": "yes?"}}
+        });
+        let err = gateway
+            .systemone_complete(&typed_systemone(&raw), &HashMap::new())
+            .await
+            .unwrap_err();
+        expect_variant!(err, ProxyError::SystemOneProtocolUnsupported => {});
+    }
+
+    #[tokio::test]
+    async fn the_systemone_side_shares_the_identity_and_the_rewrite_table() {
+        let server = MockServer::start().await;
+        let ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let sink = ids.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                sink.lock().unwrap().push(
+                    req.headers
+                        .get("x-session")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                ResponseTemplate::new(200).set_body_json(anthropic_body())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let sink2 = ids.clone();
+        Mock::given(method("POST"))
+            .and(path("/systemone"))
+            .and(body_partial_json(json!({"model": "jev-1.14"})))
+            .respond_with(move |req: &wiremock::Request| {
+                sink2.lock().unwrap().push(
+                    req.headers
+                        .get("x-session")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                );
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "jev-1.14.0", "answers": {},
+                    "usage": {"input_tokens": 1, "output_tokens": 0}
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = format!(
+            r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: provider-key
+    anthropic:
+      api_base: "{}"
+    systemone:
+      api_base: "{}"
+    model_rewrite:
+      "judge": "jev-1.14"
+    headers:
+      x-session: auto
+models:
+  - name: judge
+    primary: gw
+"#,
+            server.uri(),
+            server.uri()
+        );
+        let gateway = built_gateway(&yaml);
+
+        gateway.complete(&request(false), &HashMap::new()).await.unwrap();
+        let raw = json!({
+            "model": "judge", "state": "x",
+            "questions": {"q": {"type": "noul", "instructions": "yes?"}}
+        });
+        let req = crate::systemone::SystemOneInbound {
+            raw: &raw,
+            model: "judge",
+            client_session: None,
+            danger_zone_images: false,
+            danger_zone_long_context: false,
+        };
+        gateway
+            .systemone_complete(&req, &HashMap::new())
+            .await
+            .unwrap();
+
+        let seen = ids.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "both sides must be hit");
+        assert!(seen[0].is_some());
+        assert_eq!(
+            seen[0], seen[1],
+            "one provider must carry one stable id on every side"
+        );
     }
 }
