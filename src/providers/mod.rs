@@ -10,6 +10,7 @@ pub mod copilot;
 pub mod gateway;
 pub mod openai_compat;
 pub mod openai_responses;
+pub mod systemone;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -133,6 +134,25 @@ pub trait Provider: Send + Sync {
         _model_rewrite: &std::collections::HashMap<String, String>,
     ) -> Result<ChatOutput> {
         Err(ProxyError::ChatProtocolUnsupported)
+    }
+    /// Serve a client-facing Jev / TypeSafe System One request
+    /// (`POST /v1/systemone`).
+    ///
+    /// `req.raw` is the untouched client body; a provider that speaks the
+    /// protocol forwards it (patched only for `model` and its own outbound
+    /// fixes) rather than translating it. The response is the upstream's
+    /// JSON body, unmodified.
+    ///
+    /// The default implementation reports that this provider does not speak
+    /// the System One protocol. The router turns that into a protocol skip:
+    /// the provider is healthy, it just speaks another dialect, so the chain
+    /// moves on without a cooldown and without spending retry budget.
+    async fn systemone_complete(
+        &self,
+        _req: &crate::systemone::SystemOneInbound<'_>,
+        _model_rewrite: &std::collections::HashMap<String, String>,
+    ) -> Result<serde_json::Value> {
+        Err(ProxyError::SystemOneProtocolUnsupported)
     }
     /// Whether this provider can serve `model` without the proxy sending an
     /// unmapped name upstream. Providers with an empty rewrite table accept
@@ -371,11 +391,37 @@ pub fn build(
             ));
             Ok(Arc::new(inner))
         }
+        ProviderConfig::SystemOne {
+            name,
+            api_key,
+            api_base,
+            model_rewrite,
+            user_agent,
+            referer,
+            headers,
+            ..
+        } => {
+            let mut inner = systemone::SystemOneProvider::new(
+                name.clone(),
+                api_base.clone(),
+                api_key.clone(),
+                model_rewrite.clone(),
+                http,
+            )?;
+            inner.set_outbound_identity(OutboundIdentity::from_parts(
+                name,
+                user_agent.as_deref(),
+                referer.as_deref(),
+                headers,
+            ));
+            Ok(Arc::new(inner))
+        }
         ProviderConfig::Gateway {
             name,
             api_key,
             anthropic,
             openai,
+            systemone,
             model_rewrite,
             provider_routing,
             user_agent,
@@ -463,12 +509,30 @@ pub fn build(
                 None => None,
             };
 
-            Ok(Arc::new(gateway::GatewayProvider::new(
-                name.clone(),
-                model_rewrite.clone(),
-                anthropic_side,
-                openai_side,
-            )))
+            let systemone_side = match systemone {
+                Some(endpoint) => {
+                    let mut inner = systemone::SystemOneProvider::new(
+                        name.clone(),
+                        endpoint.api_base.clone(),
+                        resolve_key(&endpoint.api_key)?,
+                        model_rewrite.clone(),
+                        http.clone(),
+                    )?;
+                    inner.set_outbound_identity(identity.clone());
+                    Some(inner)
+                }
+                None => None,
+            };
+
+            Ok(Arc::new(
+                gateway::GatewayProvider::new(
+                    name.clone(),
+                    model_rewrite.clone(),
+                    anthropic_side,
+                    openai_side,
+                )
+                .with_systemone(systemone_side),
+            ))
         }
     }
 }

@@ -5914,3 +5914,361 @@ async fn chat_stream_omits_local_skips_from_the_failed_providers_header() {
     assert_eq!(recs[0]["provider"], "backup");
     assert_eq!(recs[0]["failed_providers"][0], "primary:protocol_skip");
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// `/v1/systemone` — the client-facing Jev / TypeSafe System One route.
+//
+// `TestProvider` keeps the trait's default `systemone_complete` (a
+// protocol skip). These tests use a dedicated provider that speaks the
+// protocol.
+// ─────────────────────────────────────────────────────────────────────────
+
+enum SystemOneBehavior {
+    Json(Value),
+    Error(u16),
+    ErrorBody(u16, String),
+    ProtocolSkip,
+}
+
+struct SystemOneTestProvider {
+    name: String,
+    behavior: SystemOneBehavior,
+}
+
+#[async_trait]
+impl Provider for SystemOneTestProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn complete(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/systemone route must never call complete()")
+    }
+
+    async fn stream(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/systemone route must never call stream()")
+    }
+
+    async fn systemone_complete(
+        &self,
+        _req: &llmproxy::systemone::SystemOneInbound<'_>,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<Value> {
+        match &self.behavior {
+            SystemOneBehavior::Json(value) => Ok(value.clone()),
+            SystemOneBehavior::Error(status) => Err(ProxyError::Upstream {
+                status: *status,
+                body: "systemone upstream failed".to_string(),
+            }),
+            SystemOneBehavior::ErrorBody(status, body) => Err(ProxyError::Upstream {
+                status: *status,
+                body: body.clone(),
+            }),
+            SystemOneBehavior::ProtocolSkip => Err(ProxyError::SystemOneProtocolUnsupported),
+        }
+    }
+}
+
+fn systemone_provider(name: &str, behavior: SystemOneBehavior) -> SharedProvider {
+    Arc::new(SystemOneTestProvider {
+        name: name.to_string(),
+        behavior,
+    })
+}
+
+fn systemone_request() -> Value {
+    json!({
+        "model": "claude-test",
+        "state": "The customer was billed twice.",
+        "questions": {
+            "escalate": {"type": "noul", "instructions": "Needs a human?"}
+        }
+    })
+}
+
+fn systemone_response() -> Value {
+    json!({
+        "model": "jev-1.14.0",
+        "answers": {"escalate": {"type": "noul", "noul": 0.2}},
+        "usage": {"input_tokens": 5, "output_tokens": 2},
+        // An unmodelled upstream field: passthrough must keep it.
+        "vendor_field": {"keep": true}
+    })
+}
+
+#[tokio::test]
+async fn systemone_route_forwards_the_body_verbatim_and_records_usage() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-llmproxy-failed-providers").is_none());
+    let body = body_json(resp).await;
+    // The response model is provenance, not the client-facing name.
+    assert_eq!(body["model"], "jev-1.14.0");
+    assert_eq!(body["answers"]["escalate"]["noul"], 0.2);
+    assert_eq!(body["vendor_field"]["keep"], true);
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["provider"], "primary");
+    assert_eq!(recs[0]["model"], "claude-test");
+    assert_eq!(recs[0]["input_tokens"], 5);
+    assert_eq!(recs[0]["output_tokens"], 2);
+    assert_eq!(recs[0]["stream"], false);
+}
+
+#[tokio::test]
+async fn systemone_route_renders_validation_errors_in_the_422_array_shape() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage,
+    );
+    let mut body = systemone_request();
+    body.as_object_mut().unwrap().remove("state");
+    let resp = app
+        .oneshot(test_request(Method::POST, "/v1/systemone", Some(body)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    assert_eq!(body["detail"][0]["loc"], json!(["body", "state"]));
+    assert_eq!(body["detail"][0]["type"], "missing");
+}
+
+#[tokio::test]
+async fn systemone_route_unknown_model_uses_the_detail_envelope_and_records_a_row() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage.clone(),
+    );
+    let mut body = systemone_request();
+    body["model"] = json!("nope");
+    let resp = app
+        .clone()
+        .oneshot(test_request(Method::POST, "/v1/systemone", Some(body)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(body["detail"].as_str().unwrap().contains("unknown model"));
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn systemone_route_falls_back_on_403_and_reports_the_failed_provider() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Error(403)),
+        Some(systemone_provider(
+            "backup",
+            SystemOneBehavior::Json(systemone_response()),
+        )),
+        usage,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let header = resp
+        .headers()
+        .get("x-llmproxy-failed-providers")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(header.contains("primary:403"), "header={header}");
+    let body = body_json(resp).await;
+    assert_eq!(body["model"], "jev-1.14.0");
+}
+
+#[tokio::test]
+async fn systemone_route_hides_upstream_wording_when_details_are_hidden() {
+    let usage = UsageStats::new(8);
+    let (app, _) = build_app_full(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Error(403)),
+        None,
+        usage,
+        false,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = body_json(resp).await;
+    assert_eq!(body["detail"], "upstream request failed");
+}
+
+#[tokio::test]
+async fn systemone_route_renders_401_in_the_detail_envelope() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        Some("secret"),
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage,
+    );
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(systemone_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(resp).await;
+    assert_eq!(body["detail"], "missing or invalid API key");
+}
+
+#[tokio::test]
+async fn systemone_route_renders_extractor_rejections_in_the_detail_envelope() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage,
+    );
+    // No content-type header.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/systemone")
+                .body(Body::from(systemone_request().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(body["detail"].as_str().unwrap().contains("Content-Type"));
+}
+
+#[tokio::test]
+async fn systemone_route_rejects_an_oversize_body_with_the_detail_envelope() {
+    let usage = UsageStats::new(8);
+    let (app, _) = build_app_full_with_limit(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Json(systemone_response())),
+        None,
+        usage,
+        true,
+        16,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = body_json(resp).await;
+    assert!(body["detail"].as_str().unwrap().contains("limit"));
+}
+
+#[tokio::test]
+async fn systemone_route_passes_an_upstream_error_body_through_when_exposed() {
+    let usage = UsageStats::new(8);
+    let upstream_body =
+        r#"{"detail":[{"loc":["body","model"],"msg":"Input should be a valid string","type":"string_type"}]}"#;
+    let app = build_app_with_usage(
+        None,
+        systemone_provider(
+            "primary",
+            SystemOneBehavior::ErrorBody(422, upstream_body.to_string()),
+        ),
+        None,
+        usage,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    assert_eq!(body["detail"][0]["loc"], json!(["body", "model"]));
+    assert_eq!(body["detail"][0]["type"], "string_type");
+}
+
+#[tokio::test]
+async fn systemone_route_all_providers_failed_keeps_the_header_when_exposed() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        systemone_provider("primary", SystemOneBehavior::Error(403)),
+        Some(systemone_provider("backup", SystemOneBehavior::Error(403))),
+        usage,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/systemone",
+            Some(systemone_request()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let header = resp
+        .headers()
+        .get("x-llmproxy-failed-providers")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(header.contains("primary:403"), "header={header}");
+    assert!(header.contains("backup:403"), "header={header}");
+}
