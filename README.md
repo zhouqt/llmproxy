@@ -24,6 +24,10 @@ automatic fallback when a provider hits its rate limit.
   generic OpenAI SDK / chat-completions clients get a protocol-native
   passthrough to `openai_compat` and Copilot backends, with the same
   fallback, pacing and usage accounting as the other routes.
+- **Jev / TypeSafe System One inbound** via `POST /v1/systemone` and
+  `type: systemone` (or a gateway's `systemone:` side): decision models
+  (`state` + typed questions, calibrated answers) get a protocol-native
+  passthrough with the usual fallback, pacing and usage accounting.
 - **Dual-protocol gateways** via `type: gateway`: one upstream account
   that exposes both an Anthropic and an OpenAI endpoint is served by the
   endpoint native to each client protocol, under one cooldown and pacing
@@ -100,7 +104,8 @@ All routes are mounted under the address set by `server.listen`. Routes
 under `/v1/` and `/admin/` require the bearer token from `server.api_key`
 (when set); `/health` is public. Errors on `/v1/messages` use the
 Anthropic envelope; `/v1/responses` and `/v1/chat/completions` use the
-OpenAI envelope.
+OpenAI envelope; `/v1/systemone` uses the System One envelope
+(`{"detail": …}`, with the 422 `loc/msg/type` array for body validation).
 
 ### `POST /v1/messages`
 
@@ -234,6 +239,75 @@ provider and its reason (`protocol_skip`). Skips never trigger a cooldown
 or consume retry budget. Provider-side outbound fixes still apply to a
 passthrough body (e.g. Copilot's high-risk field strip).
 
+### `POST /v1/systemone`
+
+Jev / TypeSafe System One API, for decision-model clients. The route is a
+**protocol-native passthrough**: providers that speak System One receive the
+client's body as-is, and providers that do not are skipped (never converted,
+never cooled down). There is no streaming mode.
+
+Request body: official System One shape. `model`, `state` and `questions` are
+required; everything else is forwarded untouched.
+
+```json
+{
+  "model": "judge",
+  "state": "The customer was billed twice and wants a refund today.",
+  "questions": {
+    "route": {
+      "type": "choice",
+      "instructions": "Which queue should own this ticket?",
+      "criteria": {"billing": "Payments and refunds", "technical": "Product errors"}
+    },
+    "escalate": {"type": "noul", "instructions": "Does this need a human now?"},
+    "urgency": {"type": "score", "instructions": "How urgent is this?", "criteria": ["routine", "soon", "urgent"]}
+  }
+}
+```
+
+What the proxy patches in a passthrough body: `model` through the provider's
+`model_rewrite` table (the client-facing name must be a rewrite key when the
+table is non-empty). A body with a non-empty `assets` object or a `box`
+question gets `TypeSafe-Danger-Zone-Images: true` automatically; a client-sent
+`TypeSafe-Danger-Zone-Long-Context: true` is forwarded. Every other field —
+including `assets` and vendor extensions — survives verbatim.
+
+**Response**: the upstream's own JSON, unmodified. Unlike the other routes,
+`model` is **not** echoed back as the client-facing name: the System One field
+is the model that answered (documented as the resolved versioned id, e.g.
+`jev-1.14.0`), which clients log and pin thresholds against.
+`x-llmproxy-failed-providers` is set when a fallback happened.
+
+Which providers serve this route:
+
+| Provider type | Behaviour |
+|---|---|
+| `systemone` | native passthrough to `/systemone` |
+| `gateway` with a `systemone:` side | native passthrough through that side |
+| every other provider | protocol skip |
+
+A chain in which every provider is skipped returns HTTP 400 naming each
+provider and its reason (`protocol_skip`). Skips never trigger a cooldown or
+consume retry budget.
+
+**Region / entitlement failures are routing events.** OpenCode Go answers
+`403` when the model is unavailable in the caller's country or the workspace
+has no active Go subscription, and the official API answers `451` in some
+regions. On this route both advance the fallback chain (long cooldown) instead
+of aborting the request.
+
+**Limitations:**
+
+- Multipart image requests are **not** proxied. Both official SDKs send
+  `multipart/form-data` whenever assets are attached, and the JSON extractor
+  rejects that with 400 — use a JSON body with base64 `assets` instead.
+- A gzip/zstd-compressed request body is rejected with 400 (the official
+  Python/JavaScript SDKs may compress by default; disable it with
+  `TypeSafeClient(compression=False)` / `{compression: false}`).
+- Errors from local validation use the upstream's 422 shape
+  (`{"detail":[{"loc","msg","type"}]}`); other proxy errors use
+  `{"detail": "<message>"}`.
+
 ### `POST /v1/messages/count_tokens`
 
 Rough token estimate for a Messages-shaped request body. Useful for
@@ -328,7 +402,7 @@ Response (HTTP 200):
 
 `providers[]` is in config declaration order. Per provider: `type` is the
 config tag (`github_copilot` / `anthropic` / `openai_compat` /
-`openai_responses` / `gateway`), `models` lists the client models whose fallback chain
+`openai_responses` / `systemone` / `gateway`), `models` lists the client models whose fallback chain
 includes the provider, and `last_error_status` / `cooling_down_remaining_secs`
 are non-null only while cooling. `summary` gives the counts. Designed for a
 Claude Code statusline hook — see `docs/PLANS/provider-status-endpoint.md`.
@@ -384,8 +458,8 @@ one.
 
 ## How fallback works
 
-For every `/v1/messages`, `/v1/responses` and `/v1/chat/completions`
-request the router:
+For every `/v1/messages`, `/v1/responses`, `/v1/chat/completions` and
+`/v1/systemone` request the router:
 
 1. Looks up the model config to get `[primary, fallback1, fallback2, ...]`.
 2. Filters providers that can't serve the requested model — see
@@ -495,6 +569,32 @@ event-by-event (`response.output_text.delta` → `content_block_delta`,
 | `model_rewrite` | `{}`      | Map of `incoming-model-name → upstream-model-name`    |
 | `use_proxy`     | `false`   |                                                      |
 
+### `systemone`
+
+A Jev / TypeSafe System One endpoint (`POST {api_base}/systemone`). It
+serves `/v1/systemone` only. On `/v1/messages` it returns a client-visible
+400 ("speaks the Jev System One API only") — the Messages chain has no
+protocol-skip path, so a `systemone` entry first in a Messages chain aborts
+that request instead of falling through to the next provider. On
+`/v1/responses` and `/v1/chat/completions` it is a normal protocol skip.
+No streaming, no conversion.
+
+| Field           | Default   | Notes                                                |
+|-----------------|-----------|------------------------------------------------------|
+| `name`          | (required)| Internal key                                         |
+| `api_key`       | (required)| Bearer token                                         |
+| `api_base`      | `https://api.typesafe.ai/v1` | Base URL including `/v1`, up to but not including `/systemone` |
+| `model_rewrite` | `{}`      | Map of `incoming-model-name → upstream-model-name`; non-empty = allow-list |
+| `use_proxy` / `user_agent` / `referer` / `headers` / `rate_limit` | — | Same meaning as on the other provider types |
+
+```yaml
+- name: typesafe
+  type: systemone
+  api_key: "${TYPESAFE_API_KEY}"
+  model_rewrite:
+    "judge": "jev-latest"
+```
+
 ### `gateway`
 
 One upstream account that exposes **both** an Anthropic-Messages endpoint
@@ -507,18 +607,26 @@ matching endpoint is absent:
 | `POST /v1/messages` | native passthrough        | the OpenAI side's converter     |
 | `POST /v1/responses`| not served by this block  | `openai:` side, else protocol skip |
 | `POST /v1/chat/completions` | not served by this block | `openai: { api: chat }`, else protocol skip |
+| `POST /v1/systemone` | not served by this block | `systemone:` side, else protocol skip |
 
-Because the provider name is what the router keys on, both endpoints
+The optional `systemone:` side is **strictly additive**: it does not satisfy
+the "at least one of `anthropic:` / `openai:`" requirement, because
+`/v1/messages` has no protocol-skip path and a systemone-only gateway would
+answer it with an internal 500. Use the standalone `type: systemone` for a
+one-endpoint backend. All three sides share one cooldown entry, one
+`rate_limit` window and one `model_rewrite` table.
+
+Because the provider name is what the router keys on, all three sides
 share a single cooldown entry, a single `rate_limit` window and a single
 `model_rewrite` table: a 429 from `/v1/messages` also skips
-`/v1/responses` for that gateway, which is the point — same account, same
-budget. The gateway never fails over between its own endpoints; fallback
-across providers is the chain's job.
+`/v1/responses` and `/v1/systemone` for that gateway, which is the point —
+same account, same budget. The gateway never fails over between its own
+endpoints; fallback across providers is the chain's job.
 
 ```yaml
 - name: deepseek_dual
   type: gateway
-  api_key: "${DEEPSEEK_API_KEY}"        # default for both endpoints
+  api_key: "${DEEPSEEK_API_KEY}"        # default for every endpoint
   anthropic:
     api_base: "https://api.deepseek.com/anthropic"
   openai:
@@ -531,9 +639,10 @@ across providers is the chain's job.
 | Field             | Default   | Notes                                                |
 |-------------------|-----------|------------------------------------------------------|
 | `name`            | (required)| Internal key                                         |
-| `api_key`         | (required unless every endpoint sets its own) | Default credential for both endpoints |
+| `api_key`         | (required unless every endpoint sets its own) | Default credential for every endpoint |
 | `anthropic`       | —         | Optional `{ api_base, api_key?, thinking_when_absent? }` |
 | `openai`          | —         | Optional `{ api_base, api_key?, api, reasoning_echo? }`; `api` is required and picks the wrapper |
+| `systemone`       | —         | Optional `{ api_base, api_key? }`; strictly additive (see above) |
 | `model_rewrite`   | `{}`      | Shared map of `incoming-model-name → upstream-model-name` |
 | `provider_routing`| —         | OpenRouter routing block; ignored with a warning on an `api: responses` endpoint |
 | `use_proxy`       | `false`   |                                                      |
