@@ -105,13 +105,13 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
     }
 }
 
-/// Whether a request path belongs to the client-facing OpenAI route.
+/// Whether a request path belongs to a client-facing OpenAI route.
 ///
-/// The Responses route renders OpenAI-shaped errors; every other route
-/// keeps the Anthropic shape. `/v1/responses` is the only OpenAI-named
-/// prefix the proxy serves.
+/// The OpenAI routes render OpenAI-shaped errors; every other route keeps
+/// the Anthropic shape. `/v1/responses` and `/v1/chat/completions` are the
+/// OpenAI-named prefixes the proxy serves.
 fn is_openai_route(path: &str) -> bool {
-    path.starts_with("/v1/responses")
+    path.starts_with("/v1/responses") || path.starts_with("/v1/chat/completions")
 }
 
 /// Per-process fixed-window counter of failed authentication attempts.
