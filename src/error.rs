@@ -121,6 +121,19 @@ pub enum ProxyError {
     #[error("provider does not support the OpenAI Responses protocol")]
     ResponsesProtocolUnsupported,
 
+    /// The provider does not implement the OpenAI Chat Completions
+    /// protocol (it speaks Anthropic Messages, or only the Responses
+    /// API). The provider trait's default `chat_complete`/`chat_stream`
+    /// return this so every provider that does not override them is
+    /// skipped automatically.
+    ///
+    /// This never reaches a client on its own: the router turns it into a
+    /// `LocalSkip` (protocol skip), moves to the next provider in the
+    /// chain, and records no cooldown — the provider is healthy, it just
+    /// speaks a different protocol.
+    #[error("provider does not support the OpenAI Chat Completions protocol")]
+    ChatProtocolUnsupported,
+
     /// The inbound request cannot be expressed in the target provider's
     /// protocol (e.g. an OpenAI Responses request carrying
     /// `previous_response_id` or an input item the Chat Completions
@@ -418,6 +431,19 @@ fn openai_error_kind(err: &ProxyError) -> (&'static str, serde_json::Value) {
         | ProxyError::Http(_) => ("api_error", serde_json::Value::Null),
         _ => ("server_error", serde_json::Value::Null),
     }
+}
+
+/// Build the OpenAI error envelope for a mid-stream failure frame.
+///
+/// Reuses the same kind/code classification and exposure rule as the HTTP
+/// renderer, so a synthetic `data: {"error":…}` chunk and an
+/// `OpenAiError` response describe the same failure the same way.
+pub(crate) fn openai_stream_error_envelope(
+    err: &ProxyError,
+    expose: bool,
+) -> serde_json::Value {
+    let (kind, code) = openai_error_kind(err);
+    openai_error_envelope(&err.client_message(expose), kind, code.as_str())
 }
 
 impl IntoResponse for OpenAiError {

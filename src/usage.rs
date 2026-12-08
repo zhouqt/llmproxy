@@ -289,6 +289,50 @@ impl StreamUsage {
         }
     }
 
+    /// Lift from a Chat Completions `usage` block (a non-streaming body's
+    /// `usage` object). Chat spells the counters `prompt_tokens` /
+    /// `completion_tokens`; the cache and reasoning counts live inside
+    /// `*_tokens_details` and are optional on the wire. A missing or
+    /// non-object `usage` yields an empty `StreamUsage` (all `None`).
+    pub fn from_chat_usage_value(usage: &Value) -> Self {
+        fn count(v: Option<&Value>) -> Option<u32> {
+            let v = v?;
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        }
+        let input = count(usage.get("prompt_tokens"));
+        let output = count(usage.get("completion_tokens"));
+        // Some backends report only `total_tokens`. There is no reliable
+        // split, but keeping the total as the input figure preserves the
+        // row's total (compute_total_tokens = input + output) instead of
+        // reporting 0. Only when neither per-direction count exists.
+        if input.is_none() && output.is_none() {
+            if let Some(total) = count(usage.get("total_tokens")) {
+                return Self {
+                    input_tokens: Some(total),
+                    ..Default::default()
+                };
+            }
+        }
+        Self {
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: count(
+                usage
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens")),
+            ),
+            thinking_tokens: count(
+                usage
+                    .get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens")),
+            ),
+            server_tool_use: None,
+        }
+    }
+
     /// Merge `message_start` + `message_delta` payloads into a single
     /// `StreamUsage`. The merge rule:
     ///
@@ -1437,6 +1481,122 @@ impl ResponsesUsageScanner {
             Some(max) => max.saturating_add(1),
             None => 0,
         }
+    }
+}
+
+/// Bounded SSE scanner for Chat Completions byte streams.
+///
+/// Same framing discipline as the other scanners (shared [`SseFramer`]),
+/// different vocabulary: Chat streams carry no terminal event — they end
+/// with `data: [DONE]` — and the token counts arrive only when the client
+/// (or the proxy, for a passthrough stream) asked for
+/// `stream_options.include_usage`. That final chunk has `choices: []` and
+/// a real `usage`; every other chunk carries `usage: null`.
+///
+/// Fail-soft by construction: every peek field defaults, so a payload that
+/// is not a Chat chunk simply lifts nothing. A scanner must never break a
+/// healthy stream.
+#[derive(Debug, Default)]
+pub struct ChatUsageScanner {
+    framer: SseFramer,
+    state: ChatScannerState,
+}
+
+#[derive(Debug, Default)]
+struct ChatScannerState {
+    /// Last non-null `usage` object observed, kept as a raw `Value` so the
+    /// tolerant [`StreamUsage::from_chat_usage_value`] lift applies to
+    /// streams exactly as it does to JSON bodies (string counts, a
+    /// total-only block, missing details).
+    usage: Option<Value>,
+    /// Set on an in-band `error` payload: a 200 stream that carries a
+    /// failure chunk must still record the row as errored.
+    error_seen: bool,
+    /// `data: [DONE]` observed, or an error payload forwarded. A transport
+    /// error after either must not make the server synthesize a second
+    /// terminal signal.
+    terminal_seen: bool,
+}
+
+/// Lenient peek at one Chat SSE data payload. `usage` is `null` on every
+/// chunk when `include_usage` is on, so only a non-null object is a figure;
+/// `type` and `error` identify in-band failures.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ChatPeek {
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+impl ChatUsageScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed the next chunk of Chat SSE bytes.
+    pub fn observe(&mut self, bytes: &Bytes) {
+        let state = &mut self.state;
+        self.framer
+            .observe(bytes, |event| Self::process_event(state, event));
+    }
+
+    fn process_event(state: &mut ChatScannerState, event: &[u8]) {
+        let (event_name, Some(joined)) = parse_sse_event(event) else {
+            return;
+        };
+        if joined.as_slice() == b"[DONE]" {
+            state.terminal_seen = true;
+            return;
+        }
+        // The `event:` name is an identity signal in its own right: some
+        // gateways send `event: error` with a payload that carries no
+        // `error` key (or no JSON at all).
+        if matches!(event_name.as_str(), "error" | "response.failed") {
+            state.error_seen = true;
+            state.terminal_seen = true;
+        }
+        let Ok(peek) = serde_json::from_slice::<ChatPeek>(&joined) else {
+            // Fail-soft: a payload we cannot parse is not a reason to fail
+            // the stream, and there is nothing to lift from it.
+            tracing::debug!("chat scanner: unparseable event payload; ignoring");
+            return;
+        };
+        let type_error = matches!(
+            peek.event_type.as_deref(),
+            Some("error" | "response.failed")
+        );
+        if type_error || peek.error.as_ref().is_some_and(|e| !e.is_null()) {
+            state.error_seen = true;
+            state.terminal_seen = true;
+        }
+        if let Some(u) = peek.usage {
+            state.usage = Some(u);
+        }
+    }
+
+    /// Produce the final `StreamUsage`. No usage chunk observed (the client
+    /// opted out, or the stream was interrupted before the final chunk)
+    /// leaves a default, so the pre-dispatch estimate stays charged.
+    pub fn finalize(self) -> StreamUsage {
+        match self.state.usage.as_ref() {
+            Some(u) => StreamUsage::from_chat_usage_value(u),
+            None => StreamUsage::default(),
+        }
+    }
+
+    /// Whether an in-band failure payload was observed.
+    pub(crate) fn saw_error(&self) -> bool {
+        self.state.error_seen
+    }
+
+    /// Whether a terminal signal (`[DONE]` or an error payload) was already
+    /// forwarded to the client.
+    pub(crate) fn saw_terminal(&self) -> bool {
+        self.state.terminal_seen
     }
 }
 
@@ -3060,5 +3220,153 @@ mod tests {
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":6,\"total_tokens\":11,\"future_field\":true}},\"unknown_top\":1}\n\n",
         ));
         assert_eq!(s.finalize().output_tokens, Some(6));
+    }
+
+    // ---- ChatUsageScanner ----
+
+    fn cscanner() -> ChatUsageScanner {
+        ChatUsageScanner::new()
+    }
+
+    #[test]
+    fn chat_scanner_lifts_usage_from_the_include_usage_chunk() {
+        let mut s = cscanner();
+        // Every chunk carries `usage: null` when include_usage is on.
+        s.observe(&Bytes::from_static(
+            b"data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
+        ));
+        s.observe(&Bytes::from_static(
+            b"data: {\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens_details\":{\"reasoning_tokens\":6}}}\n\n",
+        ));
+        s.observe(&Bytes::from_static(b"data: [DONE]\n\n"));
+
+        assert!(s.saw_terminal());
+        assert!(!s.saw_error());
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(10));
+        assert_eq!(u.output_tokens, Some(20));
+        assert_eq!(u.cache_read_input_tokens, Some(4));
+        assert_eq!(u.thinking_tokens, Some(6));
+        assert_eq!(u.cache_creation_input_tokens, None);
+    }
+
+    #[test]
+    fn chat_scanner_without_usage_chunk_leaves_default() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        ));
+        s.observe(&Bytes::from_static(b"data: [DONE]\n\n"));
+        assert!(s.saw_terminal());
+        assert_eq!(s.finalize(), StreamUsage::default());
+    }
+
+    #[test]
+    fn chat_scanner_flags_an_in_band_error_payload_as_terminal() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(
+            b"data: {\"error\":{\"message\":\"upstream down\",\"type\":\"server_error\"}}\n\n",
+        ));
+        assert!(s.saw_error());
+        assert!(s.saw_terminal());
+        assert_eq!(s.finalize(), StreamUsage::default());
+    }
+
+    #[test]
+    fn chat_scanner_flags_an_event_error_frame_without_an_error_key() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(
+            b"event: error\ndata: {\"message\":\"generation failed\",\"code\":401}\n\n",
+        ));
+        assert!(s.saw_error());
+        assert!(s.saw_terminal());
+    }
+
+    #[test]
+    fn chat_scanner_flags_a_typed_error_payload() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(
+            b"data: {\"type\":\"error\",\"message\":\"generation failed\"}\n\n",
+        ));
+        assert!(s.saw_error());
+        assert!(s.saw_terminal());
+    }
+
+    #[test]
+    fn chat_scanner_tolerates_string_token_counts() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":\"5\",\"completion_tokens\":7}}\n\n",
+        ));
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(5));
+        assert_eq!(u.output_tokens, Some(7));
+    }
+
+    #[test]
+    fn chat_usage_value_falls_back_to_total_tokens() {
+        let u = StreamUsage::from_chat_usage_value(&serde_json::json!({
+            "total_tokens": 120
+        }));
+        assert_eq!(u.input_tokens, Some(120));
+        assert_eq!(u.output_tokens, None);
+        assert_eq!(u, StreamUsage::from_chat_usage_value(&serde_json::json!({
+            "total_tokens": "120"
+        })));
+    }
+
+    #[test]
+    fn chat_scanner_ignores_malformed_json_without_breaking_the_scan() {
+        let mut s = cscanner();
+        s.observe(&Bytes::from_static(b"data: {not json\n\n"));
+        s.observe(&Bytes::from_static(
+            b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        ));
+        assert!(!s.saw_error());
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(1));
+        assert_eq!(u.output_tokens, Some(2));
+    }
+
+    #[test]
+    fn chat_scanner_handles_one_byte_fragmentation() {
+        let body: &[u8] = b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n";
+        let mut s = cscanner();
+        for b in body {
+            s.observe(&Bytes::copy_from_slice(&[*b]));
+        }
+        assert!(s.saw_terminal());
+        let u = s.finalize();
+        assert_eq!(u.input_tokens, Some(7));
+        assert_eq!(u.output_tokens, Some(8));
+    }
+
+    #[test]
+    fn chat_usage_value_maps_prompt_completion_and_details() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        });
+        let u = StreamUsage::from_chat_usage_value(&usage);
+        assert_eq!(u.input_tokens, Some(5));
+        assert_eq!(u.output_tokens, Some(6));
+        assert_eq!(u.cache_read_input_tokens, Some(2));
+        assert_eq!(u.thinking_tokens, Some(3));
+    }
+
+    #[test]
+    fn chat_usage_value_tolerates_missing_fields_and_strings() {
+        let u = StreamUsage::from_chat_usage_value(&serde_json::json!({
+            "prompt_tokens": "5",
+            "completion_tokens": 6
+        }));
+        assert_eq!(u.input_tokens, Some(5));
+        assert_eq!(u.output_tokens, Some(6));
+        assert_eq!(u.cache_read_input_tokens, None);
+
+        let empty = StreamUsage::from_chat_usage_value(&serde_json::json!(null));
+        assert_eq!(empty, StreamUsage::default());
     }
 }

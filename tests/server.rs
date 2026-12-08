@@ -16,7 +16,7 @@ use llmproxy::anthropic::MessagesRequest;
 use llmproxy::config::{Config, ModelConfig, ProviderConfig, ServerConfig};
 use llmproxy::cooldown::CooldownCache;
 use llmproxy::error::{ProxyError, Result};
-use llmproxy::providers::{Provider, ProviderOutput, SharedProvider};
+use llmproxy::providers::{ChatOutput, Provider, ProviderOutput, SharedProvider};
 use llmproxy::router::Router;
 use llmproxy::state::AppState;
 use llmproxy::tracing_capture::TracingCapture;
@@ -5291,4 +5291,626 @@ async fn gateway_serves_both_routes_through_their_native_endpoints() {
     assert!(recs
         .iter()
         .all(|r| r["provider"] == "primary" && r["outcome"] == "success"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// `/v1/chat/completions` — the client-facing OpenAI Chat Completions route.
+//
+// `TestProvider` keeps the trait's default `chat_*` implementations (a
+// protocol skip), so every pre-existing test still exercises the Messages
+// route untouched. These tests use a dedicated provider that speaks Chat.
+// ─────────────────────────────────────────────────────────────────────────
+
+enum ChatBehavior {
+    Json(Value),
+    /// One canned SSE body, forwarded verbatim.
+    Stream(&'static str),
+    /// Emits the canned SSE body, then fails the transport — the case the
+    /// synthesized error chunk exists for.
+    StreamThenItemError(&'static str),
+    Error(u16),
+    /// The provider does not speak Chat: a protocol skip.
+    ProtocolSkip,
+}
+
+struct ChatProvider {
+    name: String,
+    behavior: ChatBehavior,
+}
+
+#[async_trait]
+impl Provider for ChatProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn complete(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/chat/completions route must never call complete()")
+    }
+
+    async fn stream(
+        &self,
+        _req: &MessagesRequest,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ProviderOutput> {
+        panic!("the /v1/chat/completions route must never call stream()")
+    }
+
+    async fn chat_complete(
+        &self,
+        _req: &llmproxy::chat::ChatInbound<'_>,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        match &self.behavior {
+            ChatBehavior::Json(value) => Ok(ChatOutput::Json(value.clone())),
+            ChatBehavior::Stream(_) | ChatBehavior::StreamThenItemError(_) => Ok(ChatOutput::Stream(
+                Box::new(stream::empty()),
+            )),
+            ChatBehavior::Error(status) => Err(ProxyError::Upstream {
+                status: *status,
+                body: "chat upstream failed".to_string(),
+            }),
+            ChatBehavior::ProtocolSkip => Err(ProxyError::ChatProtocolUnsupported),
+        }
+    }
+
+    async fn chat_stream(
+        &self,
+        _req: &llmproxy::chat::ChatInbound<'_>,
+        _model_rewrite: &HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        match &self.behavior {
+            ChatBehavior::Json(value) => Ok(ChatOutput::Json(value.clone())),
+            ChatBehavior::Stream(body) => Ok(ChatOutput::Stream(Box::new(stream::iter([Ok(
+                Bytes::from_static(body.as_bytes()),
+            )])))),
+            ChatBehavior::StreamThenItemError(body) => {
+                Ok(ChatOutput::Stream(Box::new(stream::iter([
+                    Ok(Bytes::from_static(body.as_bytes())),
+                    Err(ProxyError::Internal("stream item failed".to_string())),
+                ]))))
+            }
+            ChatBehavior::Error(status) => Err(ProxyError::Upstream {
+                status: *status,
+                body: "chat upstream failed".to_string(),
+            }),
+            ChatBehavior::ProtocolSkip => Err(ProxyError::ChatProtocolUnsupported),
+        }
+    }
+}
+
+fn chat_provider(name: &str, behavior: ChatBehavior) -> SharedProvider {
+    Arc::new(ChatProvider {
+        name: name.to_string(),
+        behavior,
+    })
+}
+
+fn chat_request(stream: bool) -> Value {
+    json!({
+        "model": "claude-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream
+    })
+}
+
+fn chat_json_body() -> Value {
+    json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "upstream-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "hi"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+        // An unmodelled upstream field: the response must be forwarded
+        // verbatim, not re-serialized through our types.
+        "vendor_response_field": {"keep": true}
+    })
+}
+
+const CHAT_SSE: &str = "\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n\n\
+data: [DONE]\n\n";
+
+#[tokio::test]
+async fn chat_route_echoes_the_client_model_and_records_usage() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Json(chat_json_body())),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-llmproxy-failed-providers").is_none());
+    let body = body_json(resp).await;
+    // Model echo: the client sees the name it asked for.
+    assert_eq!(body["model"], "claude-test");
+    // Everything else is the upstream's own JSON, untouched.
+    assert_eq!(body["id"], "chatcmpl-1");
+    assert_eq!(body["choices"][0]["message"]["content"], "hi");
+    assert_eq!(body["vendor_response_field"]["keep"], true);
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["model"], "claude-test");
+    assert_eq!(recs[0]["provider"], "primary");
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["stream"], false);
+    assert_eq!(recs[0]["total_tokens"], 12);
+    assert_eq!(recs[0]["input_tokens"], 5);
+    assert_eq!(recs[0]["output_tokens"], 7);
+}
+
+#[tokio::test]
+async fn chat_route_forwards_the_sse_bytes_and_lifts_usage() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Stream(CHAT_SSE)),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/event-stream; charset=utf-8"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], CHAT_SSE.as_bytes(), "SSE bytes are verbatim");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1, "the [DONE] marker closes the row");
+    assert_eq!(recs[0]["stream"], true);
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["total_tokens"], 12);
+}
+
+#[tokio::test]
+async fn chat_route_unknown_model_uses_the_openai_envelope_and_records_a_row() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Json(chat_json_body())),
+        None,
+        usage,
+    );
+
+    let mut body = chat_request(false);
+    body["model"] = json!("no-such-model");
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no-such-model"),
+        "got {body}"
+    );
+    assert!(body.get("type").is_none(), "not the Anthropic envelope");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["model"], "no-such-model");
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn chat_route_renders_request_validation_in_the_openai_envelope() {
+    let app = build_app(
+        None,
+        chat_provider("primary", ChatBehavior::Json(chat_json_body())),
+        None,
+    );
+
+    // Missing `messages` is caught by the inbound view, not the upstream.
+    let body = json!({"model": "claude-test"});
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body.get("type").is_none(), "not the Anthropic envelope");
+}
+
+#[tokio::test]
+async fn chat_route_rejects_an_oversize_body_with_the_openai_envelope() {
+    let (app, _cooldown) = build_app_full_with_limit(
+        None,
+        chat_provider("primary", ChatBehavior::Json(chat_json_body())),
+        None,
+        UsageStats::new(0),
+        true,
+        64,
+    );
+    let big = json!({
+        "model": "claude-test",
+        "messages": [{"role": "user", "content": "x".repeat(4096)}],
+    });
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(big),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "request_too_large");
+}
+
+#[tokio::test]
+async fn chat_route_hides_upstream_wording_when_details_are_hidden() {
+    let (app, _cooldown) = build_app_full(
+        None,
+        chat_provider("primary", ChatBehavior::Error(500)),
+        None,
+        UsageStats::new(8),
+        false,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(resp.headers().get("x-llmproxy-failed-providers").is_none());
+    let body = body_json(resp).await;
+    assert!(
+        !body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("chat upstream failed"),
+        "upstream wording must not reach the client: {body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_route_falls_back_and_reports_the_failed_provider_in_the_header() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Error(500)),
+        Some(chat_provider(
+            "backup",
+            ChatBehavior::Json(chat_json_body()),
+        )),
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-llmproxy-failed-providers")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "primary:500"
+    );
+    let body = body_json(resp).await;
+    assert_eq!(body["model"], "claude-test");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs[0]["provider"], "backup");
+    assert_eq!(recs[0]["failed_providers"][0], "primary:500");
+}
+
+#[tokio::test]
+async fn chat_route_synthesizes_an_error_chunk_before_done() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider(
+            "primary",
+            ChatBehavior::StreamThenItemError(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            ),
+        ),
+        None,
+        usage,
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("\"content\":\"hi\""), "{body}");
+    assert!(body.contains("\"error\""), "a synthetic error chunk is required: {body}");
+    assert!(
+        !body.contains("[DONE]"),
+        "an errored stream must not be terminated as success: {body}"
+    );
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn chat_route_does_not_synthesize_an_error_after_done() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::StreamThenItemError(CHAT_SSE)),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("[DONE]"), "{body}");
+    assert!(
+        !body.contains("\"error\""),
+        "no second terminal signal after [DONE]: {body}"
+    );
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["total_tokens"], 12);
+}
+
+#[tokio::test]
+async fn chat_route_flags_json_for_a_streaming_request() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Json(chat_json_body())),
+        None,
+        usage.clone(),
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "server_error");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn chat_route_flags_a_stream_for_a_non_streaming_request() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::Stream(CHAT_SSE)),
+        None,
+        usage.clone(),
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_json(resp).await;
+    assert_eq!(body["error"]["type"], "server_error");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn chat_route_records_a_row_without_token_counts_when_usage_is_absent() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider(
+            "primary",
+            ChatBehavior::Json(json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "upstream-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hi"},
+                    "finish_reason": "stop"
+                }]
+            })),
+        ),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "success");
+    assert_eq!(recs[0]["total_tokens"], 0);
+}
+
+#[tokio::test]
+async fn chat_route_marks_an_in_band_error_chunk_as_errored() {
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider(
+            "primary",
+            ChatBehavior::Stream(
+                "data: {\"error\":{\"message\":\"upstream down\",\"type\":\"server_error\"}}\n\n",
+            ),
+        ),
+        None,
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("upstream down"), "bytes are verbatim: {body}");
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "errored");
+}
+
+#[tokio::test]
+async fn chat_stream_omits_local_skips_from_the_failed_providers_header() {
+    // The header names backends that actually failed. A protocol skip never
+    // received the request and stays out of it (same rule as the
+    // non-streaming path), while the UsageRecord keeps the full history.
+    let usage = UsageStats::new(8);
+    let app = build_app_with_usage(
+        None,
+        chat_provider("primary", ChatBehavior::ProtocolSkip),
+        Some(chat_provider("backup", ChatBehavior::Stream(CHAT_SSE))),
+        usage,
+    );
+    let resp = app
+        .clone()
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/chat/completions",
+            Some(chat_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("x-llmproxy-failed-providers").is_none(),
+        "a provider that was never dispatched must not appear in the header"
+    );
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(body, CHAT_SSE);
+
+    let recs = usage_records(&app).await;
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["provider"], "backup");
+    assert_eq!(recs[0]["failed_providers"][0], "primary:protocol_skip");
 }

@@ -1550,6 +1550,22 @@ impl CopilotProvider {
         strip_high_risk_fields_responses_raw(&mut body);
         body
     }
+
+    /// Clone the client's raw Chat Completions body and apply the
+    /// protocol-layer patches plus Copilot's own outbound fix (the PR-9
+    /// high-risk strip, raw form — the body is not re-serialized through
+    /// the typed request, so unmodelled client fields survive).
+    fn chat_passthrough_body(
+        &self,
+        raw: &Value,
+        model_rewrite: &HashMap<String, String>,
+        stream: bool,
+    ) -> Value {
+        let merged = self.merged_rewrite(model_rewrite);
+        let mut body = crate::providers::chat_passthrough_body(raw, &merged, stream);
+        strip_high_risk_fields_chat_raw(&mut body);
+        body
+    }
 }
 
 /// Detect a 200 response that is really an OpenAI error envelope (Copilot
@@ -1636,6 +1652,26 @@ fn endpoint_rejection(err: &ProxyError) -> Option<CopilotEndpoint> {
     }
 }
 
+/// A non-success reply from the Chat endpoint.
+///
+/// Copilot's "this model is not accessible via `/chat/completions`"
+/// 400/404 is a per-model protocol mismatch, not an upstream outage: the
+/// `/v1/chat/completions` route asked for Chat and the model does not speak
+/// it. Routing it as `Upstream` would let `is_model_unsupported` cool the
+/// whole provider name — which also benches `/v1/messages` and
+/// `/v1/responses` for 60 s — so it becomes a `RequestNotConvertible`
+/// local skip instead (no cooldown, no retry budget). Any other failure
+/// keeps its `Upstream` shape.
+fn chat_upstream_error(status: u16, body: String) -> ProxyError {
+    let err = ProxyError::Upstream { status, body };
+    match endpoint_rejection(&err) {
+        Some(CopilotEndpoint::ChatCompletions) => ProxyError::RequestNotConvertible {
+            detail: "this model is not served via the /chat/completions endpoint".to_string(),
+        },
+        _ => err,
+    }
+}
+
 /// Combine the configured provider-level rewrite table with the
 /// runtime per-call map. Runtime entries override configured ones
 /// when keys collide (mirrors `OpenAiCompatProvider`).
@@ -1661,6 +1697,29 @@ fn strip_high_risk_fields_chat(req: &mut crate::openai::ChatRequest) {
     req.metadata = None;
     req.safety_identifier = None;
     req.verbosity = None;
+}
+
+/// PR-9, raw form: the same strip as
+/// [`strip_high_risk_fields_chat`] on a `serde_json::Value`, for the Chat
+/// passthrough path where the client's body is never round-tripped through
+/// the typed request (D13 — the passthrough must still apply the
+/// provider's outbound fixes).
+fn strip_high_risk_fields_chat_raw(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "service_tier",
+        "prediction",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "metadata",
+        "safety_identifier",
+        "verbosity",
+    ] {
+        obj.remove(key);
+    }
 }
 
 /// PR-9: strip high-risk fields from a Responses request before sending
@@ -1872,11 +1931,80 @@ impl Provider for CopilotProvider {
         // models — on the streaming call it must become an upstream
         // error, not an empty "successful" stream.
         let resp = crate::providers::reject_json_stream(resp).await?;
-        let stream = crate::providers::ResponsesPassthroughScrub::new(
+        let stream = crate::providers::PassthroughErrorScrub::new(
             resp.bytes_stream(),
             self.expose_upstream_details,
         );
         Ok(crate::providers::ResponsesOutput::Stream(Box::new(stream)))
+    }
+
+    /// Passthrough of a client-facing Chat Completions request to
+    /// Copilot's own `/chat/completions` endpoint.
+    ///
+    /// Deliberately **never** consults `endpoint_for_model`: the client
+    /// speaks the Chat protocol, so the only correct upstream is
+    /// `/chat/completions`, whatever the model's catalog advertisement
+    /// says. Endpoint negotiation stays a Messages-path behaviour; a
+    /// responses-only model surfaces its 400 and the client should use
+    /// `/v1/responses`.
+    ///
+    /// The provider's outbound fixes are kept: the PR-9 strip is applied
+    /// to the raw body, and the token / 401-refresh mechanism comes for
+    /// free through [`Self::send_with_token`].
+    async fn chat_complete(
+        &self,
+        req: &crate::chat::ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ChatOutput> {
+        let body = self.chat_passthrough_body(req.raw, model_rewrite, false);
+        let resp = self.send_with_token(&self.chat_url(), &body).await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(chat_upstream_error(status.as_u16(), text));
+        }
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    provider = %self.name,
+                    error = %e,
+                    "copilot Chat response failed to parse; treating it as a gateway failure"
+                );
+                return Err(ProxyError::Upstream { status: 502, body: text });
+            }
+        };
+        // A real completion wins over an informational error object beside
+        // it; only a body with no `choices` can be an error envelope /
+        // contract violation (Copilot answers unknown models this way).
+        if value.get("choices").and_then(Value::as_array).is_some() {
+            return Ok(crate::providers::ChatOutput::Json(value));
+        }
+        if crate::openai::looks_like_error_envelope(&value) {
+            return Err(ProxyError::Upstream { status: 400, body: text });
+        }
+        Err(ProxyError::Upstream { status: 502, body: text })
+    }
+
+    /// Streaming twin of the passthrough above.
+    async fn chat_stream(
+        &self,
+        req: &crate::chat::ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<crate::providers::ChatOutput> {
+        let body = self.chat_passthrough_body(req.raw, model_rewrite, true);
+        let resp = self.send_with_token(&self.chat_url(), &body).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await?;
+            return Err(chat_upstream_error(status.as_u16(), text));
+        }
+        let resp = crate::providers::reject_json_stream(resp).await?;
+        let stream = crate::providers::PassthroughErrorScrub::new(
+            resp.bytes_stream(),
+            self.expose_upstream_details,
+        );
+        Ok(crate::providers::ChatOutput::Stream(Box::new(stream)))
     }
 }
 
@@ -6366,5 +6494,191 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             body.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(String::from_utf8(body).unwrap(), sse);
+    }
+
+    // ── Client-facing Chat Completions passthrough ────────────────────
+
+    const CHAT_SSE: &str = "\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n\
+data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n\
+data: [DONE]\n\n";
+
+    fn chat_raw() -> Value {
+        json!({
+            "model": "client-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "service_tier": "priority",
+            "logprobs": true,
+            "metadata": {"a": "b"},
+            "vendor_extension": {"keep": true}
+        })
+    }
+
+    #[tokio::test]
+    async fn chat_complete_uses_only_the_chat_endpoint_and_strips_high_risk_fields() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = captured.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &wiremock::Request| {
+                *sink.lock().unwrap() = serde_json::from_slice(&req.body).ok();
+                ResponseTemplate::new(200).set_body_json(completion_response("ok"))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        // A responses-only catalog entry must not redirect this route.
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let (_dir, mut provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        provider
+            .model_rewrite
+            .insert("client-model".to_string(), "upstream-model".to_string());
+
+        let raw = chat_raw();
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_complete(&req, &HashMap::new()).await.unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("body captured");
+        assert_eq!(sent["model"], "upstream-model");
+        assert_eq!(sent["stream"], false);
+        for key in ["service_tier", "logprobs", "metadata"] {
+            assert!(sent.get(key).is_none(), "PR-9 strip must remove {key}: {sent}");
+        }
+        assert_eq!(
+            sent["vendor_extension"]["keep"],
+            json!(true),
+            "unmodelled client fields must survive"
+        );
+
+        expect_variant!(out, crate::providers::ChatOutput::Json(v) => {
+            assert_eq!(v["choices"][0]["message"]["content"], "ok");
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_complete_normalizes_a_200_error_envelope() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(error_body("no such model")))
+            .mount(&server)
+            .await;
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        let raw = chat_raw();
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let err = provider
+            .chat_complete(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("the envelope must surface as an upstream failure");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_stream_uses_only_the_chat_endpoint_and_forwards_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(CHAT_SSE.as_bytes(), "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        let raw = chat_raw();
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_stream(&req, &HashMap::new()).await.unwrap();
+
+        let crate::providers::ChatOutput::Stream(mut stream) = out else {
+            panic!("expected a stream");
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(String::from_utf8(body).unwrap(), CHAT_SSE);
+    }
+
+    #[tokio::test]
+    async fn chat_complete_maps_a_chat_endpoint_rejection_to_a_skip() {
+        // A responses-only model rejects `/chat/completions`. That is a
+        // per-model protocol mismatch: the router must skip the provider,
+        // not cool its single name (which also serves /v1/messages and
+        // /v1/responses) down for 60 s.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {
+                    "message": "The requested model is not accessible via the /chat/completions endpoint"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        let raw = chat_raw();
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let err = provider
+            .chat_complete(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("the endpoint rejection surfaces");
+        expect_variant!(err, ProxyError::RequestNotConvertible { detail } => {
+            assert!(detail.contains("/chat/completions"), "{detail}");
+        });
+    }
+
+    #[tokio::test]
+    async fn chat_stream_200_json_is_normalized_to_an_upstream_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(error_body("rate limited")))
+            .mount(&server)
+            .await;
+        let (_dir, provider) = test_provider(
+            Some(&server),
+            Some(stored_tokens("github-token", "copilot-token", 600)),
+        );
+        let raw = chat_raw();
+        let req = crate::chat::ChatInbound::from_raw(&raw, None).unwrap();
+        let err = provider
+            .chat_stream(&req, &HashMap::new())
+            .await
+            .err()
+            .expect("a 200 JSON body is not a stream");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
     }
 }

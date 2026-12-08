@@ -1,6 +1,6 @@
-//! Axum server: routes for /v1/messages, /v1/responses, /v1/models, /health,
-//! /v1/messages/count_tokens, and /admin/copilot/auth (Copilot OAuth bootstrap
-//! trigger).
+//! Axum server: routes for /v1/messages, /v1/responses,
+//! /v1/chat/completions, /v1/models, /health, /v1/messages/count_tokens,
+//! and /admin/copilot/auth (Copilot OAuth bootstrap trigger).
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -18,17 +18,18 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::anthropic::{MessagesRequest, MessagesResponse};
+use crate::chat::ChatInbound;
 use crate::error::{OpenAiError, ProxyError, Result};
 use crate::extractor::{AppJson, AppMessages, AppQuery, InboundBodyLimit, OpenAiJson};
-use crate::providers::{ProviderOutput, ResponsesOutput};
+use crate::providers::{ChatOutput, ProviderOutput, ResponsesOutput};
 use crate::rate_limit::RateTicket;
 use crate::responses::{ResponsesRequest, ResponsesResponse};
 use crate::state::AppState;
 use crate::timestamp::Timestamp;
 use crate::tokenize::estimate_request_tokens;
 use crate::usage::{
-    Outcome, ResponsesUsageScanner, StreamUsage, UsageRecord, UsageScanner, UsageStats, DEFAULT_LIMIT,
-    MAX_LIMIT,
+    ChatUsageScanner, Outcome, ResponsesUsageScanner, StreamUsage, UsageRecord, UsageScanner,
+    UsageStats, DEFAULT_LIMIT, MAX_LIMIT,
 };
 
 pub fn build_router(state: AppState) -> AxumRouter {
@@ -47,6 +48,10 @@ pub fn build_router(state: AppState) -> AxumRouter {
         // inherits the body limit, the `InboundBodyLimit` extension and
         // the shared bearer-token auth — all three are protocol-neutral.
         .route("/v1/responses", post(responses_handler))
+        // The client-facing OpenAI Chat Completions route shares the same
+        // protocol-neutral layers (body limit, InboundBodyLimit extension,
+        // bearer auth) by living in this sub-router.
+        .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/models", get(list_models_handler))
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
@@ -591,6 +596,200 @@ async fn responses_inner(
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 
+/// The client-facing OpenAI Chat Completions route
+/// (`POST /v1/chat/completions`).
+///
+/// Same split as [`responses_handler`]: the inner handler works with
+/// [`ProxyError`], and this wrapper renders every failure in the OpenAI
+/// envelope (`OpenAiError`), which also owns the
+/// `expose_upstream_details` sanitization for this route.
+async fn chat_completions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OpenAiJson(raw): OpenAiJson<serde_json::Value>,
+) -> std::result::Result<Response, OpenAiError> {
+    let client_session = crate::extractor::client_session_of(&headers);
+    chat_completions_inner(&state, raw, client_session)
+        .await
+        .map_err(|e| OpenAiError::new(e, state.expose_upstream_details))
+}
+
+/// Serve one `/v1/chat/completions` request.
+///
+/// The route is a **passthrough**: the client's raw JSON travels to a
+/// provider that speaks the protocol, and the response body returned to
+/// the client is the upstream's own JSON with only `model` patched back to
+/// the client-facing name. The typed [`ChatInbound`] view exists for
+/// routing, not for reshaping.
+async fn chat_completions_inner(
+    state: &AppState,
+    raw: serde_json::Value,
+    client_session: Option<String>,
+) -> Result<Response> {
+    let start = StartedAt::now();
+    let req = ChatInbound::from_raw(&raw, client_session)?;
+
+    let model_cfg = match state.router.find_model(req.model) {
+        Some(c) => c.clone(),
+        None => {
+            tracing::info!(
+                model = %req.model,
+                provider = "unknown",
+                stream = req.stream,
+                "request started"
+            );
+            record_errored(
+                &state.usage,
+                &start,
+                "<router>",
+                req.model,
+                &[],
+                req.stream,
+                false,
+                format!("unknown model: {}", req.model),
+            );
+            return Err(ProxyError::BadRequest(format!(
+                "unknown model: {}",
+                req.model
+            )));
+        }
+    };
+
+    tracing::info!(
+        model = %req.model,
+        provider = %model_cfg.primary,
+        stream = req.stream,
+        "request started"
+    );
+
+    if req.stream {
+        let (provider, output, attempts, ticket) = match state
+            .router
+            .chat_stream(&model_cfg, &req)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                let failed = extract_failed_providers(&e);
+                let is_all_providers_failed = matches!(
+                    e,
+                    ProxyError::AllProvidersFailed { .. }
+                        | ProxyError::AllProvidersCoolingDown { .. }
+                        | ProxyError::RouterBadRequest { .. }
+                );
+                emit_all_providers_failed_warn(&e, req.model, true);
+                record_errored(
+                    &state.usage,
+                    &start,
+                    &extract_provider_label(&e),
+                    req.model,
+                    &failed,
+                    true,
+                    is_all_providers_failed,
+                    format!("router.chat_stream failed: {e}"),
+                );
+                return Err(e);
+            }
+        };
+        return chat_stream_response(
+            provider.name(),
+            req.model,
+            output,
+            attempts,
+            start,
+            state.usage.clone(),
+            state.expose_upstream_details,
+            ticket,
+        );
+    }
+
+    // The router already settled the rate-limit ticket for a JSON answer;
+    // dropping it here releases the concurrency slot.
+    let (output, attempts, served_by, _ticket) =
+        match state.router.chat_complete(&model_cfg, &req).await {
+            Ok(t) => t,
+            Err(e) => {
+                let failed = extract_failed_providers(&e);
+                let is_all_providers_failed = matches!(
+                    e,
+                    ProxyError::AllProvidersFailed { .. }
+                        | ProxyError::AllProvidersCoolingDown { .. }
+                        | ProxyError::RouterBadRequest { .. }
+                );
+                emit_all_providers_failed_warn(&e, req.model, false);
+                record_errored(
+                    &state.usage,
+                    &start,
+                    &extract_provider_label(&e),
+                    req.model,
+                    &failed,
+                    false,
+                    is_all_providers_failed,
+                    format!("router.chat_complete failed: {e}"),
+                );
+                return Err(e);
+            }
+        };
+    let provider_label = served_by.unwrap_or_else(|| model_cfg.primary.clone());
+    let failed_providers = filter_failed_providers_for(&attempts, &provider_label);
+
+    let mut value = match output {
+        ChatOutput::Json(v) => v,
+        ChatOutput::Stream(_) => {
+            record_errored(
+                &state.usage,
+                &start,
+                &provider_label,
+                req.model,
+                &failed_providers,
+                false,
+                false,
+                "non-streaming provider returned a stream".into(),
+            );
+            return Err(ProxyError::Internal(
+                "non-streaming provider returned a stream".into(),
+            ));
+        }
+    };
+    // Model echo, mirroring the Messages and Responses paths: the client
+    // asked for a client-facing name, the upstream answered with whatever
+    // its `model_rewrite` produced.
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(req.model.to_string()),
+        );
+    }
+
+    let usage = StreamUsage::from_chat_usage_value(&value["usage"]);
+    let has_usage = usage != StreamUsage::default();
+    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+    let elapsed_ms = start.elapsed_ms();
+    state.usage.record(UsageRecord {
+        started_at: start.started_at(),
+        ended_at: Timestamp::now(),
+        elapsed_ms,
+        provider: provider_label.clone(),
+        model: req.model.to_string(),
+        stream: false,
+        outcome: Outcome::Success,
+        usage: if has_usage { Some(usage) } else { None },
+        failed_providers: failed_providers.clone(),
+        total_tokens,
+    });
+    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
+
+    let mut headers = HeaderMap::new();
+    if state.expose_upstream_details && !attempts.is_empty() {
+        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
+            if let Ok(v) = s.parse() {
+                headers.insert("x-llmproxy-failed-providers", v);
+            }
+        }
+    }
+
+    Ok((StatusCode::OK, headers, Json(value)).into_response())
+}
 /// Pair a monotonic `Instant` (for elapsed math) with the
 /// wall-clock `Timestamp` captured at the same moment. Review
 /// #4 forbids deriving wall-clock from `Instant` (NTP corrections
@@ -1777,6 +1976,311 @@ fn format_responses_stream_error(
     });
     let mut buf = bytes::BytesMut::with_capacity(96 + err.to_string().len());
     buf.extend_from_slice(b"event: error\ndata: ");
+    buf.extend_from_slice(payload.to_string().as_bytes());
+    buf.extend_from_slice(b"\n\n");
+    buf.freeze()
+}
+
+/// Build the SSE response for a `/v1/chat/completions` stream.
+///
+/// The Chat twin of [`responses_stream_response`]: same header
+/// construction, same `x-llmproxy-failed-providers` view (full history
+/// minus the serving provider), same contract-violation guard when a
+/// provider returns JSON for a `stream: true` request.
+fn chat_stream_response(
+    provider_name: &str,
+    model: &str,
+    output: ChatOutput,
+    attempts: Vec<crate::router::RouteStep>,
+    start: StartedAt,
+    stats: UsageStats,
+    expose_upstream_details: bool,
+    ticket: Option<RateTicket>,
+) -> Result<Response> {
+    let failed_providers = filter_failed_providers_for(&attempts, provider_name);
+    let ChatOutput::Stream(stream) = output else {
+        if let Some(t) = ticket {
+            t.settle(crate::router::Router::extract_chat_usage_total(&output));
+        }
+        log_streaming_aborted(
+            model,
+            provider_name,
+            start.elapsed_ms(),
+            crate::router::AbortReason::ContractViolation,
+        );
+        tracing::error!(
+            provider = %provider_name,
+            model = %model,
+            elapsed_ms = start.elapsed_ms(),
+            "streaming request returned non-stream output"
+        );
+        record_errored(
+            &stats,
+            &start,
+            provider_name,
+            model,
+            &failed_providers,
+            true,
+            false,
+            "chat_stream_response: provider returned non-Stream output".to_string(),
+        );
+        return Err(ProxyError::Internal("expected stream output".into()));
+    };
+
+    let inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>> =
+        Box::into_pin(stream);
+
+    log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
+
+    let mut resp_headers = HeaderMap::new();
+    // Header policy: real upstream failures only. `failed_providers` above
+    // feeds the UsageRecord and keeps local skips; the client-facing header
+    // must not name a provider that never received the request (same rule
+    // as the non-streaming path).
+    if expose_upstream_details && !attempts.is_empty() {
+        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(provider_name)) {
+            if let Ok(v) = s.parse() {
+                resp_headers.insert("x-llmproxy-failed-providers", v);
+            }
+        }
+    }
+
+    let body = Body::from_stream(ChatMappedStream::new(
+        provider_name,
+        model,
+        inner,
+        start,
+        stats,
+        failed_providers,
+        expose_upstream_details,
+        ticket,
+    ));
+
+    let mut resp = Response::new(body);
+    let h = resp.headers_mut();
+    h.insert(
+        "content-type",
+        "text/event-stream; charset=utf-8".parse().unwrap(),
+    );
+    h.insert("cache-control", "no-cache".parse().unwrap());
+    h.insert("x-accel-buffering", "no".parse().unwrap());
+    h.extend(resp_headers);
+    Ok(resp)
+}
+
+/// The `/v1/chat/completions` twin of [`MappedStream`]: same lifecycle
+/// (usage row on clean EOF, errored row plus a synthetic `error` chunk on
+/// an upstream failure, nothing on client disconnect) with a
+/// [`ChatUsageScanner`] instead of the Anthropic one.
+///
+/// Chat has no terminal event besides `data: [DONE]`; a transport error
+/// before it is surfaced as one `data: {"error":{…}}` chunk (the shape the
+/// OpenAI SDKs raise on) and no `[DONE]` follows.
+struct ChatMappedStream {
+    provider: String,
+    model: String,
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+    done: bool,
+    start: StartedAt,
+    stats: UsageStats,
+    failed_providers: Vec<String>,
+    /// `Some` while the stream is being driven; taken by
+    /// `finalize_and_record` (which also runs as soon as `[DONE]` is
+    /// forwarded, so an upstream that keeps the socket open cannot cost the
+    /// row).
+    scanner: Option<ChatUsageScanner>,
+    /// A terminal signal (`[DONE]` or an in-band error payload) has been
+    /// forwarded.
+    terminal: bool,
+    errored: bool,
+    expose_upstream_details: bool,
+    /// Rate-limit ticket from the router's pacing gate. Settled with the
+    /// final `include_usage` chunk; the concurrency permit returns when
+    /// this struct drops (including a client disconnect).
+    ticket: Option<RateTicket>,
+}
+
+impl ChatMappedStream {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        provider: &str,
+        model: &str,
+        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+        start: StartedAt,
+        stats: UsageStats,
+        failed_providers: Vec<String>,
+        expose_upstream_details: bool,
+        ticket: Option<RateTicket>,
+    ) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            inner,
+            done: false,
+            start,
+            stats,
+            failed_providers,
+            scanner: Some(ChatUsageScanner::new()),
+            terminal: false,
+            errored: false,
+            expose_upstream_details,
+            ticket,
+        }
+    }
+
+    fn finalize_and_record(&mut self) {
+        let Some(scanner) = self.scanner.take() else {
+            return;
+        };
+        let ended_at = Timestamp::now();
+        let saw_error = scanner.saw_error();
+        let usage = scanner.finalize();
+        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+        let stats = self.stats.clone();
+        let elapsed_ms = self.start.elapsed_ms();
+        let provider = std::mem::take(&mut self.provider);
+        let model = std::mem::take(&mut self.model);
+        let was_errored = self.errored || saw_error;
+        // Replace the pre-charged window estimate with the final usage
+        // chunk's figure. A stream that never delivered one reports 0,
+        // which keeps the estimate charged (the conservative direction).
+        if let Some(t) = self.ticket.take() {
+            t.settle(total_tokens);
+        }
+        let record = UsageRecord {
+            started_at: self.start.started_at(),
+            ended_at,
+            elapsed_ms,
+            provider: provider.clone(),
+            model: model.clone(),
+            stream: true,
+            outcome: if was_errored {
+                Outcome::Errored
+            } else {
+                Outcome::Success
+            },
+            usage: if usage == StreamUsage::default() {
+                None
+            } else {
+                Some(usage)
+            },
+            failed_providers: std::mem::take(&mut self.failed_providers),
+            total_tokens,
+        };
+        stats.record(record);
+        if was_errored {
+            log_streaming_aborted(
+                &model,
+                &provider,
+                elapsed_ms,
+                crate::router::AbortReason::UpstreamError,
+            );
+        } else {
+            log_streaming_completed(&model, &provider, elapsed_ms);
+        }
+    }
+}
+
+impl Drop for ChatMappedStream {
+    /// A stream dropped before `Ready(None)` is a client disconnect (or
+    /// axum tearing the body down). Same policy as [`MappedStream`]:
+    /// record nothing, log nothing — we cannot tell whether upstream
+    /// tokens were billed for bytes the client never saw.
+    fn drop(&mut self) {
+        let _ = self.scanner.take();
+    }
+}
+
+impl Stream for ChatMappedStream {
+    type Item = std::result::Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(b))) => {
+                if let Some(s) = self.scanner.as_mut() {
+                    s.observe(&b);
+                }
+                // Chat's terminal marker is `[DONE]` (or an in-band error
+                // payload). Record and settle as soon as it is forwarded:
+                // an upstream — or a keep-alive proxy in front of it —
+                // that leaves the body open after `[DONE]` must not cost
+                // the request its usage row when the client disconnects.
+                // `finalize_and_record` takes the scanner, so a later EOF
+                // or error cannot record twice.
+                if self
+                    .scanner
+                    .as_ref()
+                    .is_some_and(ChatUsageScanner::saw_terminal)
+                {
+                    self.terminal = true;
+                    self.finalize_and_record();
+                }
+                Poll::Ready(Some(Ok(b)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                // A terminal signal was already delivered (`[DONE]` or an
+                // in-band error payload). A transport error after it is not
+                // a new failure: synthesizing an error chunk would hand the
+                // client two terminal signals and record an otherwise
+                // successful response as errored.
+                if self.terminal
+                    || self
+                        .scanner
+                        .as_ref()
+                        .is_some_and(ChatUsageScanner::saw_terminal)
+                {
+                    tracing::debug!(
+                        provider = %self.provider,
+                        model = %self.model,
+                        error = %crate::util::summarize_for_log(&e.to_string(), "<empty error message>"),
+                        "transport error after the terminal signal; ending the stream"
+                    );
+                    self.done = true;
+                    self.finalize_and_record();
+                    return Poll::Ready(None);
+                }
+                let status = e.status_code().as_u16();
+                let detail =
+                    crate::util::summarize_for_log(&e.to_string(), "<empty error message>");
+                tracing::error!(
+                    provider = %self.provider,
+                    model = %self.model,
+                    status = %status,
+                    error = %detail,
+                    "upstream stream error"
+                );
+                self.errored = true;
+                self.finalize_and_record();
+                self.done = true;
+                Poll::Ready(Some(Ok(format_chat_stream_error(
+                    &e,
+                    self.expose_upstream_details,
+                ))))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                self.finalize_and_record();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Encode a [`ProxyError`] as an OpenAI Chat Completions stream error
+/// chunk.
+///
+/// Chat streams have no terminal event; they end with `data: [DONE]`. An
+/// upstream failure mid-stream therefore has to surface as one
+/// `data: {"error":{…}}` frame (the shape the OpenAI SDKs raise on), and
+/// no `[DONE]` follows it.
+fn format_chat_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes {
+    let payload = crate::error::openai_stream_error_envelope(err, expose_upstream_details);
+    let mut buf = bytes::BytesMut::with_capacity(16 + err.to_string().len());
+    buf.extend_from_slice(b"data: ");
     buf.extend_from_slice(payload.to_string().as_bytes());
     buf.extend_from_slice(b"\n\n");
     buf.freeze()
