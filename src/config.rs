@@ -1044,6 +1044,48 @@ pub enum ProviderConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_limit: Option<RateLimitConfig>,
     },
+    /// Jev / TypeSafe System One passthrough provider. Sends the client's
+    /// System One body to `{api_base}/systemone` (patching only `model`)
+    /// and returns the upstream JSON unmodified. The protocol has no
+    /// streaming mode.
+    ///
+    /// The `serde` tag is `systemone` (not the snake_case of `SystemOne`,
+    /// which would be `system_one`): the protocol name is one word, like
+    /// `openai_compat`.
+    #[serde(rename = "systemone")]
+    SystemOne {
+        name: String,
+        #[serde(serialize_with = "serialize_redacted_secret")]
+        api_key: SecretString,
+        /// Base URL including `/v1`; requests go to `{api_base}/systemone`
+        /// and `{api_base}/models`. Defaults to the official API.
+        #[serde(default = "default_api_base_systemone")]
+        api_base: String,
+        /// Maps client-facing model names to upstream names/aliases.
+        /// Non-empty = explicit allow-list, exactly as on the other types.
+        #[serde(default)]
+        model_rewrite: HashMap<String, String>,
+        /// Whether this provider should route its outbound requests
+        /// through the global SOCKS/HTTP proxy. Defaults to `false`.
+        #[serde(default)]
+        use_proxy: bool,
+        /// Optional User-Agent override for THIS provider. See the
+        /// same-named field on `type: anthropic`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        /// Optional app attribution (`HTTP-Referer`). See the same-named
+        /// field on `type: anthropic`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        referer: Option<String>,
+        /// Optional custom headers. See the same-named field on
+        /// `type: anthropic` for the sentinels and reserved-name rules.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        /// Client-side rate limiting for this provider. See
+        /// `RateLimitConfig`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_limit: Option<RateLimitConfig>,
+    },
     /// Dual-protocol provider: one entry may carry both an
     /// Anthropic-Messages endpoint and an OpenAI endpoint for the same
     /// upstream account. Each inbound request is served by the endpoint
@@ -1077,6 +1119,13 @@ pub enum ProviderConfig {
         /// OpenAI endpoint. Absent ⇒ `/v1/responses` is a protocol skip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         openai: Option<OpenAiEndpoint>,
+        /// System One endpoint. Absent ⇒ `/v1/systemone` is a protocol
+        /// skip. Strictly additive: it does not satisfy the "at least one
+        /// of `anthropic:` / `openai:`" rule, because `/v1/messages` has
+        /// no protocol-skip fallback and a systemone-only gateway would
+        /// answer it with an internal 500.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        systemone: Option<SystemOneEndpoint>,
         /// Shared by both endpoints; non-empty = explicit allow-list.
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
@@ -1163,6 +1212,18 @@ pub struct OpenAiEndpoint {
     pub reasoning_echo: bool,
 }
 
+/// The System One endpoint of a `gateway` provider.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemOneEndpoint {
+    /// Base URL including `/v1`; requests go to `{api_base}/systemone`.
+    pub api_base: String,
+    /// Overrides the provider-level `api_key` for this endpoint. Absent
+    /// ⇒ the provider key is used.
+    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+    pub api_key: Option<SecretString>,
+}
+
 fn default_vscode_version() -> String {
     "1.95.0".to_string()
 }
@@ -1175,6 +1236,10 @@ fn default_api_base_anthropic() -> String {
     "https://openrouter.ai/api/v1".to_string()
 }
 
+fn default_api_base_systemone() -> String {
+    "https://api.typesafe.ai/v1".to_string()
+}
+
 impl ProviderConfig {
     pub fn name(&self) -> &str {
         match self {
@@ -1182,6 +1247,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { name, .. } => name,
             ProviderConfig::OpenaiCompat { name, .. } => name,
             ProviderConfig::OpenaiResponses { name, .. } => name,
+            ProviderConfig::SystemOne { name, .. } => name,
             ProviderConfig::Gateway { name, .. } => name,
         }
     }
@@ -1197,6 +1263,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { .. } => "anthropic",
             ProviderConfig::OpenaiCompat { .. } => "openai_compat",
             ProviderConfig::OpenaiResponses { .. } => "openai_responses",
+            ProviderConfig::SystemOne { .. } => "systemone",
             ProviderConfig::Gateway { .. } => "gateway",
         }
     }
@@ -1209,6 +1276,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { use_proxy, .. }
             | ProviderConfig::OpenaiCompat { use_proxy, .. }
             | ProviderConfig::OpenaiResponses { use_proxy, .. } => *use_proxy,
+            ProviderConfig::SystemOne { use_proxy, .. } => *use_proxy,
             ProviderConfig::Gateway { use_proxy, .. } => *use_proxy,
         }
     }
@@ -1223,6 +1291,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { model_rewrite, .. }
             | ProviderConfig::OpenaiCompat { model_rewrite, .. }
             | ProviderConfig::OpenaiResponses { model_rewrite, .. } => model_rewrite,
+            ProviderConfig::SystemOne { model_rewrite, .. } => model_rewrite,
             ProviderConfig::Gateway { model_rewrite, .. } => model_rewrite,
         }
     }
@@ -1236,6 +1305,7 @@ impl ProviderConfig {
             | ProviderConfig::Anthropic { rate_limit, .. }
             | ProviderConfig::OpenaiCompat { rate_limit, .. }
             | ProviderConfig::OpenaiResponses { rate_limit, .. } => rate_limit.as_ref(),
+            ProviderConfig::SystemOne { rate_limit, .. } => rate_limit.as_ref(),
             ProviderConfig::Gateway { rate_limit, .. } => rate_limit.as_ref(),
         }
     }
@@ -1248,6 +1318,7 @@ impl ProviderConfig {
             ProviderConfig::Anthropic { api_base, .. }
             | ProviderConfig::OpenaiCompat { api_base, .. }
             | ProviderConfig::OpenaiResponses { api_base, .. } => Some(api_base),
+            ProviderConfig::SystemOne { api_base, .. } => Some(api_base),
             // A gateway has up to two bases. Its only consumer today is
             // the router's 503-routing warning, which cannot tell which
             // endpoint served the request; report the Anthropic base
@@ -1269,6 +1340,7 @@ impl ProviderConfig {
     pub fn provider_routing(&self) -> Option<&ProviderRouting> {
         match self {
             ProviderConfig::GithubCopilot { .. } | ProviderConfig::OpenaiResponses { .. } => None,
+            ProviderConfig::SystemOne { .. } => None,
             ProviderConfig::Anthropic {
                 provider_routing, ..
             }
@@ -1529,6 +1601,7 @@ impl Config {
                 api_key,
                 anthropic,
                 openai,
+                systemone,
                 provider_routing,
                 ..
             } = p
@@ -1585,6 +1658,35 @@ impl Config {
                          is openrouter.ai"
                     );
                 }
+            }
+            if let Some(ep) = systemone {
+                if ep.api_base.trim().is_empty() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': systemone.api_base must not be empty"
+                    )));
+                }
+                if ep.api_key.is_none() && api_key.is_none() {
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': systemone endpoint has no credential; set \
+                         systemone.api_key or the provider-level api_key"
+                    )));
+                }
+            }
+        }
+
+        // A standalone `systemone` provider derives its whole endpoint URL
+        // from `api_base`, so an explicitly empty value can never work.
+        // (The default is the official API.) An empty `api_key` stays
+        // accepted, matching every other provider type.
+        for p in &self.providers {
+            let ProviderConfig::SystemOne { name, api_base, .. } = p else {
+                continue;
+            };
+            if api_base.trim().is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "provider '{name}': api_base must not be empty (remove the field to use \
+                     the default https://api.typesafe.ai/v1)"
+                )));
             }
         }
 
@@ -2729,6 +2831,20 @@ models:
                 "openai_responses",
             ),
             (
+                ProviderConfig::SystemOne {
+                    name: "typesafe".into(),
+                    api_key: secret_string("k"),
+                    api_base: default_api_base_systemone(),
+                    model_rewrite: HashMap::new(),
+                    use_proxy: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+                "systemone",
+            ),
+            (
                 ProviderConfig::Gateway {
                     name: "gateway".into(),
                     api_key: Some(secret_string("k")),
@@ -2743,6 +2859,7 @@ models:
                         api: OpenAiApi::Chat,
                         reasoning_echo: false,
                     }),
+                    systemone: None,
                     model_rewrite: HashMap::new(),
                     provider_routing: None,
                     use_proxy: false,
@@ -4381,6 +4498,12 @@ models:
                     headers,
                     ..
                 }
+                | ProviderConfig::SystemOne {
+                    user_agent,
+                    referer,
+                    headers,
+                    ..
+                }
                 | ProviderConfig::Gateway {
                     user_agent,
                     referer,
@@ -4441,5 +4564,138 @@ models:
         assert_eq!(dumped.matches("user_agent").count(), 1, "{dumped}");
         assert!(!dumped.contains("referer"), "{dumped}");
         assert!(!dumped.contains("headers"), "{dumped}");
+    }
+
+    // --- System One provider ---------------------------------------------
+
+    #[test]
+    fn systemone_provider_parses_with_the_official_default_base() {
+        let yaml = r#"
+providers:
+  - name: typesafe
+    type: systemone
+    api_key: "k"
+    model_rewrite:
+      judge: jev-1.14
+models:
+  - name: judge
+    primary: typesafe
+"#;
+        let cfg = Config::parse(yaml).unwrap();
+        expect_variant!(&cfg.providers[0], ProviderConfig::SystemOne { api_base, model_rewrite, .. } => {
+            assert_eq!(api_base, "https://api.typesafe.ai/v1");
+            assert_eq!(model_rewrite.get("judge").map(String::as_str), Some("jev-1.14"));
+        });
+        assert_eq!(cfg.providers[0].type_label(), "systemone");
+        assert_eq!(cfg.providers[0].api_base(), Some("https://api.typesafe.ai/v1"));
+        assert_eq!(
+            cfg.providers[0].model_rewrite().get("judge").map(String::as_str),
+            Some("jev-1.14")
+        );
+    }
+
+    #[test]
+    fn systemone_provider_rejects_an_explicitly_empty_api_base() {
+        let yaml = r#"
+providers:
+  - name: typesafe
+    type: systemone
+    api_key: "k"
+    api_base: ""
+models:
+  - name: m
+    primary: typesafe
+"#;
+        let err = Config::parse(yaml).unwrap_err().to_string();
+        assert!(err.contains("api_base must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn systemone_provider_rejects_unknown_keys() {
+        let yaml = r#"
+providers:
+  - name: typesafe
+    type: systemone
+    api_key: "k"
+    reasoning_echo: true
+models:
+  - name: m
+    primary: typesafe
+"#;
+        assert!(Config::parse(yaml).is_err());
+    }
+
+    #[test]
+    fn a_gateway_may_carry_a_systemone_side() {
+        let yaml = r#"
+providers:
+  - name: oc_go
+    type: gateway
+    api_key: "k"
+    anthropic:
+      api_base: "https://example.test/anthropic"
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+    model_rewrite:
+      judge: jev-1.14
+models:
+  - name: judge
+    primary: oc_go
+"#;
+        let cfg = Config::parse(yaml).unwrap();
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { systemone, .. } => {
+            let ep = systemone.as_ref().expect("systemone side present");
+            assert_eq!(ep.api_base, "https://example.test/systemone/v1");
+        });
+    }
+
+    #[test]
+    fn a_gateway_with_only_a_systemone_side_is_rejected() {
+        let yaml = r#"
+providers:
+  - name: oc_go
+    type: gateway
+    api_key: "k"
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+models:
+  - name: m
+    primary: oc_go
+"#;
+        let err = Config::parse(yaml).unwrap_err().to_string();
+        assert!(
+            err.contains("at least one of 'anthropic:' or 'openai:'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_gateway_systemone_side_needs_an_api_base_and_a_credential() {
+        let no_base = r#"
+providers:
+  - name: g
+    type: gateway
+    api_key: "k"
+    openai: { api_base: "http://x", api: chat }
+    systemone: { api_base: "" }
+models:
+  - name: m
+    primary: g
+"#;
+        let err = Config::parse(no_base).unwrap_err().to_string();
+        assert!(err.contains("systemone.api_base must not be empty"), "{err}");
+
+        let no_key = r#"
+providers:
+  - name: g
+    type: gateway
+    openai: { api_base: "http://x", api: chat, api_key: "k" }
+    systemone: { api_base: "http://y" }
+models:
+  - name: m
+    primary: g
+"#;
+        let err = Config::parse(no_key).unwrap_err().to_string();
+        assert!(err.contains("systemone endpoint has no credential"), "{err}");
     }
 }

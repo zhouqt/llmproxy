@@ -32,7 +32,7 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 
 use crate::anthropic::MessagesRequest;
-use crate::error::{OpenAiError, ProxyError};
+use crate::error::{OpenAiError, ProxyError, SystemOneError};
 
 /// The effective inbound request-body limit, in bytes.
 ///
@@ -136,6 +136,57 @@ where
                 };
                 log_rejection(kind, content_length, limit);
                 Err(OpenAiError::new(
+                    map_json_rejection(rejection, limit),
+                    false,
+                ))
+            }
+        }
+    }
+}
+
+/// JSON extractor for the client-facing System One route
+/// (`/v1/systemone`).
+///
+/// Mirrors [`AppJson`] but renders rejections in the **System One**
+/// envelope (`{"detail": …}`). It has to be a separate extractor: an
+/// extractor's rejection bypasses the handler entirely, so a handler
+/// returning `Result<Response, SystemOneError>` cannot shape what the
+/// extractor emitted.
+///
+/// `expose` is fixed to `false`: the variants this extractor can produce
+/// (`BadRequest`, `PayloadTooLarge`) are client-side problems that never
+/// carry upstream text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemOneJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for SystemOneJson<T>
+where
+    Json<T>: FromRequest<S, Rejection = axum::extract::rejection::JsonRejection>,
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = SystemOneError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let limit = req.extensions().get::<InboundBodyLimit>().map(|l| l.0);
+        let content_length = content_length_of(req.headers());
+        if !is_json_content_type(req.headers()) {
+            log_rejection("content_type", content_length, limit);
+            return Err(SystemOneError::new(
+                ProxyError::BadRequest("Content-Type must be application/json".to_string()),
+                false,
+            ));
+        }
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(SystemOneJson(value)),
+            Err(rejection) => {
+                let kind = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    "body_too_large"
+                } else {
+                    "json_invalid"
+                };
+                log_rejection(kind, content_length, limit);
+                Err(SystemOneError::new(
                     map_json_rejection(rejection, limit),
                     false,
                 ))
