@@ -55,11 +55,12 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
             // with no api_key configured this arm is unreachable.
             //
             // The envelope shape follows the route the client called: the
-            // OpenAI Responses route answers with the OpenAI error
-            // envelope, every other route with the Anthropic one. The
-            // status codes, the limiter and the Retry-After header are
-            // identical on both.
+            // OpenAI routes answer with the OpenAI error envelope, the
+            // System One route with `{"detail": …}`, every other route with
+            // the Anthropic one. The status codes, the limiter and the
+            // Retry-After header are identical on all of them.
             let openai_shape = is_openai_route(req.uri().path());
+            let systemone_shape = is_systemone_route(req.uri().path());
             let now = Instant::now();
             if state.auth_limiter.register_failure(now) {
                 let retry = state.auth_limiter.retry_after_secs(now);
@@ -69,6 +70,10 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
                         "rate_limit_error",
                         Some("rate_limit_exceeded"),
                     )
+                } else if systemone_shape {
+                    serde_json::json!({
+                        "detail": "too many failed authentication attempts; retry later"
+                    })
                 } else {
                     serde_json::json!({
                         "type": "error",
@@ -91,6 +96,8 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
                     "invalid_request_error",
                     Some("invalid_api_key"),
                 )
+            } else if systemone_shape {
+                serde_json::json!({ "detail": "missing or invalid API key" })
             } else {
                 serde_json::json!({
                     "type": "error",
@@ -112,6 +119,14 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
 /// OpenAI-named prefixes the proxy serves.
 fn is_openai_route(path: &str) -> bool {
     path.starts_with("/v1/responses") || path.starts_with("/v1/chat/completions")
+}
+
+/// Whether a request path belongs to the client-facing System One route.
+///
+/// Like the OpenAI routes, it renders protocol-native error envelopes
+/// instead of the Anthropic one.
+fn is_systemone_route(path: &str) -> bool {
+    path.starts_with("/v1/systemone")
 }
 
 /// Per-process fixed-window counter of failed authentication attempts.

@@ -19,12 +19,13 @@ use serde_json::json;
 
 use crate::anthropic::{MessagesRequest, MessagesResponse};
 use crate::chat::ChatInbound;
-use crate::error::{OpenAiError, ProxyError, Result};
-use crate::extractor::{AppJson, AppMessages, AppQuery, InboundBodyLimit, OpenAiJson};
+use crate::error::{OpenAiError, ProxyError, Result, SystemOneError};
+use crate::extractor::{AppJson, AppMessages, AppQuery, InboundBodyLimit, OpenAiJson, SystemOneJson};
 use crate::providers::{ChatOutput, ProviderOutput, ResponsesOutput};
 use crate::rate_limit::RateTicket;
 use crate::responses::{ResponsesRequest, ResponsesResponse};
 use crate::state::AppState;
+use crate::systemone::SystemOneInbound;
 use crate::timestamp::Timestamp;
 use crate::tokenize::estimate_request_tokens;
 use crate::usage::{
@@ -52,6 +53,10 @@ pub fn build_router(state: AppState) -> AxumRouter {
         // protocol-neutral layers (body limit, InboundBodyLimit extension,
         // bearer auth) by living in this sub-router.
         .route("/v1/chat/completions", post(chat_completions_handler))
+        // The Jev / TypeSafe System One route shares the same
+        // protocol-neutral layers (body limit, InboundBodyLimit extension,
+        // bearer auth) by living in this sub-router.
+        .route("/v1/systemone", post(systemone_handler))
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/v1/models", get(list_models_handler))
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
@@ -790,6 +795,135 @@ async fn chat_completions_inner(
 
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
+/// The client-facing Jev / TypeSafe System One route
+/// (`POST /v1/systemone`).
+///
+/// Same split as [`chat_completions_handler`]: the inner handler works
+/// with [`ProxyError`], and this wrapper renders every failure in the
+/// System One envelope (`SystemOneError`), which also owns the
+/// `expose_upstream_details` sanitization for this route.
+async fn systemone_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    SystemOneJson(raw): SystemOneJson<serde_json::Value>,
+) -> std::result::Result<Response, SystemOneError> {
+    let client_session = crate::extractor::client_session_of(&headers);
+    systemone_inner(&state, raw, client_session, &headers)
+        .await
+        .map_err(|e| SystemOneError::new(e, state.expose_upstream_details))
+}
+
+/// Serve one `/v1/systemone` request.
+///
+/// The route is a **passthrough**: the client's raw JSON travels to a
+/// provider that speaks the protocol, and the response body returned to the
+/// client is the upstream's own JSON, unmodified. In particular the
+/// response `model` is **not** echoed back as the client-facing name: the
+/// System One field is the model that answered (documented as the resolved
+/// versioned id), which clients log and pin thresholds against.
+async fn systemone_inner(
+    state: &AppState,
+    raw: serde_json::Value,
+    client_session: Option<String>,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let start = StartedAt::now();
+    let req = SystemOneInbound::from_raw(&raw, client_session, headers)?;
+
+    let model_cfg = match state.router.find_model(req.model) {
+        Some(c) => c.clone(),
+        None => {
+            tracing::info!(
+                model = %req.model,
+                provider = "unknown",
+                "request started"
+            );
+            record_errored(
+                &state.usage,
+                &start,
+                "<router>",
+                req.model,
+                &[],
+                false,
+                false,
+                format!("unknown model: {}", req.model),
+            );
+            return Err(ProxyError::BadRequest(format!(
+                "unknown model: {}",
+                req.model
+            )));
+        }
+    };
+
+    tracing::info!(
+        model = %req.model,
+        provider = %model_cfg.primary,
+        "request started"
+    );
+
+    let (output, attempts, served_by, _ticket) =
+        match state.router.systemone_complete(&model_cfg, &req).await {
+            Ok(t) => t,
+            Err(e) => {
+                let failed = extract_failed_providers(&e);
+                let is_all_providers_failed = matches!(
+                    e,
+                    ProxyError::AllProvidersFailed { .. }
+                        | ProxyError::AllProvidersCoolingDown { .. }
+                        | ProxyError::RouterBadRequest { .. }
+                );
+                emit_all_providers_failed_warn(&e, req.model, false);
+                record_errored(
+                    &state.usage,
+                    &start,
+                    &extract_provider_label(&e),
+                    req.model,
+                    &failed,
+                    false,
+                    is_all_providers_failed,
+                    format!("router.systemone_complete failed: {e}"),
+                );
+                return Err(e);
+            }
+        };
+    let provider_label = served_by.unwrap_or_else(|| model_cfg.primary.clone());
+    let failed_providers = filter_failed_providers_for(&attempts, &provider_label);
+
+    let num = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+    let usage = StreamUsage {
+        input_tokens: num(&output["usage"]["input_tokens"]),
+        output_tokens: num(&output["usage"]["output_tokens"]),
+        ..StreamUsage::default()
+    };
+    let has_usage = usage != StreamUsage::default();
+    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+    let elapsed_ms = start.elapsed_ms();
+    state.usage.record(UsageRecord {
+        started_at: start.started_at(),
+        ended_at: Timestamp::now(),
+        elapsed_ms,
+        provider: provider_label.clone(),
+        model: req.model.to_string(),
+        stream: false,
+        outcome: Outcome::Success,
+        usage: if has_usage { Some(usage) } else { None },
+        failed_providers: failed_providers.clone(),
+        total_tokens,
+    });
+    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
+
+    let mut response_headers = HeaderMap::new();
+    if state.expose_upstream_details && !attempts.is_empty() {
+        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
+            if let Ok(v) = s.parse() {
+                response_headers.insert("x-llmproxy-failed-providers", v);
+            }
+        }
+    }
+
+    Ok((StatusCode::OK, response_headers, Json(output)).into_response())
+}
+
 /// Pair a monotonic `Instant` (for elapsed math) with the
 /// wall-clock `Timestamp` captured at the same moment. Review
 /// #4 forbids deriving wall-clock from `Instant` (NTP corrections

@@ -15,6 +15,7 @@ use crate::error::{ProxyError, Result};
 use crate::providers::{ChatOutput, ProviderOutput, ResponsesOutput, SharedProvider};
 use crate::rate_limit::{ProviderRateLimiters, RateTicket, Throttled};
 use crate::responses::ResponsesRequest;
+use crate::systemone::SystemOneInbound;
 use serde::Serialize;
 
 /// Detect "this upstream cannot serve the requested model" responses
@@ -293,9 +294,9 @@ impl SkipReason {
 /// provider) or a real failure.
 fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
     match err {
-        ProxyError::ResponsesProtocolUnsupported | ProxyError::ChatProtocolUnsupported => {
-            Some(SkipReason::InboundProtocol)
-        }
+        ProxyError::ResponsesProtocolUnsupported
+        | ProxyError::ChatProtocolUnsupported
+        | ProxyError::SystemOneProtocolUnsupported => Some(SkipReason::InboundProtocol),
         ProxyError::RequestNotConvertible { .. } => Some(SkipReason::NotConvertible),
         // `Schema` is produced by the Responses→Chat conversion (a
         // schema that cannot be strictified). It is provider-specific:
@@ -699,7 +700,31 @@ impl Router {
         err: &ProxyError,
         attempts: &mut Vec<RouteStep>,
     ) -> AttemptOutcome {
-        if err.is_cooldownable() {
+        self.record_attempt_error_with(name, model, err, attempts, &[])
+            .await
+    }
+
+    /// [`record_attempt_error`](Self::record_attempt_error) plus a
+    /// route-local list of statuses that behave like cooldownable errors.
+    ///
+    /// Used by the System One route, where 403 (region/entitlement
+    /// restriction) and 451 (geo-block) are sticky per-backend conditions
+    /// that must advance the chain. Widening the global `is_cooldownable`
+    /// would change every route — the Messages route deliberately surfaces
+    /// 403 without cooling down (`stream_surfaces_403_without_cooldown`).
+    async fn record_attempt_error_with(
+        &self,
+        name: &str,
+        model: &ModelConfig,
+        err: &ProxyError,
+        attempts: &mut Vec<RouteStep>,
+        extra_cooldownable: &[u16],
+    ) -> AttemptOutcome {
+        let extra = matches!(
+            err,
+            ProxyError::Upstream { status, .. } if extra_cooldownable.contains(status)
+        );
+        if err.is_cooldownable() || extra {
             let ProxyError::Upstream { status, body } = err else {
                 // Cooldownable but without a status: nothing to record
                 // and nothing to cool down on.
@@ -711,7 +736,9 @@ impl Router {
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
             self.warn_on_routing_503(name, *status, body);
-            let ttl = if matches!(*status, 402 | 429) {
+            // 403/451 are sticky account/egress conditions, not a
+            // momentary hiccup: they take the long TTL like 402/429.
+            let ttl = if matches!(*status, 402 | 429) || extra_cooldownable.contains(status) {
                 Duration::from_secs(model.cooldown_seconds)
             } else {
                 Duration::from_secs(5)
@@ -1207,6 +1234,85 @@ impl Router {
             })
             .unwrap_or(0);
         input.saturating_add(reserve)
+    }
+
+    /// The System One twin of [`Router::acquire_chat_rate_ticket`].
+    async fn acquire_systemone_rate_ticket(
+        &self,
+        name: &str,
+        raw: &serde_json::Value,
+        est_cache: Option<u64>,
+    ) -> std::result::Result<Option<RateTicket>, Throttled> {
+        let Some(limiter) = self.rate_limits.get(name) else {
+            return Ok(None);
+        };
+        let est = if limiter.needs_token_estimate() {
+            est_cache.unwrap_or_else(|| Self::systemone_text_estimate(raw))
+        } else {
+            0
+        };
+        limiter.acquire(est).await.map(Some)
+    }
+
+    /// [`Router::chain_token_estimate`] for the System One route.
+    fn systemone_token_estimate(
+        &self,
+        chain: &[String],
+        raw: &serde_json::Value,
+    ) -> Option<u64> {
+        let needed = chain.iter().any(|name| {
+            self.rate_limits
+                .get(name)
+                .map(|l| l.needs_token_estimate())
+                .unwrap_or(false)
+        });
+        if needed {
+            Some(Self::systemone_text_estimate(raw))
+        } else {
+            None
+        }
+    }
+
+    /// The request-text heuristic for a System One body, **excluding the
+    /// image-bearing subtrees** (`assets`, `image`, `images`).
+    ///
+    /// Jev ingests the `state` once and evaluates the questions in
+    /// parallel, so counting the body once tracks the upstream's billing.
+    /// A base64 image would otherwise be counted as text at roughly
+    /// chars/3.5 — a 500 KiB JPEG would estimate at ~190k tokens while the
+    /// upstream bills a few hundred — so the image fields are dropped
+    /// before the walk. `assets` is Jev/TypeSafe, `image`/`images` are the
+    /// Qwen decision-model dialect; both speak the same protocol. The
+    /// residual undercount is the reference multiplicity: each use of an
+    /// image adds it again to the expanded request.
+    fn systemone_text_estimate(raw: &serde_json::Value) -> u64 {
+        if ["assets", "image", "images"]
+            .iter()
+            .any(|key| raw.get(*key).is_some())
+        {
+            let mut copy = raw.clone();
+            if let Some(obj) = copy.as_object_mut() {
+                for key in ["assets", "image", "images"] {
+                    obj.remove(key);
+                }
+            }
+            crate::tokenize::estimate_request_tokens(&copy).into()
+        } else {
+            crate::tokenize::estimate_request_tokens(raw).into()
+        }
+    }
+
+    /// The figure that settles a System One rate-limit window:
+    /// `usage.input_tokens` only.
+    ///
+    /// It is the billable figure (images included) and is assumed to be
+    /// the one the upstream's tokens/second limit counts; output tokens are
+    /// free. A zero/absent figure keeps the estimate (conservative).
+    pub(crate) fn extract_systemone_usage_total(out: &serde_json::Value) -> u64 {
+        out.get("usage")
+            .and_then(|u| u.get("input_tokens"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
     }
 
     /// Total tokens a Responses JSON output reports — the figure that
@@ -1758,10 +1864,222 @@ impl Router {
             retry_after_secs: None,
         })
     }
-}
+    /// Execute a client-facing Jev / TypeSafe System One request
+    /// (`POST /v1/systemone`) with retries across the chain.
+    ///
+    /// Same return shape as [`Router::chat_complete`]: the response, the
+    /// attempt log, the serving provider's name, and the rate-limit ticket.
+    /// The non-streaming path settles the ticket in-chain, so the fourth
+    /// element is always `None`; it is kept for symmetry with the callers
+    /// that hold a ticket for a stream.
+    pub async fn systemone_complete(
+        &self,
+        model: &ModelConfig,
+        req: &SystemOneInbound<'_>,
+    ) -> Result<(
+        serde_json::Value,
+        Vec<RouteStep>,
+        Option<String>,
+        Option<RateTicket>,
+    )> {
+        let (provider, output, attempts, ticket) = self.systemone_chain(model, req).await?;
+        Ok((output, attempts, Some(provider.name().to_string()), ticket))
+    }
 
-/// The operator-facing label of a local skip reason. Shared by the
-/// attempt log (`failure=`) and the Responses terminal-state message.
+    /// The shared chain walk behind the client-facing System One path.
+    ///
+    /// Behaves like `chat_chain` — same pre-dispatch classification,
+    /// cooldown policy, retry accounting and pacing gate — with the same
+    /// protocol-skip semantics. One addition: 403 and 451 are treated as
+    /// cooldownable **on this route only** (region / entitlement
+    /// restrictions are sticky per-backend conditions that must advance the
+    /// chain; the global policy is unchanged).
+    async fn systemone_chain(
+        &self,
+        model: &ModelConfig,
+        req: &SystemOneInbound<'_>,
+    ) -> Result<(SharedProvider, serde_json::Value, Vec<RouteStep>, Option<RateTicket>)> {
+        /// Sticky per-backend restriction statuses for this protocol.
+        const EXTRA_COOLDOWNABLE: &[u16] = &[403, 451];
+
+        let mut attempts: Vec<RouteStep> = Vec::new();
+        let mut last_error: Option<ProxyError> = None;
+        let mut tried: Vec<String> = Vec::new();
+        let mut unmappable: Vec<String> = Vec::new();
+        let chain: Vec<String> = model.chain().map(String::from).collect();
+        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
+        let token_estimate = self.systemone_token_estimate(&chain, req.raw);
+
+        for name in &chain {
+            if tried.contains(name) {
+                continue;
+            }
+            tried.push(name.clone());
+            let provider = match self
+                .classify_chain_entry(name, req.model, &mut attempts)
+                .await
+            {
+                ChainEntry::Ready(provider) => provider,
+                ChainEntry::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                ChainEntry::Cooling | ChainEntry::Unknown => continue,
+            };
+
+            if !attempts.is_empty() {
+                let last = attempts.last().expect("non-empty checked above");
+                tracing::info!(
+                    model = req.model,
+                    provider = %last.provider(),
+                    failure = %last.failure(),
+                    "fallback triggered"
+                );
+            }
+
+            for _ in 0..model.max_retries_per_provider {
+                let ticket = match self
+                    .acquire_systemone_rate_ticket(name, req.raw, token_estimate)
+                    .await
+                {
+                    Ok(t) => t,
+                    Err(th) => {
+                        tracing::warn!(
+                            provider = name.as_str(),
+                            eta_ms = th.eta.as_millis() as u64,
+                            "provider throttled by local rate limit; moving to the next chain entry"
+                        );
+                        attempts.push(RouteStep::LocalSkip {
+                            provider: name.clone(),
+                            reason: LocalSkipReason::Throttled,
+                        });
+                        break;
+                    }
+                };
+                match provider
+                    .systemone_complete(req, &HashMap::new())
+                    .await
+                {
+                    Ok(out) => {
+                        if let Some(t) = ticket {
+                            t.settle(Self::extract_systemone_usage_total(&out));
+                        }
+                        return Ok((provider, out, attempts, None));
+                    }
+                    Err(e) => {
+                        if let Some(skip) = classify_provider_error(&e) {
+                            let reason = skip.as_local_skip();
+                            tracing::debug!(
+                                provider = name.as_str(),
+                                model = req.model,
+                                failure = %reason_label(reason),
+                                "provider skipped for the System One protocol; advancing the chain"
+                            );
+                            attempts.push(RouteStep::LocalSkip {
+                                provider: name.clone(),
+                                reason,
+                            });
+                            // Nothing was sent: give the rpm/tpm capacity
+                            // back instead of leaving the estimate charged.
+                            if let Some(t) = ticket {
+                                t.refund();
+                            }
+                            break;
+                        }
+                        // Validation failures and other non-cooldownable
+                        // client-side errors abort; 403/451 are recorded
+                        // as cooldowns through the route-local list.
+                        //
+                        // 413/415/422 are deterministic client faults: fail
+                        // immediately. Without this guard, a FastAPI 422
+                        // whose `loc` contains `"model"` matches
+                        // `is_model_unsupported` and is cooled down + failed
+                        // over (plan D9a).
+                        if matches!(
+                            &e,
+                            ProxyError::Upstream { status: 413 | 415 | 422, .. }
+                        ) {
+                            return Err(e);
+                        }
+                        match self
+                            .record_attempt_error_with(
+                                name,
+                                model,
+                                &e,
+                                &mut attempts,
+                                EXTRA_COOLDOWNABLE,
+                            )
+                            .await
+                        {
+                            AttemptOutcome::Recorded => {
+                                last_error = Some(e);
+                            }
+                            AttemptOutcome::Abort => return Err(e),
+                        }
+                    }
+                }
+            }
+
+            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
+            if failed_count >= max_total {
+                break;
+            }
+        }
+
+        if let Some(err) = last_error {
+            return Err(ProxyError::AllProvidersFailed {
+                model: model.name.clone(),
+                attempts,
+                last: Box::new(err),
+            });
+        }
+        if !unmappable.is_empty() && unmappable.len() == chain.len() {
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
+                    model.name,
+                    req.model,
+                    unmappable.len()
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        // Every provider answered "I cannot serve this request" (wrong
+        // protocol). No upstream call fired, so this is a client-visible
+        // configuration problem, not an outage: a 400 naming each provider
+        // and its reason.
+        let all_protocol_skips = !attempts.is_empty()
+            && attempts.iter().all(|step| {
+                matches!(
+                    step,
+                    RouteStep::LocalSkip {
+                        reason: LocalSkipReason::InboundProtocol
+                            | LocalSkipReason::NotConvertible,
+                        ..
+                    }
+                )
+            });
+        if all_protocol_skips {
+            let detail = attempts
+                .iter()
+                .map(RouteStep::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ProxyError::RouterBadRequest {
+                message: format!(
+                    "no provider in chain '{}' can serve model '{}' through the Jev System One API ({})",
+                    model.name, req.model, detail
+                ),
+                attempts: std::mem::take(&mut attempts),
+            });
+        }
+        Err(ProxyError::AllProvidersCoolingDown {
+            model: model.name.clone(),
+            attempts: std::mem::take(&mut attempts),
+            retry_after_secs: None,
+        })
+    }
+}
 fn reason_label(reason: LocalSkipReason) -> &'static str {
     match reason {
         LocalSkipReason::Cooldown => "cooldown",
@@ -5205,5 +5523,368 @@ mod tests {
             classify_provider_error(&err),
             Some(SkipReason::NotConvertible)
         ));
+    }
+
+    // --- System One chain walk ------------------------------------------
+
+    struct SystemOneMockProvider {
+        name: String,
+        /// `None` → serve. `Some(())` → protocol skip.
+        skip: bool,
+        /// Serve but fail the upstream call with this status and body.
+        fail: Option<(u16, String)>,
+        calls: AtomicU32,
+    }
+
+    impl SystemOneMockProvider {
+        fn serving(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: false,
+                fail: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn skipping(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: true,
+                fail: None,
+                calls: AtomicU32::new(0),
+            }
+        }
+        fn failing(name: &str, status: u16) -> Self {
+            Self::failing_with_body(name, status, "upstream said no")
+        }
+        fn failing_with_body(name: &str, status: u16, body: &str) -> Self {
+            Self {
+                name: name.to_string(),
+                skip: false,
+                fail: Some((status, body.to_string())),
+                calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for SystemOneMockProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+        async fn systemone_complete(
+            &self,
+            _req: &SystemOneInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<serde_json::Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.skip {
+                return Err(ProxyError::SystemOneProtocolUnsupported);
+            }
+            if let Some((status, body)) = &self.fail {
+                return Err(ProxyError::Upstream {
+                    status: *status,
+                    body: body.clone(),
+                });
+            }
+            Ok(serde_json::json!({
+                "model": "jev-1.14.0",
+                "answers": {},
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            }))
+        }
+    }
+
+    fn build_systemone_router(
+        primary: Arc<SystemOneMockProvider>,
+        backup: Arc<SystemOneMockProvider>,
+    ) -> Router {
+        build_systemone_router_with_rate_limit(primary, backup, None)
+    }
+
+    fn build_systemone_router_with_rate_limit(
+        primary: Arc<SystemOneMockProvider>,
+        backup: Arc<SystemOneMockProvider>,
+        rate_limit: Option<RateLimitConfig>,
+    ) -> Router {
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary as SharedProvider);
+        providers.insert("backup".to_string(), backup as SharedProvider);
+        let provider_config = |name: &str| ProviderConfig::SystemOne {
+            name: name.to_string(),
+            api_key: secret_string("k"),
+            api_base: "http://x".into(),
+            model_rewrite: HashMap::new(),
+            use_proxy: false,
+            user_agent: None,
+            referer: None,
+            headers: std::collections::BTreeMap::new(),
+            rate_limit: rate_limit.clone(),
+        };
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![provider_config("primary"), provider_config("backup")],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 2,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    fn systemone_body() -> serde_json::Value {
+        serde_json::json!({
+            "model": "jev-1.14",
+            "state": "hello",
+            "questions": {"q": {"type": "noul", "instructions": "yes?"}}
+        })
+    }
+
+    fn systemone_req<'a>(raw: &'a serde_json::Value) -> SystemOneInbound<'a> {
+        SystemOneInbound {
+            raw,
+            model: "jev-1.14",
+            client_session: None,
+            danger_zone_images: false,
+            danger_zone_long_context: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_chain_advances_on_403_and_451() {
+        for status in [403u16, 451] {
+            let primary = Arc::new(SystemOneMockProvider::failing("primary", status));
+            let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+            let router = build_systemone_router(primary.clone(), backup.clone());
+            let model = router.find_model("m").unwrap().clone();
+            let raw = systemone_body();
+            let (out, attempts, served_by, _) =
+                router.systemone_complete(&model, &systemone_req(&raw)).await.unwrap();
+            assert_eq!(out["model"], "jev-1.14.0");
+            assert_eq!(served_by.as_deref(), Some("backup"));
+            assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+            assert!(attempts
+                .iter()
+                .any(|s| matches!(s, RouteStep::Failed { status: s, .. } if *s == status)));
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_chain_aborts_on_a_model_blamed_422_without_cooldown() {
+        // A real FastAPI validation body: `loc` contains the quoted token
+        // `"model"`, which `is_model_unsupported` matches. The route must
+        // still abort — no cooldown, no fallback (plan D9a).
+        let body = r#"{"detail":[{"type":"string_type","loc":["body","model"],"msg":"Input should be a valid string"}]}"#;
+        let primary =
+            Arc::new(SystemOneMockProvider::failing_with_body("primary", 422, body));
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let router = build_systemone_router(primary.clone(), backup.clone());
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        for _ in 0..2 {
+            let err = router
+                .systemone_complete(&model, &systemone_req(&raw))
+                .await
+                .unwrap_err();
+            expect_variant!(err, ProxyError::Upstream { status, .. } => {
+                assert_eq!(status, 422);
+            });
+        }
+        assert_eq!(
+            primary.calls.load(Ordering::SeqCst),
+            2,
+            "422 must not cool the provider down"
+        );
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn systemone_chain_aborts_on_413_and_415() {
+        for status in [413u16, 415] {
+            let primary = Arc::new(SystemOneMockProvider::failing("primary", status));
+            let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+            let router = build_systemone_router(primary.clone(), backup.clone());
+            let model = router.find_model("m").unwrap().clone();
+            let raw = systemone_body();
+            let err = router
+                .systemone_complete(&model, &systemone_req(&raw))
+                .await
+                .unwrap_err();
+            expect_variant!(err, ProxyError::Upstream { status: s, .. } => {
+                assert_eq!(s, status);
+            });
+            assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
+            assert!(!router.cooldown().is_cooling_down("primary").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_throttle_is_a_skip_not_a_cooldown() {
+        let primary = Arc::new(SystemOneMockProvider::serving("primary"));
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let rate_limit = RateLimitConfig {
+            rpm: None,
+            tpm: Some(1),
+            max_concurrency: None,
+            max_wait_ms: Some(0),
+        };
+        let router = build_systemone_router_with_rate_limit(
+            primary.clone(),
+            backup.clone(),
+            Some(rate_limit),
+        );
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        let err = router
+            .systemone_complete(&model, &systemone_req(&raw))
+            .await
+            .unwrap_err();
+        expect_variant!(err, ProxyError::AllProvidersCoolingDown { attempts, .. } => {
+            assert!(!attempts.is_empty());
+            assert!(attempts.iter().all(|s| matches!(
+                s,
+                RouteStep::LocalSkip { reason: LocalSkipReason::Throttled, .. }
+            )));
+        });
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 0, "never dispatched");
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 0, "never dispatched");
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn systemone_skip_refunds_the_rate_ticket() {
+        let primary = Arc::new(SystemOneMockProvider::skipping("primary"));
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let rate_limit = RateLimitConfig {
+            rpm: None,
+            tpm: Some(1_000_000),
+            max_concurrency: None,
+            max_wait_ms: Some(0),
+        };
+        let router = build_systemone_router_with_rate_limit(
+            primary.clone(),
+            backup.clone(),
+            Some(rate_limit),
+        );
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        for _ in 0..3 {
+            let (_, attempts, served, _) = router
+                .systemone_complete(&model, &systemone_req(&raw))
+                .await
+                .expect("the backup serves the request");
+            assert_eq!(served.as_deref(), Some("backup"));
+            assert_eq!(attempts[0].render(), "primary:protocol_skip");
+        }
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 0, "a skip returns the estimate");
+    }
+
+    #[tokio::test]
+    async fn systemone_chain_skips_a_protocol_mismatch() {
+        let primary = Arc::new(SystemOneMockProvider::skipping("primary"));
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let router = build_systemone_router(primary.clone(), backup.clone());
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        let (_, attempts, served_by, _) =
+            router.systemone_complete(&model, &systemone_req(&raw)).await.unwrap();
+        assert_eq!(served_by.as_deref(), Some("backup"));
+        assert!(attempts.iter().any(|s| matches!(
+            s,
+            RouteStep::LocalSkip { reason: LocalSkipReason::InboundProtocol, .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn systemone_chain_of_only_skips_is_a_400_naming_the_protocol() {
+        let primary = Arc::new(SystemOneMockProvider::skipping("primary"));
+        let backup = Arc::new(SystemOneMockProvider::skipping("backup"));
+        let router = build_systemone_router(primary, backup);
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        let err = router
+            .systemone_complete(&model, &systemone_req(&raw))
+            .await
+            .unwrap_err();
+        expect_variant!(err, ProxyError::RouterBadRequest { message, .. } => {
+            assert!(message.contains("Jev System One API"), "message={message}");
+        });
+    }
+
+    #[test]
+    fn systemone_usage_settles_to_input_tokens_only() {
+        let out = serde_json::json!({
+            "model": "m", "answers": {},
+            "usage": {"input_tokens": 100, "output_tokens": 20}
+        });
+        assert_eq!(Router::extract_systemone_usage_total(&out), 100);
+        let missing = serde_json::json!({"answers": {}});
+        assert_eq!(Router::extract_systemone_usage_total(&missing), 0);
+    }
+
+    #[test]
+    fn systemone_estimate_excludes_image_payloads() {
+        let mut raw = systemone_body();
+        let text_only = Router::systemone_text_estimate(&raw);
+        // Jev/TypeSafe `assets`
+        raw["assets"] = serde_json::json!({
+            "img-1": {"type": "image", "format": "jpg", "data_base64": "A".repeat(100_000)}
+        });
+        assert_eq!(
+            Router::systemone_text_estimate(&raw),
+            text_only,
+            "base64 image bytes must not be counted as text"
+        );
+        // Qwen `image` / `images`
+        raw.as_object_mut().unwrap().remove("assets");
+        raw["image"] = serde_json::json!({"data_base64": "A".repeat(100_000)});
+        assert_eq!(Router::systemone_text_estimate(&raw), text_only);
+        raw.as_object_mut().unwrap().remove("image");
+        raw["images"] = serde_json::json!([{"data_base64": "A".repeat(100_000)}]);
+        assert_eq!(Router::systemone_text_estimate(&raw), text_only);
+    }
+
+    #[test]
+    fn systemone_token_estimate_requires_a_token_counting_limiter() {
+        let chain = vec!["primary".to_string()];
+        let raw = systemone_body();
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(rpm_only.systemone_token_estimate(&chain, &raw), None);
+        let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert!(with_tpm
+            .systemone_token_estimate(&chain, &raw)
+            .is_some_and(|v| v > 0));
     }
 }

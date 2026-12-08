@@ -717,6 +717,13 @@ providers:
   #                   (required: chat|responses), reasoning_echo? }
   #                   `reasoning_echo` is Chat-only; it is a startup error
   #                   together with `api: responses`
+  #   systemone     — optional block: { api_base, api_key? } — the Jev /
+  #                   TypeSafe System One endpoint. Serves /v1/systemone
+  #                   only. Strictly additive: it does NOT count as the
+  #                   "at least one endpoint" requirement (a systemone-only
+  #                   gateway is a startup error, because /v1/messages has
+  #                   no protocol-skip path); use `type: systemone` for a
+  #                   one-endpoint backend.
   #   model_rewrite — shared allow-list (see the anthropic section above)
   #   provider_routing — OpenRouter's `provider` object, applied per
   #                   endpoint when that endpoint's api_base is
@@ -760,6 +767,49 @@ providers:
       ignore: ["deepinfra"]
     use_proxy: true
 
+  # Example C — one account that exposes LLM dialects AND a decision model
+  # through a System One endpoint (OpenCode Go does exactly this). The
+  # System One side shares the gateway's name, cooldown and rate budget:
+  - name: oc_go
+    type: gateway
+    api_key: "${OPENCODE_API_KEY}"
+    anthropic:
+      api_base: "https://opencode.ai/inference/go/anthropic"
+    openai:
+      api_base: "https://opencode.ai/inference/go/openai/v1"
+      api: responses
+    systemone:
+      api_base: "https://opencode.ai/inference/go/systemone/v1"
+    headers:
+      x-opencode-session: "client-session"
+    model_rewrite:
+      "judge": "jev-1.14"
+
+  # ─────────────────────────────────────────────────────────────────────
+  # type: systemone — a Jev / TypeSafe System One endpoint
+  # ─────────────────────────────────────────────────────────────────────
+  # Speaks POST /v1/systemone only: one `state` plus typed questions,
+  # answered with calibrated probabilities. No streaming. `api_base`
+  # includes /v1; requests go to {api_base}/systemone.
+  #
+  # Fields:
+  #   name          — internal key
+  #   api_key       — Bearer token for the upstream
+  #   api_base      — default "https://api.typesafe.ai/v1"
+  #   model_rewrite — client name → upstream name/alias (allow-list when
+  #                   non-empty). `model` is required on the wire.
+  #   use_proxy / user_agent / referer / headers / rate_limit — as on the
+  #                   other provider types
+  #
+  # Multipart image requests are not proxied (base64 `assets` only), and a
+  # gzip/zstd-compressed request body is rejected — official SDKs have to
+  # disable their default compression.
+  - name: typesafe
+    type: systemone
+    api_key: "${TYPESAFE_API_KEY}"
+    model_rewrite:
+      "judge": "jev-latest"
+
 # ───────────────────────────────────────────────────────────────────────
 # models: client-facing model names mapped to a routing chain
 # ───────────────────────────────────────────────────────────────────────
@@ -790,6 +840,13 @@ providers:
 #                             AllProvidersFailed carrying the last
 #                             upstream error. Default: 2.
 models:
+  # The System One examples above rewrite `judge` to an upstream decision
+  # model. They still need a client-facing model entry for routing:
+  # `POST /v1/systemone {"model": "judge", ...}`.
+  - name: judge
+    primary: oc_go
+    fallback_chain: [typesafe]
+
   - name: claude-haiku-4.6
     primary: deepseek
     fallback_chain:
