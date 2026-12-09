@@ -323,8 +323,7 @@ impl AnthropicProvider {
                 "upstream_body": upstream_body,
             }
         });
-        ProxyError::Upstream {
-            status: 400,
+        ProxyError::ThinkingNotSupported {
             body: friendly.to_string(),
         }
     }
@@ -2002,15 +2001,14 @@ mod tests {
             .err()
             .expect("thinking-mismatch must surface as Err");
         match err {
-            ProxyError::Upstream { status, body } => {
-                assert_eq!(status, 400);
+            ProxyError::ThinkingNotSupported { body } => {
                 let parsed: Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed["error"]["type"], "thinking_not_supported");
                 assert_eq!(parsed["error"]["provider"], "minimax");
                 assert_eq!(parsed["error"]["client_model"], "claude-model");
                 assert_eq!(parsed["error"]["upstream_model"], "claude-model");
             }
-            other => panic!("expected Upstream error, got: {other:?}"),
+            other => panic!("expected ThinkingNotSupported error, got: {other:?}"),
         }
     }
 
@@ -2088,8 +2086,7 @@ mod tests {
             .expect("thinking-mismatch must surface as Err");
 
         match err {
-            ProxyError::Upstream { status, body } => {
-                assert_eq!(status, 400);
+            ProxyError::ThinkingNotSupported { body } => {
                 let parsed: Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(parsed["error"]["type"], "thinking_not_supported");
                 assert_eq!(parsed["error"]["provider"], "minimax");
@@ -2099,7 +2096,7 @@ mod tests {
                 assert!(message.contains("minimax"));
                 assert!(message.contains("rewritten-claude"));
             }
-            other => panic!("expected Upstream error, got: {other:?}"),
+            other => panic!("expected ThinkingNotSupported error, got: {other:?}"),
         }
     }
 

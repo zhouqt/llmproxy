@@ -3571,12 +3571,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 500 from the upstream device-code endpoint is propagated
-            // through `ProxyError::into_response`, not 409 (which is the
-            // "already in progress" branch).
+            // The upstream device-code error is a `reqwest::Error` from
+            // `error_for_status()` and renders as 502 (gateway failure),
+            // not 409 (which is the "already in progress" branch) and not
+            // a proxy-side 500.
             assert_eq!(
                 resp.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "non-conflict bootstrap failure must surface as 5xx, not 409"
             );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
