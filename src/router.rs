@@ -279,12 +279,40 @@ enum ChainEntry {
 
 /// What a failed provider attempt means for the chain.
 enum AttemptOutcome {
-    /// The failure was recorded (and the provider cooled down when the
-    /// error was cooldownable). The caller may retry the same provider
-    /// (non-streaming) or move on to the next one.
-    Recorded,
+    /// The failure was recorded. `cooldown` is the bench the failure
+    /// earns; the caller applies it only when it gives up on this
+    /// provider (retries exhausted, throttled, or moving to the next
+    /// chain entry). Deferring the write is deliberate: an in-place
+    /// retry that succeeds must not leave the provider it just served
+    /// cooling down for the rest of the TTL.
+    Recorded { cooldown: Option<PendingCooldown> },
     /// The error aborts the whole request — it is not a routing event.
     Abort,
+}
+
+/// A cooldown waiting to be written, built by
+/// `record_attempt_error_with` when a failure is recorded.
+struct PendingCooldown {
+    ttl: Duration,
+    status: u16,
+    reason: String,
+}
+
+/// Combine the pending cooldown of an earlier failed attempt with a
+/// later one, keeping the **longer** bench.
+///
+/// A later short failure (5xx, transport) must not shorten a
+/// rate-limit/quota bench earned by an earlier attempt: the provider is
+/// still rate-limited either way, and re-trying it five seconds later
+/// walks straight back into the same wall.
+fn merge_pending_cooldown(
+    current: Option<PendingCooldown>,
+    next: Option<PendingCooldown>,
+) -> Option<PendingCooldown> {
+    match (current, next) {
+        (Some(a), Some(b)) => Some(if b.ttl >= a.ttl { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// A provider error that means "this provider cannot serve this
@@ -765,10 +793,13 @@ impl Router {
                 )
                 .to_string(),
             });
-            self.cooldown
-                .mark_cooldown(name, Duration::from_secs(5), 0, &http_err.to_string())
-                .await;
-            return AttemptOutcome::Recorded;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl: Duration::from_secs(5),
+                    status: 0,
+                    reason: http_err.to_string(),
+                }),
+            };
         }
         let extra = matches!(
             err,
@@ -793,8 +824,13 @@ impl Router {
             } else {
                 Duration::from_secs(5)
             };
-            self.cooldown.mark_cooldown(name, ttl, *status, body).await;
-            return AttemptOutcome::Recorded;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl,
+                    status: *status,
+                    reason: body.clone(),
+                }),
+            };
         }
         if is_model_unsupported(err) {
             // The upstream explicitly told us this provider can't serve
@@ -813,12 +849,27 @@ impl Router {
                 status: *status,
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
-            self.cooldown
-                .mark_cooldown(name, Duration::from_secs(60), *status, body)
-                .await;
-            return AttemptOutcome::Recorded;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl: Duration::from_secs(60),
+                    status: *status,
+                    reason: body.clone(),
+                }),
+            };
         }
         AttemptOutcome::Abort
+    }
+
+    /// Write a recorded failure's cooldown into the cache. Called only
+    /// when the request gives up on the provider — never after an
+    /// in-place retry succeeded, so a healthy provider is not benched
+    /// for an error it recovered from.
+    async fn apply_pending_cooldown(&self, name: &str, pending: Option<PendingCooldown>) {
+        if let Some(p) = pending {
+            self.cooldown
+                .mark_cooldown(name, p.ttl, p.status, &p.reason)
+                .await;
+        }
     }
 
     /// Execute a complete request with retries across the chain.
@@ -880,11 +931,14 @@ impl Router {
             }
 
             // Try the primary provider up to max_retries_per_provider times.
-            // Each attempt that returns a cooldownable error marks the
-            // provider on cooldown and falls through to the next iteration;
-            // when the loop exhausts, control returns to the outer chain
-            // loop which moves to the next provider. We do NOT `break` on
-            // the first error — that's the whole point of this counter.
+            // Each attempt that returns a cooldownable error records the
+            // attempt; the bench it earns is applied only once this
+            // request gives up on the provider, so a successful in-place
+            // retry does not leave it cooling down. When the loop
+            // exhausts, control returns to the outer chain loop which
+            // moves to the next provider. We do NOT `break` on the first
+            // error — that's the whole point of this counter.
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..model.max_retries_per_provider {
                 let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
                     Ok(t) => t,
@@ -923,17 +977,26 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
                             // Non-cooldownable error (e.g., bad request
                             // shape) — return immediately: it is the
                             // client's problem, not a routing event.
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // Retries exhausted (or a local throttle ended them): the
+            // provider has earned its bench now.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             // `max_total` only counts real upstream calls (RouteStep::Failed).
             // Local skips (cooldown / model_rewrite miss) have no upstream
@@ -1069,7 +1132,11 @@ impl Router {
                         .record_attempt_error(name, model, &e, &mut attempts)
                         .await
                     {
-                        AttemptOutcome::Recorded => {
+                        AttemptOutcome::Recorded { cooldown } => {
+                            // No in-place retry on the stream path: this
+                            // request is done with the provider, so its
+                            // bench applies right away.
+                            self.apply_pending_cooldown(name, cooldown).await;
                             last_error = Some(e);
                             continue;
                         }
@@ -1529,6 +1596,9 @@ impl Router {
             } else {
                 model.max_retries_per_provider
             };
+            // The bench a failure earns is applied only when this
+            // request gives up on the provider (see `AttemptOutcome`).
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..attempts_allowed {
                 // Client-side pacing gate, at the same position as on
                 // the Messages path: pre-first-byte, re-acquired on
@@ -1617,14 +1687,23 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // This request is done with the provider: apply the bench
+            // its failures earned.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
             if failed_count >= max_total {
@@ -1779,6 +1858,9 @@ impl Router {
             } else {
                 model.max_retries_per_provider
             };
+            // The bench a failure earns is applied only when this
+            // request gives up on the provider (see `AttemptOutcome`).
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..attempts_allowed {
                 let ticket = match self
                     .acquire_chat_rate_ticket(name, req.raw, token_estimate)
@@ -1845,14 +1927,23 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // This request is done with the provider: apply the bench
+            // its failures earned.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
             if failed_count >= max_total {
@@ -2051,7 +2142,10 @@ impl Router {
                             )
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                // System One has no inner retry loop, so
+                                // the bench applies immediately.
+                                self.apply_pending_cooldown(name, cooldown).await;
                                 last_error = Some(e);
                             }
                             AttemptOutcome::Abort => return Err(e),
@@ -2472,6 +2566,10 @@ mod tests {
                 other => panic!("expected RouteStep::Failed, got {other:?}"),
             }
         }
+        // The two 429s earn a bench, but the provider then served the
+        // request: it must not be cooling down afterwards (the bench is
+        // applied only when the request gives up on the provider).
+        assert!(!router.cooldown().is_cooling_down("primary").await);
         // Touch `.name()` on each mock provider so the trait impl method
         // is not just compiled but actually exercised in this test.
         for (label, expected) in [("primary", "primary"), ("backup", "backup")] {
@@ -3576,6 +3674,100 @@ mod tests {
             assert_eq!(status, 415);
         });
         assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    /// Fails with the given errors in order, then succeeds. Used to
+    /// pin the "later failure must not shorten an earlier bench" rule.
+    struct FailSequenceProvider {
+        name: String,
+        errors: std::sync::Mutex<std::collections::VecDeque<ProxyError>>,
+        call_count: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for FailSequenceProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            match self.errors.lock().unwrap().pop_front() {
+                Some(e) => Err(e),
+                None => Ok(ProviderOutput::Json(serde_json::json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": "m",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))),
+            }
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("unused in this test".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_short_failure_does_not_shorten_an_earlier_long_bench() {
+        // Attempt 1: 429 (long TTL). Attempt 2: 503 (short TTL). The
+        // provider is still rate-limited, so the 60 s bench must win.
+        let base = build_test_router();
+        let mut providers = HashMap::new();
+        providers.insert(
+            "primary".to_string(),
+            Arc::new(FailSequenceProvider {
+                name: "primary".into(),
+                errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                    ProxyError::Upstream {
+                        status: 429,
+                        body: "slow down".into(),
+                    },
+                    ProxyError::Upstream {
+                        status: 503,
+                        body: "blip".into(),
+                    },
+                ])),
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        providers.insert(
+            "backup".to_string(),
+            Arc::new(MockProvider {
+                name: "backup".into(),
+                fail_status: 0,
+                fail_count: 0,
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        let mut cfg = base.config().clone();
+        cfg.models[0].max_retries_per_provider = 2;
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap();
+        let (_out, attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts.len(), 2);
+
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("primary must be cooling down");
+        assert_eq!(*status, 429, "the longer 429 bench must win");
+        assert!(
+            *remaining > Duration::from_secs(30),
+            "expected the 60 s bench, got {remaining:?}"
+        );
     }
 
     #[tokio::test]
