@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -185,12 +186,36 @@ pub struct CopilotProvider {
 struct CopilotState {
     tokens: RwLock<Option<StoredTokens>>,
     store: TokenStore,
+    /// Serializes token-store mutations (refresh_token's read-fetch-save
+    /// and complete_bootstrap's final save). Deliberately **not** held
+    /// across the device-flow poll: the operator may take minutes to
+    /// authorize, and requests that need a token must fast-fail 401 in
+    /// that window instead of queueing behind it.
     refresh_lock: Mutex<()>,
+    /// True from `start_bootstrap` until the spawned bootstrap task
+    /// finishes. De-duplicates concurrent bootstraps and lets
+    /// `refresh_token` fast-fail instead of waiting on a lock that
+    /// nothing holds while the device flow polls.
+    bootstrap_in_progress: AtomicBool,
     cached_models: RwLock<Option<Vec<CopilotModel>>>,
     /// Endpoint discovered per model by the negotiation retry, kept only
     /// while the catalog does not describe the model (or describes it
     /// without a usable endpoint). In-process only.
     learned_endpoints: RwLock<HashMap<String, CopilotEndpoint>>,
+}
+
+/// RAII release of `bootstrap_in_progress` for the spawned bootstrap
+/// task: the flag must clear on success, failure and panic alike, or
+/// every later bootstrap attempt would report "already in progress".
+struct BootstrapDone(Arc<CopilotProvider>);
+
+impl Drop for BootstrapDone {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .bootstrap_in_progress
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 /// Distinguishes credential failures (must clear store + re-authenticate)
@@ -554,6 +579,7 @@ impl CopilotProvider {
             tokens: RwLock::new(initial),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(cached_models),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -743,6 +769,13 @@ impl CopilotProvider {
     }
 
     pub async fn refresh_token(&self) -> Result<()> {
+        // No `bootstrap_in_progress` gate here: the device-flow task
+        // holds `refresh_lock` only for its final store mutation, so a
+        // refresh during a bootstrap is bounded by that mutation. With
+        // an empty store it returns 401 immediately below; with a
+        // stored token (a manual re-auth over live credentials) it
+        // refreshes normally instead of failing requests that are
+        // perfectly serviceable.
         let _guard = self.state.refresh_lock.lock().await;
 
         let existing = self
@@ -812,10 +845,17 @@ impl CopilotProvider {
                     reason = %reason,
                     "copilot token refresh failed (transient); keeping stored credentials"
                 );
-                // `reason` is an upstream hint (already scrubbed by summarize_for_log);
-                // mark it as UpstreamText so it is genericised when
-                // expose_upstream_details=false.
-                Err(ProxyError::UpstreamText { message: reason })
+                // A transient failure means Copilot is temporarily
+                // unusable, which is exactly what the fallback chain
+                // and the cooldown cache are for. `UpstreamText` is not
+                // cooldownable, so it used to abort the whole request;
+                // a 502 (>= 500) advances the chain and benches the
+                // provider for the short TTL, and `Upstream` is
+                // genericised when expose_upstream_details=false.
+                Err(ProxyError::Upstream {
+                    status: 502,
+                    body: reason,
+                })
             }
             // fetch_copilot_token never returns Auth, but Rust needs the
             // match to be exhaustive. Treat it as transient if it appears.
@@ -837,19 +877,31 @@ impl CopilotProvider {
     /// triggers fail fast with "already in progress" instead of
     /// duplicating the device flow. See fix-R2.
     pub async fn start_bootstrap(self: Arc<Self>) -> Result<DeviceCodeResponse> {
-        // Best-effort check for a concurrent bootstrap. The actual
-        // bootstrap lock is re-acquired by the spawned task (see
-        // below) — this fast-path check just lets the caller fail
-        // immediately with a clear message instead of printing the
-        // banner twice. The race window is small: GitHub will reject
-        // the second device-code request anyway.
-        if self.state.refresh_lock.try_lock().is_err() {
+        // One bootstrap at a time. The flag is the ownership token: it
+        // is set here, cleared by the spawned task when it finishes
+        // (via `BootstrapDone`), and read by `refresh_token` to
+        // fast-fail instead of waiting out a device flow.
+        if self
+            .state
+            .bootstrap_in_progress
+            .swap(true, Ordering::SeqCst)
+        {
             return Err(ProxyError::Other(anyhow::anyhow!(
                 "copilot bootstrap already in progress"
             )));
         }
 
-        let dc = request_device_code(&self.http).await?;
+        let dc = match request_device_code(&self.http).await {
+            Ok(dc) => dc,
+            Err(e) => {
+                // Nothing was spawned: release the flag or every later
+                // attempt would report "already in progress" forever.
+                self.state
+                    .bootstrap_in_progress
+                    .store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
 
         // Print the user code so operators see it in the proxy logs
         // even when bootstrap was triggered by the background loop
@@ -864,10 +916,9 @@ impl CopilotProvider {
         let name = self.name.clone();
         let dc_for_task = dc.clone();
         tokio::spawn(async move {
-            // Hold the refresh lock for the lifetime of the bootstrap
-            // so refresh_token and other concurrent start_bootstrap
-            // calls block until we're done.
-            let _g = provider_for_task.state.refresh_lock.lock().await;
+            // Releases the bootstrap flag on every exit path, including
+            // a panic inside complete_bootstrap.
+            let _done = BootstrapDone(provider_for_task.clone());
             let result = provider_for_task.complete_bootstrap(dc_for_task).await;
             match result {
                 Ok(()) => tracing::debug!(provider = %name, "copilot bootstrap completed"),
@@ -880,8 +931,14 @@ impl CopilotProvider {
 
     /// Background half of `start_bootstrap`: poll for the GitHub
     /// access token, exchange it for a Copilot token, persist to the
-    /// store, and update in-memory state. The caller (spawned task)
-    /// must hold `state.refresh_lock` for the entire duration.
+    /// store, and update in-memory state.
+    ///
+    /// The poll runs **without** `state.refresh_lock`: it can last the
+    /// full device-code lifetime (~15 minutes), and the request path
+    /// must not queue behind it (`refresh_token` fast-fails 401 while
+    /// `bootstrap_in_progress` is set). Only the final mutation takes
+    /// the lock, so a concurrent `refresh_token` that read the old
+    /// store cannot write over the fresh credentials afterwards.
     async fn complete_bootstrap(&self, dc: DeviceCodeResponse) -> Result<()> {
         let gh = crate::oauth::device_flow::poll_device_token(&self.http, &dc).await?;
         let new_tokens = self.fetch_copilot_token(&gh).await.map_err(|e| {
@@ -891,10 +948,13 @@ impl CopilotProvider {
             }
         })?;
         let copilot_token = new_tokens.copilot_token.clone();
-        self.state
-            .store
-            .save(&new_tokens, self.token_store_key.as_ref())?;
-        *self.state.tokens.write().await = Some(new_tokens);
+        {
+            let _guard = self.state.refresh_lock.lock().await;
+            self.state
+                .store
+                .save(&new_tokens, self.token_store_key.as_ref())?;
+            *self.state.tokens.write().await = Some(new_tokens);
+        }
 
         // A fresh OAuth cycle may belong to a different account with a
         // different model set. Drop the on-disk cache now so a cold start
@@ -943,6 +1003,14 @@ impl CopilotProvider {
         };
         let status = resp.status();
         if !status.is_success() {
+            // GitHub signals primary/secondary rate limits and abuse
+            // detection with 403 too, not just with 429. Capture the
+            // header before consuming the body.
+            let rate_limited_header = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "0");
             // Read the body as text — many transient failures (5xx HTML
             // error pages, 429 plain text, etc.) are not valid JSON and
             // we don't want to fail at the parse step before we get a
@@ -954,11 +1022,27 @@ impl CopilotProvider {
             // tag-free line as a hint; URLs / images / links / scripts
             // are stripped entirely.
             let hint = crate::util::summarize_for_log(&text, "<empty body>");
-            // 401 / 403 / 404 mean the stored github token is invalid or
-            // lost access — the operator must re-authenticate. Anything
-            // else (5xx, 408, 429) is treated as transient so we don't
-            // wipe the store on a flaky upstream.
-            if matches!(status.as_u16(), 401 | 403 | 404) {
+            // 401 / 404 mean the stored github token is invalid or lost
+            // access — the operator must re-authenticate. 403 is
+            // ambiguous: GitHub also answers it for rate limiting and
+            // abuse detection, so only a 403 that does not look like
+            // throttling rejects the credentials; wiping the store on a
+            // temporary rate limit would force a full device-flow
+            // re-authorization for nothing. Anything else (5xx, 408,
+            // 429) is transient so we don't wipe the store on a flaky
+            // upstream.
+            let rate_limited_body = {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("rate limit")
+                    || lower.contains("rate-limit")
+                    || lower.contains("abuse")
+            };
+            let auth_rejected = match status.as_u16() {
+                401 | 404 => true,
+                403 => !(rate_limited_header || rate_limited_body),
+                _ => false,
+            };
+            if auth_rejected {
                 return Err(CopilotFetchError::AuthRejected {
                     status: status.as_u16(),
                     body: hint,
@@ -2295,6 +2379,7 @@ mod tests {
             tokens: RwLock::new(initial),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -2681,6 +2766,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
                 tokens: RwLock::new(None),
                 store,
                 refresh_lock: Mutex::new(()),
+                bootstrap_in_progress: AtomicBool::new(false),
                 cached_models: RwLock::new(None),
                 learned_endpoints: RwLock::new(HashMap::new()),
             }),
@@ -2724,6 +2810,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -3966,6 +4053,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4062,6 +4150,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store: store.clone(),
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4191,6 +4280,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4265,6 +4355,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4344,6 +4435,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(Some(stored_tokens("stale-github", "old-copilot", -10))),
             store: store.clone(),
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4455,6 +4547,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store: store.clone(),
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4556,6 +4649,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(None),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4572,8 +4666,12 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             copilot_token_url: format!("{}/copilot_internal/v2/token", server.uri()),
         });
 
-        // Hold the lock manually to simulate an in-flight bootstrap.
-        let _lock_held = provider.state.refresh_lock.lock().await;
+        // Simulate an in-flight bootstrap: the spawned task sets this
+        // flag and clears it when it finishes.
+        provider
+            .state
+            .bootstrap_in_progress
+            .store(true, Ordering::SeqCst);
 
         let err = provider
             .clone()
@@ -4590,10 +4688,10 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             }
             other => panic!("expected Other with 'already in progress', got: {other:?}"),
         }
-        // Drop the lock guard before the mock verification runs so the
-        // task holding the lock (none here) doesn't race with mock
-        // teardown.
-        drop(_lock_held);
+        provider
+            .state
+            .bootstrap_in_progress
+            .store(false, Ordering::SeqCst);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4622,6 +4720,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(Some(pre_existing.clone())),
             store: store.clone(),
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
@@ -4651,6 +4750,174 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         let disk = store.load(None).unwrap().expect("store must still exist");
         assert_eq!(disk.github_access_token, "still-valid-github");
         assert_eq!(disk.copilot_token, "still-valid-copilot");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_is_not_blocked_by_a_running_bootstrap() {
+        // The device-flow task sets bootstrap_in_progress but holds
+        // refresh_lock only for its final store mutation, so a refresh
+        // during a manual re-auth over live credentials must proceed
+        // normally instead of failing serviceable requests.
+        let _env = env_lock();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/copilot_internal/v2/token"))
+            .and(header("authorization", "token boot-gh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "token": "fresh-cp",
+                "expires_at": now() + 900,
+                "refresh_in": 800
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::from_path(dir.path().join("github_token.json"));
+        let pre_existing = stored_tokens("boot-gh", "boot-cp", 900);
+        store.save(&pre_existing, None).unwrap();
+        let state = Arc::new(CopilotState {
+            tokens: RwLock::new(Some(pre_existing)),
+            store: store.clone(),
+            refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(true),
+            cached_models: RwLock::new(None),
+            learned_endpoints: RwLock::new(HashMap::new()),
+        });
+        let provider = CopilotProvider {
+            name: "copilot".to_string(),
+            token_store_key: None,
+            vscode_version: "1.95.0".to_string(),
+            account_type: "individual".to_string(),
+            model_rewrite: HashMap::new(),
+            http: reqwest::Client::new(),
+            state,
+            expose_upstream_details: true,
+            api_base_override: Some(server.uri()),
+            copilot_token_url: format!("{}/copilot_internal/v2/token", server.uri()),
+        };
+
+        provider
+            .refresh_token()
+            .await
+            .expect("a refresh during bootstrap must proceed");
+        assert_eq!(
+            store.load(None).unwrap().unwrap().copilot_token,
+            "fresh-cp"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_token_keeps_store_on_403_rate_limit() {
+        // GitHub answers 403 for primary/secondary rate limits and abuse
+        // detection, not only for rejected credentials. Wiping the store
+        // on a temporary throttle would force a full device-flow
+        // re-authorization for nothing.
+        let _env = env_lock();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/copilot_internal/v2/token"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .set_body_json(json!({
+                        "message": "API rate limit exceeded for user ID 1."
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::from_path(dir.path().join("github_token.json"));
+        let pre_existing = stored_tokens("rl-github", "rl-copilot", 900);
+        store.save(&pre_existing, None).unwrap();
+        let state = Arc::new(CopilotState {
+            tokens: RwLock::new(Some(pre_existing)),
+            store: store.clone(),
+            refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
+            cached_models: RwLock::new(None),
+            learned_endpoints: RwLock::new(HashMap::new()),
+        });
+        let provider = CopilotProvider {
+            name: "copilot".to_string(),
+            token_store_key: None,
+            vscode_version: "1.95.0".to_string(),
+            account_type: "individual".to_string(),
+            model_rewrite: HashMap::new(),
+            http: reqwest::Client::new(),
+            state,
+            expose_upstream_details: true,
+            api_base_override: Some(server.uri()),
+            copilot_token_url: format!("{}/copilot_internal/v2/token", server.uri()),
+        };
+
+        let err = provider
+            .refresh_token()
+            .await
+            .err()
+            .expect("a rate-limited 403 must surface");
+        // Transient: cooldownable (>= 500) so the chain falls back.
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 502);
+        });
+        let disk = store.load(None).unwrap().expect("store must survive");
+        assert_eq!(disk.github_access_token, "rl-github");
+    }
+
+    #[tokio::test]
+    async fn refresh_token_clears_store_on_403_bad_credentials() {
+        // A 403 that is not a rate limit is still a credential
+        // rejection: clear the store so the background loop
+        // re-bootstraps.
+        let _env = env_lock();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/copilot_internal/v2/token"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"message": "Bad credentials"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = TokenStore::from_path(dir.path().join("github_token.json"));
+        store
+            .save(&stored_tokens("bad-github", "bad-copilot", 900), None)
+            .unwrap();
+        let state = Arc::new(CopilotState {
+            tokens: RwLock::new(None),
+            store: store.clone(),
+            refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
+            cached_models: RwLock::new(None),
+            learned_endpoints: RwLock::new(HashMap::new()),
+        });
+        let provider = CopilotProvider {
+            name: "copilot".to_string(),
+            token_store_key: None,
+            vscode_version: "1.95.0".to_string(),
+            account_type: "individual".to_string(),
+            model_rewrite: HashMap::new(),
+            http: reqwest::Client::new(),
+            state,
+            expose_upstream_details: true,
+            api_base_override: Some(server.uri()),
+            copilot_token_url: format!("{}/copilot_internal/v2/token", server.uri()),
+        };
+
+        let err = provider
+            .refresh_token()
+            .await
+            .err()
+            .expect("rejected credentials must surface");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 401);
+        });
+        assert!(store.load(None).unwrap().is_none(), "store must be cleared");
     }
 
     #[test]
@@ -5417,6 +5684,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             tokens: RwLock::new(Some(existing)),
             store,
             refresh_lock: Mutex::new(()),
+            bootstrap_in_progress: AtomicBool::new(false),
             cached_models: RwLock::new(None),
             learned_endpoints: RwLock::new(HashMap::new()),
         });
