@@ -188,6 +188,33 @@ else
     fail "the seal cannot be used on this machine" 1
 fi
 
+# --- policy enforcement ------------------------------------------------
+# The unseal test above presents the PCR policy, so it cannot tell an
+# object that *requires* the policy from one that merely *carries* it.
+# A seal made with an older deploy/seal.sh passed no -a and relied on
+# tpm2_create clearing `userwithauth` implicitly when a policy is
+# given. The documented default set does include it, so a tool version
+# that keeps it would produce an object whose empty authValue opens a
+# policy-less unseal -- the PCR binding would be advisory only. Probe
+# the negative explicitly.
+echo
+echo "==> policy enforcement"
+if ! tpm2_load -C "$PARENT" -u "$PUB" -r "$PRIV" -c "$TMP/seal.ctx" > /dev/null 2>&1; then
+    fail "could not load a chunk for the policy enforcement check" 2
+fi
+if tpm2_unseal -c "$TMP/seal.ctx" -p '' > /dev/null 2>&1; then
+    tpm2_flushcontext -t 2>/dev/null || true
+    rm -f "$TMP/seal.ctx"
+    echo "    NOT enforced -- a chunk unseals without the PCR policy"
+    echo "    the TPM would release this blob to anyone who can load it,"
+    echo "    whatever the PCRs say; this seal predates the attribute fix"
+    echo "    remedy: re-seal on this host with the current deploy/seal.sh"
+    fail "the seal does not enforce its PCR policy" 1
+fi
+tpm2_flushcontext -t 2>/dev/null || true
+rm -f "$TMP/seal.ctx"
+echo "    enforced -- a policy-less unseal is refused"
+
 echo
 echo "OK: the seal is intact and unseals here."
 echo "    (the container will do the same at start-up)"

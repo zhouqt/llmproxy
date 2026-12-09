@@ -129,6 +129,7 @@ while [ "$i" -lt "$nchunks" ]; do
     idx=$(printf '%04d' "$i")
     dd if="$PLAINTEXT_ENV" bs=128 skip="$i" count=1 2>/dev/null \
       | tpm2_create -C 0x81000001 -g sha256 \
+                    -a "fixedtpm|fixedparent|adminwithpolicy|noda" \
                     -u "llmproxy.$idx.pub" -r "llmproxy.$idx.priv" \
                     -L pcr.policy -i- > /dev/null
     tpm2_flushcontext -t
@@ -153,6 +154,25 @@ Two details that are easy to get wrong:
   the third container start fail with `0x902` while the first two look
   fine. The entrypoint flushes on every exit path for the same reason.
 
+A third one is worth spelling out even though the current tool version
+happens to get it right: **the object attributes must make the policy
+mandatory.** `tpm2_create` documents a default set that includes
+`userwithauth`; tpm2-tools 5.7 clears it when `-L`/`-i` are given (the
+sealed object comes out as `fixedtpm|fixedparent`), so a seal made by
+the old script refuses a policy-less unseal on this host. That clearing
+is tool behaviour, not part of the interface: on a version that keeps
+`userwithauth`, the empty authValue would let anyone who can load the
+blob unseal it with no policy session at all, and the PCR binding would
+protect nothing. Passing `-a "fixedtpm|fixedparent|adminwithpolicy|noda"`
+makes the policy session the only authorization, independent of the
+tool version. `sensitivedataorigin` is deliberately absent: the payload
+comes from `-i` (outside the TPM), and the TPM rejects that
+combination with `TPM_RC_ATTRIBUTES` (`0x2C2`, "inconsistent
+attributes"). Both `deploy/seal.sh` and `deploy/seal-check.sh` assert
+the negative case (a policy-less `tpm2_unseal` with the empty authValue
+must fail), because the ordinary round trip presents the policy and
+cannot tell the two cases apart.
+
 Verify the round trip before starting the container:
 
 ```bash
@@ -168,9 +188,19 @@ unseal_stream() {
 }
 [ "$(unseal_stream | sha256sum)" = "$(sha256sum < "$PLAINTEXT_ENV")" ] \
     && echo "OK: seal/unseal round trip matches" || echo "MISMATCH"
+
+# And the negative: the policy must be *required*, not merely present.
+# A policy-less unseal with the empty authValue has to fail.
+tpm2_load -C 0x81000001 -u llmproxy.0000.pub -r llmproxy.0000.priv -c /tmp/seal.ctx > /dev/null
+tpm2_unseal -c /tmp/seal.ctx -p '' > /dev/null 2>&1 \
+    && echo "ERROR: unseals without the policy" || echo "OK: policy enforced"
+tpm2_flushcontext -t
+rm -f /tmp/seal.ctx
 ```
 
-The same check is what `deploy/seal.sh` runs automatically after sealing.
+The same checks are what `deploy/seal.sh` runs automatically after
+sealing, and what `deploy/seal-check.sh` re-runs before a container
+start.
 
 ### Which PCRs
 
@@ -490,6 +520,7 @@ writable layer (i.e. onto the host disk, at
 | `tpm2_load` fails, handle invalid | Persistent `0x81000001` gone (vTPM state lost) | Re-seal, then recreate the container |
 | `tpm2_unseal` fails, policy check | PCR 0/7 changed (firmware or Secure Boot update) | Confirm with `tpm2_pcrread sha256:0,7`, re-seal |
 | `Esys_Unseal(0x99D) - a policy check failed` | The boot state moved after the seal (firmware update, Secure Boot/dbx change), or the seal directory came from another machine | Run `deploy/seal-check.sh deploy/secrets/seal`; it prints the sealed and the current PCR values. Re-seal on this host and recreate the container |
+| `deploy/seal-check.sh` reports `NOT enforced` | The sealed objects accept a policy-less unseal (the tool version that sealed them kept `userwithauth`), so the PCR binding is advisory only | Re-seal on this host with the current `deploy/seal.sh`, which passes the policy-only attribute set explicitly |
 | Third consecutive start fails, `0x902` | Transient slots leaked | The entrypoint flushes on exit; if it recurs, check for other `tpm2_*` users on the host |
 | `ERROR: /run/llmproxy is not on a tmpfs` | `tmpfs:` missing from the compose service | Restore it; do not "fix" this by disabling the check |
 | `ERROR: /run/llmproxy is on a read-only mount` | The payload path sits under a mount podman reserves (`/run/secrets`, `/run/.containerenv`) | Move the payload to a directory of your own (`/run/llmproxy`) and point `LLMPROXY_KEYS` and `secrets.file.path` at it |
