@@ -259,6 +259,16 @@ where
         // consumed by the body extractor.
         let client_session = client_session_of(req.headers());
         let AppJson(mut request) = AppJson::<MessagesRequest>::from_request(req, state).await?;
+        // The model string is client-controlled and lands in the usage
+        // ring and every request log line; reject an absurd one here,
+        // before either can hold it.
+        if !crate::util::model_name_in_bounds(&request.model) {
+            log_rejection("model_too_long", None, None);
+            return Err(ProxyError::BadRequest(format!(
+                "model name must not exceed {} bytes",
+                crate::util::MAX_MODEL_NAME_LEN
+            )));
+        }
         request.client_session = client_session;
         Ok(AppMessages(request))
     }
@@ -572,6 +582,30 @@ mod tests {
             HeaderValue::from_str(&"x".repeat(MAX_CLIENT_SESSION_LEN)).unwrap(),
         );
         assert!(client_session_of(&h).is_some());
+    }
+
+    #[tokio::test]
+    async fn app_messages_rejects_an_over_long_model_name() {
+        // A client-supplied model of body-limit size would otherwise be
+        // copied into the usage ring and every request log line.
+        let long = "m".repeat(crate::util::MAX_MODEL_NAME_LEN + 1);
+        let body = format!(r#"{{"model":"{long}","max_tokens":8,"messages":[]}}"#);
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .expect("request builds");
+        axum::extract::DefaultBodyLimit::max(1 << 20).apply(&mut req);
+        let err = AppMessages::from_request(req, &())
+            .await
+            .expect_err("an over-long model must be rejected");
+        match err {
+            ProxyError::BadRequest(msg) => {
+                assert!(msg.contains("model name"), "got {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
     }
 
     #[tokio::test]
