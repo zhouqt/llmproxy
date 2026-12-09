@@ -84,6 +84,13 @@ impl<'a> SystemOneInbound<'a> {
                 return Err(invalid(vec!["body", "model"], "Field required", "missing"));
             }
         };
+        if !crate::util::model_name_in_bounds(model) {
+            return Err(invalid(
+                vec!["body", "model"],
+                "String should have at most 256 characters",
+                "string_too_long",
+            ));
+        }
         if !obj.contains_key("state") {
             return Err(invalid(vec!["body", "state"], "Field required", "missing"));
         }
@@ -249,6 +256,21 @@ mod tests {
                 assert_eq!(detail[0]["loc"], json!(["body", "model"]));
                 assert_eq!(detail[0]["type"], "string_type");
             });
+    }
+
+    #[test]
+    fn over_long_model_is_a_schema_failure() {
+        let mut raw = body();
+        raw["model"] = json!("m".repeat(crate::util::MAX_MODEL_NAME_LEN + 1));
+        expect_variant!(parse(&raw, &HeaderMap::new()).unwrap_err(),
+            ProxyError::SystemOneValidation { detail } => {
+                assert_eq!(detail[0]["loc"], json!(["body", "model"]));
+                assert_eq!(detail[0]["type"], "string_too_long");
+            });
+        // Exactly at the cap is accepted.
+        let mut raw = body();
+        raw["model"] = json!("m".repeat(crate::util::MAX_MODEL_NAME_LEN));
+        assert!(parse(&raw, &HeaderMap::new()).is_ok());
     }
 
     #[test]

@@ -60,6 +60,12 @@ impl<'a> ChatInbound<'a> {
                 ))
             }
         };
+        if !crate::util::model_name_in_bounds(model) {
+            return Err(ProxyError::BadRequest(format!(
+                "`model` must not exceed {} bytes",
+                crate::util::MAX_MODEL_NAME_LEN
+            )));
+        }
         match obj.get("messages") {
             Some(Value::Array(_)) => {}
             Some(_) => {
@@ -127,6 +133,20 @@ mod tests {
         expect_variant!(err, ProxyError::BadRequest(msg) => {
             assert!(msg.contains("model"), "{msg}");
         });
+    }
+
+    #[test]
+    fn over_long_model_is_a_bad_request() {
+        let long = "m".repeat(crate::util::MAX_MODEL_NAME_LEN + 1);
+        let body = json!({"model": long, "messages": []});
+        let err = parse(&body).unwrap_err();
+        expect_variant!(err, ProxyError::BadRequest(msg) => {
+            assert!(msg.contains("must not exceed"), "{msg}");
+        });
+        // Exactly at the cap is accepted.
+        let ok = "m".repeat(crate::util::MAX_MODEL_NAME_LEN);
+        let body = json!({"model": ok, "messages": []});
+        assert!(parse(&body).is_ok());
     }
 
     #[test]

@@ -1276,6 +1276,15 @@ impl Router {
         limiter.acquire(est).await.map(Some)
     }
 
+    /// Ceiling on the output-token reserve in the pre-dispatch estimate.
+    ///
+    /// `max_tokens` / `max_output_tokens` come from the raw client body
+    /// and are unvalidated `u64`s there; `u64::MAX` would make the
+    /// estimate (and the window arithmetic) nonsense. No real model
+    /// generates anywhere near this, and the figure only shapes the
+    /// tpm pacing charge, so clamping it is safe.
+    const MAX_OUTPUT_RESERVE: u64 = 1_000_000;
+
     /// [`Router::chain_token_estimate`] for the Responses route.
     ///
     /// Same shape as the Messages estimate: the request-text heuristic
@@ -1308,7 +1317,8 @@ impl Router {
         let reserve = raw
             .get("max_output_tokens")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(Self::MAX_OUTPUT_RESERVE);
         input.saturating_add(reserve)
     }
 
@@ -1349,7 +1359,8 @@ impl Router {
                 raw.get("max_tokens")
                     .and_then(serde_json::Value::as_u64)
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(Self::MAX_OUTPUT_RESERVE);
         input.saturating_add(reserve)
     }
 
@@ -5833,6 +5844,18 @@ mod tests {
         assert_eq!(Router::chat_text_estimate(&with_max_tokens), input + 10);
         assert_eq!(Router::chat_text_estimate(&null_completion), input + 10);
         assert_eq!(Router::chat_text_estimate(&no_reserve), input);
+
+        // An absurd reserve is clamped so the estimate (and the tpm
+        // window arithmetic) never sees u64::MAX.
+        let absurd = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": u64::MAX,
+        });
+        assert_eq!(
+            Router::chat_text_estimate(&absurd),
+            input + Router::MAX_OUTPUT_RESERVE
+        );
     }
 
     #[test]

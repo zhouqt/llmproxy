@@ -395,7 +395,12 @@ impl ProviderLimiter {
             }
         }
         if let Some(tpm) = self.tpm {
-            if st.tok_sum + est_tokens > tpm {
+            // Saturating: `est_tokens` is derived from a
+            // client-controlled `max_tokens` field on the raw-JSON
+            // routes, and a plain `+` panicked (debug) or wrapped
+            // (release) on `u64::MAX`. An oversized estimate should
+            // throttle, never corrupt the window.
+            if st.tok_sum.saturating_add(est_tokens) > tpm {
                 // `None` means even an empty window cannot fit the
                 // estimate (est > tpm): no wait makes it fit, so the
                 // only outcome is to throttle — return `Never` now
@@ -413,7 +418,7 @@ impl ProviderLimiter {
                 st.reqs.push_back((id, now));
             }
             if self.tpm.is_some() {
-                st.tok_sum += est_tokens;
+                st.tok_sum = st.tok_sum.saturating_add(est_tokens);
                 st.toks.push_back(TokEntry {
                     id,
                     at: now,
@@ -451,7 +456,7 @@ fn token_eta(
     let mut sum = tok_sum;
     for e in toks.iter() {
         sum = sum.saturating_sub(e.tokens);
-        if sum + est <= tpm {
+        if sum.saturating_add(est) <= tpm {
             return Some((e.at + WINDOW).saturating_duration_since(now));
         }
     }
@@ -745,6 +750,27 @@ mod tests {
         // The failed request must not have charged anything.
         let st = lim.state.lock().unwrap();
         assert_eq!(st.tok_sum, 0, "throttled request leaves no charge");
+    }
+
+    #[tokio::test]
+    async fn u64_max_estimate_throttles_without_overflowing() {
+        // `max_tokens: u64::MAX` in a raw Chat body makes the estimate
+        // saturate at u64::MAX. The window arithmetic must treat that as
+        // "never fits" (throttle) instead of panicking on `+` in debug
+        // or wrapping in release and admitting a request it must
+        // refuse.
+        let lim = limiter(None, Some(1000), None, Some(0));
+        let charged = lim.acquire(10).await.expect("first request fits");
+        let err = lim
+            .acquire(u64::MAX)
+            .await
+            .expect_err("u64::MAX can never fit");
+        assert_eq!(err.eta, Duration::ZERO);
+        let st = lim.state.lock().unwrap();
+        assert_eq!(st.tok_sum, 10, "the oversized estimate charged nothing");
+        drop(st);
+        // The window still works for ordinary requests after settling.
+        charged.settle(10);
     }
 
     #[tokio::test]
