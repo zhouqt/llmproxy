@@ -999,16 +999,18 @@ where
                     continue;
                 }
             };
-            if looks_like_error_envelope(&parsed) {
-                let message = parsed
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream error");
+            // `chat_stream_error` recognises every in-stream error
+            // shape: a nested object, a bare string (`{"error":"..."}`),
+            // a top-level `{"type":"error",...}` and vLLM's
+            // `{"object":"error",...}`. The old `looks_like_error_envelope`
+            // check required an object-valued `error`, so the other
+            // shapes fell through to the ChatChunk parse (every field
+            // defaults) and finished as a successful empty response.
+            if let Some((message, _code)) = chat_stream_error(&parsed) {
                 // `expose_upstream_details=false` keeps upstream text from the client
                 // (this frame is Ok(bytes), invisible to the server-level handling).
                 let message = if self.expose_upstream_details {
-                    message.to_string()
+                    message
                 } else {
                     crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
                 };
@@ -1137,6 +1139,13 @@ fn chat_stream_error(v: &Value) -> Option<(String, Option<String>)> {
             .and_then(|e| text(e, "code"))
             .or_else(|| text(v, "code"));
         return Some((message, code));
+    }
+    // vLLM-style error frame: `{"object":"error","message":…}`.
+    if v.get("object").and_then(Value::as_str) == Some("error") {
+        return Some((
+            text(v, "message").unwrap_or_else(|| "upstream error".to_string()),
+            text(v, "code"),
+        ));
     }
     match v.get("error") {
         Some(Value::Object(err)) => Some((
@@ -1784,6 +1793,38 @@ mod tests {
             assert_eq!(status, 400);
             assert!(body.contains("model not found"));
         });
+    }
+
+    #[tokio::test]
+    async fn adapter_treats_every_in_stream_error_shape_as_terminal() {
+        // A nested object, a bare string, a top-level type:"error" and
+        // vLLM's object:"error" are all failures. The old object-only
+        // check let the others fall through to ChatChunk (every field
+        // defaults) and finish as a successful empty response.
+        for payload in [
+            r#"{"error":{"message":"boom","type":"invalid_request_error"}}"#,
+            r#"{"error":"quota exceeded"}"#,
+            r#"{"type":"error","error":{"message":"boom"}}"#,
+            r#"{"object":"error","message":"boom","code":503}"#,
+        ] {
+            let chunks: Vec<reqwest::Result<Bytes>> = vec![
+                Ok(Bytes::from(format!("data: {payload}\n\n"))),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ];
+            let mut adapter = OpenAiSseToAnthropic::new(stream::iter(chunks), "model");
+            let mut encoded = String::new();
+            while let Some(item) = adapter.next().await {
+                encoded.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
+            }
+            assert!(
+                encoded.contains("event: error"),
+                "payload {payload} produced {encoded}"
+            );
+            assert!(
+                !encoded.contains("event: message_stop"),
+                "payload {payload} must not finish as a success: {encoded}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -62,6 +62,11 @@ pub struct AnthropicProvider {
     /// User-Agent applies and nothing else is sent.
     identity: OutboundIdentity,
     http: reqwest::Client,
+    /// `server.expose_upstream_details`. The Messages route's HTTP
+    /// errors are genericised by the server, but an `event: error`
+    /// frame inside a 200 SSE body is `Ok(bytes)` and never reaches
+    /// that code — so the passthrough stream must be scrubbed here.
+    expose_upstream_details: bool,
 }
 
 /// Which field `apply_thinking_when_absent` wrote into the outbound
@@ -142,7 +147,13 @@ impl AnthropicProvider {
             thinking_when_absent,
             identity: OutboundIdentity::default(),
             http,
+            expose_upstream_details: true,
         })
+    }
+
+    /// Sets `server.expose_upstream_details` (`providers::build`).
+    pub fn set_expose_upstream_details(&mut self, expose: bool) {
+        self.expose_upstream_details = expose;
     }
 
     /// Test-only constructor that bypasses the `is_openrouter` host
@@ -174,6 +185,7 @@ impl AnthropicProvider {
             thinking_when_absent,
             identity: OutboundIdentity::default(),
             http,
+            expose_upstream_details: true,
         })
     }
 
@@ -594,9 +606,19 @@ impl Provider for AnthropicProvider {
                 // never falls back. Make it an upstream error instead.
                 let resp = crate::providers::reject_json_stream(resp).await?;
                 let stream = resp.bytes_stream();
-                return Ok(ProviderOutput::Stream(Box::new(PassthroughSse {
-                    inner: stream,
-                })));
+                if self.expose_upstream_details {
+                    return Ok(ProviderOutput::Stream(Box::new(PassthroughSse {
+                        inner: stream,
+                    })));
+                }
+                // The `event: error` frames inside a 200 SSE body are
+                // `Ok(bytes)` and never reach the server's error
+                // rendering, so `expose_upstream_details=false` must be
+                // applied here (same treatment the Responses/Chat
+                // passthroughs get).
+                return Ok(ProviderOutput::Stream(Box::new(
+                    crate::providers::PassthroughErrorScrub::new(stream, false),
+                )));
             }
             let text = resp.text().await?;
 
@@ -1377,6 +1399,87 @@ mod tests {
             .expect("an error envelope is not a message");
         expect_variant!(err, ProxyError::Upstream { status, .. } => {
             assert_eq!(status, 400);
+        });
+    }
+
+    #[tokio::test]
+    async fn stream_scrubs_in_band_error_frames_when_details_are_hidden() {
+        // An `event: error` frame inside a 200 SSE body never reaches
+        // the server's error rendering; with details hidden the
+        // passthrough stream itself must hide the upstream wording.
+        let server = MockServer::start().await;
+        let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"quota exhausted for account foo\"}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let mut provider = AnthropicProvider::new(
+            "router".to_string(),
+            secret_string("key"),
+            format!("{}/v1", server.uri()),
+            empty_rewrite(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        provider.set_expose_upstream_details(false);
+
+        let output = provider
+            .stream(&request(true), &empty_rewrite())
+            .await
+            .unwrap();
+        expect_variant!(output, ProviderOutput::Stream(mut output) => {
+            let mut bytes = Vec::new();
+            while let Some(item) = output.next().await {
+                bytes.extend_from_slice(&item.unwrap());
+            }
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("event: error"), "got {text}");
+            assert!(
+                !text.contains("quota exhausted for account foo"),
+                "upstream wording leaked: {text}"
+            );
+            assert!(
+                text.contains(crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE),
+                "generic wording missing: {text}"
+            );
+            // The Anthropic envelope shape is preserved.
+            assert!(text.contains("overloaded_error"), "type must survive: {text}");
+        });
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_in_band_error_frames_when_details_are_exposed() {
+        let server = MockServer::start().await;
+        let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"quota exhausted for account foo\"}}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new(
+            "router".to_string(),
+            secret_string("key"),
+            format!("{}/v1", server.uri()),
+            empty_rewrite(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let output = provider
+            .stream(&request(true), &empty_rewrite())
+            .await
+            .unwrap();
+        expect_variant!(output, ProviderOutput::Stream(mut output) => {
+            let mut bytes = Vec::new();
+            while let Some(item) = output.next().await {
+                bytes.extend_from_slice(&item.unwrap());
+            }
+            assert!(String::from_utf8(bytes).unwrap().contains("quota exhausted for account foo"));
         });
     }
 
