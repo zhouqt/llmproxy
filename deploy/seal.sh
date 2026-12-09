@@ -38,6 +38,24 @@ CHUNK=128
 # 7 = Secure Boot policy. See docs/tpm-sealed-secrets-deploy.md.
 PCR_LIST="sha256:0,7"
 
+# Object attributes for every sealed chunk, spelled out on purpose.
+# tpm2_create documents a default set that includes `userwithauth`;
+# tpm2-tools 5.7 happens to clear it when `-L`/`-i` are given (the
+# sealed object comes out as fixedtpm|fixedparent), so the old call
+# that passed no -a did enforce the policy on this host. That clearing
+# is tool behaviour, not a guarantee of the interface -- on a version
+# that keeps userwithauth, the empty authValue would let anyone who can
+# load the blob unseal it with no policy session at all. Spell out the
+# policy-only set: `adminwithpolicy` without `userwithauth` makes the
+# policy session the only authorization, and the negative check below
+# asserts it. `noda` keeps the empty-authValue object out of
+# dictionary-attack lockout.
+#
+# `sensitivedataorigin` is deliberately absent: the payload comes from
+# `-i`, i.e. from outside the TPM, and the TPM rejects the combination
+# with TPM_RC_ATTRIBUTES (0x2C2, "inconsistent attributes").
+SEAL_ATTRS="fixedtpm|fixedparent|adminwithpolicy|noda"
+
 usage() {
     echo "usage: $0 <plaintext.env> [seal-dir]" >&2
     exit 2
@@ -155,6 +173,7 @@ while [ "$i" -lt "$NCHUNKS" ]; do
     # status (last command), so a TPM failure aborts the script.
     dd if="$SRC" bs="$CHUNK" skip="$i" count=1 2>/dev/null \
         | tpm2_create -C "$PARENT" -g sha256 \
+                -a "$SEAL_ATTRS" \
                 -u "$OUT/llmproxy.$idx.pub" \
                 -r "$OUT/llmproxy.$idx.priv" \
                 -L "$TMP/pcr.policy" -i- > /dev/null
@@ -193,6 +212,32 @@ if [ "$SRC_SUM" != "$OUT_SUM" ]; then
     echo "       unsealed sha256 $OUT_SUM" >&2
     exit 1
 fi
+
+# --- policy enforcement check ----------------------------------------
+# The round trip above proves the policy *works*; it does not prove the
+# policy is *required*. An object created without `adminwithpolicy`
+# keeps the default `userwithauth` attribute, and since the authValue is
+# empty, a plain `tpm2_unseal` with no policy session succeeds -- the
+# PCR binding then protects nothing. Assert the negative: a policy-less
+# unseal must fail. One chunk is enough; all chunks share the attributes.
+check_policy_enforced() {
+    pub=$(ls "$OUT"/llmproxy.*.pub | head -1)
+    priv="${pub%.pub}.priv"
+    tpm2_load -C "$PARENT" -u "$pub" -r "$priv" -c "$TMP/seal.ctx" > /dev/null
+    # -p '' is the attacker's move: the empty authValue, no policy
+    # session. It must be refused.
+    if tpm2_unseal -c "$TMP/seal.ctx" -p '' > /dev/null 2>&1; then
+        tpm2_flushcontext -t 2>/dev/null || true
+        rm -f "$TMP/seal.ctx"
+        echo "ERROR: a sealed chunk unseals without the PCR policy" >&2
+        echo "       the object does not enforce its policy; it was" >&2
+        echo "       created without -a '$SEAL_ATTRS'" >&2
+        exit 1
+    fi
+    tpm2_flushcontext -t
+    rm -f "$TMP/seal.ctx"
+}
+check_policy_enforced
 
 # Record the digest of the sealed plaintext next to the chunks, so the
 # entrypoint can verify what it unseals (deploy/entrypoint.sh). The
