@@ -379,10 +379,23 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
                             tool_call_id: tool_use_id.clone(),
                         });
                     }
+                    ContentBlock::Document { title, .. } => {
+                        // Documents are user content (a PDF/image
+                        // attachment) and Chat Completions cannot carry
+                        // them. Do not skip silently: the model must see
+                        // that something was attached.
+                        tracing::warn!(
+                            title = title.as_deref().unwrap_or(""),
+                            "user document attachment dropped in the Chat conversion (not expressible); inserted a placeholder"
+                        );
+                        text_parts.push(ContentPart::Text {
+                            text: "[attached document omitted: the Chat Completions protocol cannot carry it]"
+                                .to_string(),
+                        });
+                    }
                     ContentBlock::ToolUse { .. }
                     | ContentBlock::Thinking { .. }
                     | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Document { .. }
                     | ContentBlock::SearchResult { .. }
                     | ContentBlock::ServerToolUse { .. }
                     | ContentBlock::WebSearchToolResult { .. }
@@ -395,7 +408,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
                     | ContentBlock::MidConversationSystem { .. } => {
                         // Skip — these only make sense in assistant turns.
                     }
-                    ContentBlock::Unknown => {}
+                    ContentBlock::Unknown(_) => {}
                 }
             }
             // Tool results come first (matching OpenAI's expected order).
@@ -458,7 +471,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
                     | ContentBlock::ToolSearchToolResult { .. }
                     | ContentBlock::ContainerUpload { .. }
                     | ContentBlock::MidConversationSystem { .. }
-                    | ContentBlock::Unknown => {}
+                    | ContentBlock::Unknown(_) => {}
                 }
             }
             out.push(ChatMessage::Assistant {
@@ -488,11 +501,37 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
 fn tool_result_to_text(c: &crate::anthropic::ToolResultContent) -> String {
     match c {
         crate::anthropic::ToolResultContent::Text(s) => s.clone(),
-        crate::anthropic::ToolResultContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        crate::anthropic::ToolResultContent::Blocks(blocks) => {
+            // A Chat `role: tool` message carries a plain string, so an
+            // image/document part has no wire representation. Dropping
+            // it silently made the model reason about content it never
+            // received; keep a placeholder so the result is visibly
+            // incomplete, and log the loss for the operator.
+            let mut dropped: Vec<&str> = Vec::new();
+            let mut texts: Vec<String> = Vec::with_capacity(blocks.len());
+            for b in blocks {
+                match b.get("text").and_then(|v| v.as_str()) {
+                    Some(t) => texts.push(t.to_string()),
+                    None => {
+                        let kind = b
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        dropped.push(kind);
+                        texts.push(format!(
+                            "[{kind} content omitted: the Chat Completions tool message cannot carry it]"
+                        ));
+                    }
+                }
+            }
+            if !dropped.is_empty() {
+                tracing::warn!(
+                    kinds = ?dropped,
+                    "tool_result carried non-text content the Chat Completions protocol cannot express; inserted placeholders"
+                );
+            }
+            texts.join("\n")
+        }
     }
 }
 
@@ -617,6 +656,33 @@ mod tests {
     }
 
     #[test]
+    fn user_document_block_gets_a_placeholder_instead_of_vanishing() {
+        // Document is user content (a PDF attachment); Chat Completions
+        // cannot carry it, but silently skipping it left the model
+        // reasoning about something it never saw.
+        let raw = json!({
+            "model": "claude-model",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "summarise this"},
+                {"type": "document", "title": "a.pdf",
+                 "source": {"type": "base64", "media_type": "application/pdf", "data": "PDF"}}
+            ]}]
+        });
+        let req: MessagesRequest = serde_json::from_value(raw).unwrap();
+        let out = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
+        expect_variant!(&out.messages[0], ChatMessage::User { content: UserContent::Parts(parts), .. } => {
+            assert_eq!(parts.len(), 2);
+            match &parts[1] {
+                ContentPart::Text { text } => {
+                    assert!(text.contains("document omitted"), "got {text}");
+                }
+                other => panic!("expected a text placeholder, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
     fn request_with_image() {
         let raw = serde_json::json!({
             "model": "claude-sonnet-4-5",
@@ -736,10 +802,14 @@ mod tests {
         let converted = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
 
         assert_eq!(converted.messages.len(), 2);
+        // The image block cannot be expressed in a Chat `role: tool`
+        // message; it is now marked with a placeholder instead of being
+        // silently dropped.
         assert!(matches!(
             &converted.messages[0],
             ChatMessage::Tool { content, tool_call_id }
-                if content == "line one\nline two" && tool_call_id == "tool-1"
+                if content == "line one\n[image content omitted: the Chat Completions tool message cannot carry it]\nline two"
+                    && tool_call_id == "tool-1"
         ));
         assert!(matches!(
             &converted.messages[1],

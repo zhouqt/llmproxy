@@ -61,6 +61,11 @@ pub fn openai_to_anthropic_response(
         }
     }
 
+    let has_tool_calls = choice
+        .message
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty());
     if let Some(tool_calls) = &choice.message.tool_calls {
         for tc in tool_calls {
             let input: Value =
@@ -136,12 +141,30 @@ pub fn openai_to_anthropic_response(
         role: "assistant".to_string(),
         content,
         model: model.to_string(),
-        stop_reason: choice
-            .finish_reason
-            .as_deref()
-            .map(map_stop_reason)
-            .transpose()?
-            .flatten(),
+        // Tool calls win over a *completed* turn's reason: a backend
+        // that answers with tool_calls and `finish_reason: "stop"` (or
+        // omits it) would otherwise hand the client a `tool_use` block
+        // with stop_reason `end_turn`, which Claude Code ignores. A
+        // truncated (`length` → max_tokens) or filtered
+        // (`content_filter` → refusal) turn keeps its reason: the tool
+        // call is incomplete, and forcing `tool_use` would execute it
+        // with whatever arguments happened to arrive (often `{}`). This
+        // mirrors the Responses translator's T1 priority.
+        stop_reason: {
+            let reported = choice
+                .finish_reason
+                .as_deref()
+                .map(map_stop_reason)
+                .transpose()?
+                .flatten();
+            let keep_reported =
+                matches!(reported.as_deref(), Some("max_tokens") | Some("refusal"));
+            if has_tool_calls && !keep_reported {
+                Some("tool_use".to_string())
+            } else {
+                reported
+            }
+        },
         stop_sequence: None,
         stop_details: None,
         container: None,
@@ -209,6 +232,42 @@ mod tests {
         assert_eq!(out.usage.output_tokens, 3);
         assert_eq!(out.content.len(), 2);
         assert!(matches!(out.content[1], ResponseBlock::ToolUse { .. }));
+    }
+
+    #[test]
+    fn tool_calls_force_tool_use_over_the_reported_finish_reason() {
+        // Some backends answer with tool_calls plus finish_reason
+        // "stop" (or no finish_reason at all). Claude Code ignores a
+        // tool_use block whose turn ends with end_turn, so the presence
+        // of tool calls must win.
+        let mut resp = fixture_resp();
+        resp.choices[0].finish_reason = Some("stop".into());
+        let out = openai_to_anthropic_response(&resp, "m", "msg_1").unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("tool_use"));
+
+        resp.choices[0].finish_reason = None;
+        let out = openai_to_anthropic_response(&resp, "m", "msg_1").unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("tool_use"));
+
+        // Without tool calls the reported reason is preserved.
+        resp.choices[0].message.tool_calls = None;
+        resp.choices[0].finish_reason = Some("stop".into());
+        let out = openai_to_anthropic_response(&resp, "m", "msg_1").unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    #[test]
+    fn truncated_or_filtered_turns_keep_their_reason_over_tool_calls() {
+        // A `length` finish means the tool call is partial: Claude Code
+        // must not execute it, so `max_tokens` wins over tool_use.
+        let mut resp = fixture_resp();
+        resp.choices[0].finish_reason = Some("length".into());
+        let out = openai_to_anthropic_response(&resp, "m", "msg_1").unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
+
+        resp.choices[0].finish_reason = Some("content_filter".into());
+        let out = openai_to_anthropic_response(&resp, "m", "msg_1").unwrap();
+        assert_eq!(out.stop_reason.as_deref(), Some("refusal"));
     }
 
     #[test]
