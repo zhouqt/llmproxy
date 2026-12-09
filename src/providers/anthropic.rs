@@ -449,6 +449,18 @@ impl Provider for AnthropicProvider {
             let text = resp.text().await?;
             if status.is_success() {
                 let val: Value = serde_json::from_str(&text)?;
+                // A 200 carrying an error envelope is an upstream
+                // failure, not a message. Without this check the
+                // envelope travels to the client as if it were a
+                // `MessagesResponse` (and the typed parse downstream
+                // turns it into a 500). Same rule as the
+                // `openai_compat` twin.
+                if crate::openai::looks_like_error_envelope(&val) {
+                    return Err(ProxyError::Upstream {
+                        status: 400,
+                        body: text,
+                    });
+                }
                 return Ok(ProviderOutput::Json(val));
             }
 
@@ -575,6 +587,12 @@ impl Provider for AnthropicProvider {
                 .await?;
             let status = resp.status();
             if status.is_success() {
+                // Some backends answer `stream: true` with HTTP 200 plus
+                // an `application/json` error body. Forwarding those
+                // bytes as SSE hides the failure: the client gets a
+                // non-SSE payload while the router records a success and
+                // never falls back. Make it an upstream error instead.
+                let resp = crate::providers::reject_json_stream(resp).await?;
                 let stream = resp.bytes_stream();
                 return Ok(ProviderOutput::Stream(Box::new(PassthroughSse {
                     inner: stream,
@@ -1285,6 +1303,80 @@ mod tests {
                 bytes.extend_from_slice(&item.unwrap());
             }
             assert_eq!(String::from_utf8(bytes).unwrap(), sse);
+        });
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_200_json_error_envelope() {
+        // DeepSeek-style gateways answer stream:true with HTTP 200 plus
+        // an application/json error body. Forwarding it as SSE hides the
+        // failure: the client gets a non-SSE payload while the router
+        // records a success and never falls back.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(json!({
+                        "type": "error",
+                        "error": {"type": "overloaded_error", "message": "quota exceeded"}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new(
+            "router".to_string(),
+            secret_string("key"),
+            format!("{}/v1", server.uri()),
+            empty_rewrite(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let err = provider
+            .stream(&request(true), &empty_rewrite())
+            .await
+            .err()
+            .expect("a JSON 200 must not be forwarded as SSE");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_a_200_error_envelope() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": "quota exceeded"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new(
+            "router".to_string(),
+            secret_string("key"),
+            format!("{}/v1", server.uri()),
+            empty_rewrite(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let err = provider
+            .complete(&request(false), &empty_rewrite())
+            .await
+            .err()
+            .expect("an error envelope is not a message");
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
         });
     }
 
