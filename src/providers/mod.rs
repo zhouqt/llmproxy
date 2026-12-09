@@ -275,6 +275,178 @@ pub(crate) fn routing_summary(routing: &crate::config::ProviderRouting) -> Strin
         .join(",")
 }
 
+/// A parsed OpenRouter error envelope, used for both the provider-side
+/// retry decision and the operator log line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpenRouterErrorSummary {
+    pub provider_name: Option<String>,
+    pub request_id: Option<String>,
+    pub error_type: Option<String>,
+    pub error_message: Option<String>,
+    /// The innermost provider message, when `metadata.raw` carries one
+    /// (Cloudflare's `AiError: AiError: {...} (uuid)` shape, or a plain
+    /// `{"error":{"message":...}}` object).
+    pub raw_error: Option<String>,
+    pub raw_code: Option<i64>,
+}
+
+/// Parse an OpenRouter error envelope. Returns `None` for non-JSON bodies.
+pub(crate) fn summarize_openrouter_error(body: &str) -> Option<OpenRouterErrorSummary> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let provider_name = value
+        .pointer("/metadata/provider_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let request_id = value
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let error = value.get("error");
+    let error_type = error
+        .and_then(|e| e.get("type").or_else(|| e.get("error_type")))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let error_message = error
+        .and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let (raw_error, raw_code) = value
+        .pointer("/metadata/raw")
+        .and_then(parse_openrouter_raw_error)
+        .map(|(message, code)| (Some(message), code))
+        .unwrap_or((None, None));
+    Some(OpenRouterErrorSummary {
+        provider_name,
+        request_id,
+        error_type,
+        error_message,
+        raw_error,
+        raw_code,
+    })
+}
+
+/// OpenRouter's provider-side wrapper: 400 + "Provider returned error" +
+/// a `gen-` request id. Deliberately an exact message match (not a
+/// substring): a user/tool payload can contain the phrase.
+pub(crate) fn is_openrouter_provider_error_body(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let message = value
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let request_id = value
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    message.eq_ignore_ascii_case("provider returned error") && request_id.starts_with("gen-")
+}
+
+/// The provider that rejected the request, when the envelope names one.
+pub(crate) fn openrouter_provider_name(body: &str) -> Option<String> {
+    summarize_openrouter_error(body)?.provider_name
+}
+
+/// Compare a configured provider slug with the provider name OpenRouter
+/// reported in a provider-side error.
+///
+/// The two are not the same vocabulary: OpenRouter reports a **display
+/// name** ("Cloudflare", "Amazon Bedrock", "Fireworks Spot") while the
+/// `only` / `order` lists carry **slugs** ("cloudflare",
+/// "amazon-bedrock", "fireworks-spot"), and a slug may also name a tier
+/// variant of its base provider ("deepinfra/fp8/priority"). A plain
+/// string comparison therefore misses the entry that has to be dropped
+/// from the list, and the retry silently never happens.
+///
+/// The comparison is:
+///
+/// - case-insensitive,
+/// - whitespace- and underscore-insensitive ("Amazon Bedrock" and
+///   "amazon-bedrock" are the same provider),
+/// - base-slug aware: a tier variant and its base name the same
+///   provider ("deepinfra/fp8/priority" and "deepinfra").
+///
+/// Nothing beyond that matches on purpose: a bare prefix ("openai" vs
+/// "openai-compatible") is a *different* provider and must not be
+/// dropped from the list.
+pub(crate) fn provider_name_matches(entry: &str, reported: &str) -> bool {
+    let entry = normalize_provider_name(entry);
+    let reported = normalize_provider_name(reported);
+    if entry.is_empty() || reported.is_empty() {
+        return false;
+    }
+    entry == reported
+        || reported.starts_with(&format!("{entry}/"))
+        || entry.starts_with(&format!("{reported}/"))
+}
+
+/// Lower-case a provider name and fold every run of whitespace or
+/// underscores into a single dash ("Amazon Bedrock" and
+/// "amazon--bedrock" both become "amazon-bedrock").
+fn normalize_provider_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.trim().chars() {
+        if ch.is_whitespace() || ch == '_' {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            continue;
+        }
+        if ch == '-' && out.ends_with('-') {
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn parse_openrouter_raw_error(raw: &serde_json::Value) -> Option<(String, Option<i64>)> {
+    let raw: serde_json::Value = match raw {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        serde_json::Value::Object(_) => raw.clone(),
+        _ => return None,
+    };
+    // Cloudflare Workers AI shape:
+    // {"errors":[{"message":"AiError: AiError: {...} (uuid)","code":8007}],...}
+    if let Some(message) = raw.pointer("/errors/0/message").and_then(|v| v.as_str()) {
+        let wire_code = raw.pointer("/errors/0/code").and_then(|v| v.as_i64());
+        let embedded = extract_embedded_json(message);
+        let (inner_message, inner_code) = embedded
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| parse_openrouter_error_object(&v))
+            .unwrap_or((None, None));
+        return Some((
+            inner_message.unwrap_or_else(|| message.to_string()),
+            inner_code.or(wire_code),
+        ));
+    }
+    let (message, code) = parse_openrouter_error_object(&raw)?;
+    Some((message?, code))
+}
+
+/// `{"error":{"message":...,"code":...}}` → (message, code).
+fn parse_openrouter_error_object(value: &serde_json::Value) -> Option<(Option<String>, Option<i64>)> {
+    let message = value
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let code = value
+        .pointer("/error/code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    Some((message, code))
+}
+
+/// Extract the first `{` … last `}` substring (Cloudflare prepends
+/// `AiError: AiError: ` and appends ` (uuid)` around an embedded JSON
+/// error object).
+fn extract_embedded_json(message: &str) -> Option<&str> {
+    let start = message.find('{')?;
+    let end = message.rfind('}')?;
+    (end > start).then(|| &message[start..=end])
+}
+
 /// Build a provider instance from a ProviderConfig.
 ///
 /// `expose_upstream_details` is the value of `server.expose_upstream_details`:
@@ -1636,5 +1808,106 @@ mod tests {
         });
         let body = chat_passthrough_body(&raw, &HashMap::new(), true);
         assert_eq!(body["stream_options"], serde_json::json!({"include_usage": true}));
+    }
+
+    #[test]
+    fn summarizes_the_cloudflare_provider_error() {
+        let raw = r#"{"errors":[{"message":"AiError: AiError: {\"error\":{\"message\":\"cannot pickle 'pydantic_core._pydantic_core.ValidatorIterator' object\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}} (e0662d2c-01ee-40b6-be34-931d67a5cee1)","code":8007}],"success":false,"result":{},"messages":[]}"#;
+        let body = serde_json::json!({
+            "error": {
+                "error_type": "invalid_request",
+                "message": "Provider returned error",
+                "type": "invalid_request_error"
+            },
+            "metadata": {"is_byok": false, "provider_name": "Cloudflare", "raw": raw},
+            "request_id": "gen-1796815136-mG4SccsXwAJESnL5vj8W",
+            "type": "error"
+        })
+        .to_string();
+
+        assert!(is_openrouter_provider_error_body(&body));
+        assert_eq!(openrouter_provider_name(&body).as_deref(), Some("Cloudflare"));
+
+        let summary = summarize_openrouter_error(&body).expect("summary");
+        assert_eq!(summary.provider_name.as_deref(), Some("Cloudflare"));
+        assert_eq!(
+            summary.request_id.as_deref(),
+            Some("gen-1796815136-mG4SccsXwAJESnL5vj8W")
+        );
+        assert_eq!(summary.error_type.as_deref(), Some("invalid_request_error"));
+        assert_eq!(
+            summary.raw_error.as_deref(),
+            Some("cannot pickle 'pydantic_core._pydantic_core.ValidatorIterator' object")
+        );
+        assert_eq!(summary.raw_code, Some(400));
+    }
+
+    #[test]
+    fn provider_error_body_requires_the_exact_message_and_gen_id() {
+        let request_id = "gen-1796815136-mG4SccsXwAJESnL5vj8W";
+        let envelope = |message: &str, request_id: &str| {
+            serde_json::json!({
+                "error": {"message": message},
+                "request_id": request_id
+            })
+            .to_string()
+        };
+        assert!(is_openrouter_provider_error_body(&envelope(
+            "Provider returned error",
+            request_id
+        )));
+        assert!(!is_openrouter_provider_error_body(&envelope(
+            "Provider returned error",
+            "req-123"
+        )));
+        assert!(!is_openrouter_provider_error_body(&envelope(
+            "Invalid Anthropic Messages API request",
+            request_id
+        )));
+        assert!(!is_openrouter_provider_error_body(&envelope(
+            "something else Provider returned error",
+            request_id
+        )));
+        assert!(!is_openrouter_provider_error_body("not json"));
+    }
+
+    #[test]
+    fn provider_names_match_across_case_space_and_base_slug() {
+        // Case-insensitive: OpenRouter's display name vs the config slug.
+        assert!(provider_name_matches("Cloudflare", "cloudflare"));
+        assert!(provider_name_matches("cloudflare", "CLOUDFLARE"));
+        // Display name with spaces vs the dashed slug.
+        assert!(provider_name_matches("amazon-bedrock", "Amazon Bedrock"));
+        assert!(provider_name_matches("fireworks-spot", "Fireworks Spot"));
+        assert!(provider_name_matches("fireworks_ai", "Fireworks AI"));
+        // Base slug vs tier variant, in both directions.
+        assert!(provider_name_matches("deepinfra", "deepinfra/fp8/priority"));
+        assert!(provider_name_matches("deepinfra/fp8/priority", "DeepInfra"));
+        // A different provider.
+        assert!(!provider_name_matches("DeepInfra", "Cloudflare"));
+        // A prefix is a *different* provider: dropping it would remove a
+        // candidate that was never tried.
+        assert!(!provider_name_matches("openai", "openai-compatible"));
+        // Empty values never match.
+        assert!(!provider_name_matches("", "Cloudflare"));
+        assert!(!provider_name_matches("Cloudflare", ""));
+        assert!(!provider_name_matches("   ", "Cloudflare"));
+    }
+
+    #[test]
+    fn summarizes_a_plain_raw_error_object() {
+        let body = serde_json::json!({
+            "error": {"message": "Provider returned error"},
+            "metadata": {
+                "provider_name": "DeepInfra",
+                "raw": {"error": {"message": "context exhausted", "code": 429}}
+            },
+            "request_id": "gen-1"
+        })
+        .to_string();
+        let summary = summarize_openrouter_error(&body).expect("summary");
+        assert_eq!(summary.provider_name.as_deref(), Some("DeepInfra"));
+        assert_eq!(summary.raw_error.as_deref(), Some("context exhausted"));
+        assert_eq!(summary.raw_code, Some(429));
     }
 }

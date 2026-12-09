@@ -396,6 +396,14 @@ providers:
     #                   `x-llmproxy-failed-providers`. Slugs are verbatim;
     #                   a BASE slug ("deepinfra") matches every endpoint
     #                   variant ("deepinfra/turbo") of that provider.
+    #                   When the routed provider answers "Provider returned
+    #                   error" (OpenRouter's wrapper for an upstream error),
+    #                   llmproxy removes that slug from `only` and retries
+    #                   here, keeping sort/zdr/allow_fallbacks/etc. intact.
+    #                   Once every listed candidate has failed, the provider
+    #                   is benched for `cooldown_seconds` and the model
+    #                   chain advances; the next request starts from the
+    #                   original `only` list again.
     #   sort          — price | throughput | latency | exacto, or
     #                   {by: <same>, partition: model|none}. When set,
     #                   OpenRouter performs no load balancing: the top
