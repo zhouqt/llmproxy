@@ -685,8 +685,7 @@ async fn stream_thinking_400_with_thinking_history_returns_friendly_error() {
         .expect("thinking mismatch on stream must surface as Err");
 
     match err {
-        ProxyError::Upstream { status, body } => {
-            assert_eq!(status, 400);
+        ProxyError::ThinkingNotSupported { body } => {
             let parsed: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(
                 parsed["error"]["type"], "thinking_not_supported",
@@ -695,6 +694,6 @@ async fn stream_thinking_400_with_thinking_history_returns_friendly_error() {
             assert_eq!(parsed["error"]["provider"], "deepseek");
             assert_eq!(parsed["error"]["client_model"], "claude-test");
         }
-        other => panic!("expected Upstream 400 with friendly envelope, got: {other:?}"),
+        other => panic!("expected ThinkingNotSupported with friendly envelope, got: {other:?}"),
     }
 }
