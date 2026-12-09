@@ -569,6 +569,13 @@ impl Provider for OpenAiCompatProvider {
 
             let status = resp.status();
             if status.is_success() {
+                // A 200 `application/json` body is not a stream: some
+                // backends report an unknown model or a quota problem
+                // that way. Laundering it through the SSE translator
+                // would fabricate an empty successful response; make it
+                // an upstream error so the chain falls back, exactly as
+                // the non-streaming twin does for a 200 error envelope.
+                let resp = crate::providers::reject_json_stream(resp).await?;
                 let byte_stream = resp.bytes_stream();
                 let sse = OpenAiSseToAnthropic::new(byte_stream, &req.model)
                     .with_expose_upstream_details(self.expose_upstream_details);
@@ -1738,6 +1745,45 @@ mod tests {
             error,
             ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_200_json_error_envelope() {
+        // A backend that answers stream:true with 200 + application/json
+        // must surface as an upstream error, not be translated into an
+        // empty successful stream.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(json!({
+                        "error": {"message": "model not found", "type": "invalid_request_error"}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatProvider::new(
+            "test".to_string(),
+            server.uri(),
+            secret_string("key"),
+            HashMap::new(),
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let error = provider
+            .stream(&request(true), &HashMap::new())
+            .await
+            .err()
+            .expect("a JSON 200 must not become an SSE stream");
+        expect_variant!(error, ProxyError::Upstream { status, body } => {
+            assert_eq!(status, 400);
+            assert!(body.contains("model not found"));
+        });
     }
 
     #[tokio::test]
