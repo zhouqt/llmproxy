@@ -333,6 +333,7 @@ pub fn build(
                 referer.as_deref(),
                 headers,
             ));
+            inner.set_expose_upstream_details(expose_upstream_details);
             Ok(Arc::new(inner))
         }
         ProviderConfig::OpenaiCompat {
@@ -465,6 +466,7 @@ pub fn build(
                         http.clone(),
                     )?;
                     inner.set_outbound_identity(identity.clone());
+                    inner.set_expose_upstream_details(expose_upstream_details);
                     Some(inner)
                 }
                 None => None,
@@ -954,10 +956,27 @@ fn scrub_error_block(block: &[u8]) -> Option<Bytes> {
             );
         }
         Some("error") => {
-            // Two shapes are in the wild: top-level `{code,message,param}`
-            // and the canonical nested `error:{code,message,param}`.
-            // Both carry upstream wording, so both are rewritten.
-            if let Some(obj) = payload.as_object_mut() {
+            // Anthropic-shaped frame: `{"type":"error","error":{type,
+            // message}}` — the top level carries nothing else. Keep the
+            // envelope's schema intact and scrub only the wording; the
+            // nested `type` is a coarse class (e.g. `overloaded_error`),
+            // not upstream text.
+            // An Anthropic error envelope is `type:"error"` plus an
+            // object `error`. Extra top-level keys (a request id, a
+            // trace id) do not change the shape that must be preserved.
+            let anthropic_envelope = payload.as_object().is_some_and(|o| {
+                o.get("type").and_then(serde_json::Value::as_str) == Some("error")
+                    && o.get("error").is_some_and(serde_json::Value::is_object)
+            });
+            if anthropic_envelope {
+                if let Some(serde_json::Value::Object(err)) = payload.get_mut("error") {
+                    err.insert(
+                        "message".to_string(),
+                        serde_json::Value::String(generic.to_string()),
+                    );
+                    err.remove("param");
+                }
+            } else if let Some(obj) = payload.as_object_mut() {
                 obj.remove("param");
                 obj.insert("code".to_string(), serde_json::Value::Null);
                 obj.insert(
@@ -1037,6 +1056,52 @@ mod tests {
     use super::*;
     use crate::secrets::secret_string;
     use std::collections::HashMap;
+
+    #[test]
+    fn scrub_keeps_an_anthropic_error_envelope_shape_intact() {
+        // Anthropic frames are `{"type":"error","error":{type,message}}`.
+        // The scrub must replace the wording without adding OpenAI-style
+        // top-level fields that a strict client would choke on.
+        // Extra top-level keys (request ids) must not push the frame
+        // into the OpenAI-style rewrite either.
+        let frames = [
+            (
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"quota exhausted for account foo\"}}\n\n",
+                None,
+            ),
+            (
+                "event: error\ndata: {\"type\":\"error\",\"request_id\":\"req_1\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"quota exhausted for account foo\"}}\n\n",
+                Some("req_1"),
+            ),
+        ];
+        for (frame, request_id) in frames {
+            let block = frame.as_bytes();
+            let out = scrub_error_block(block).expect("an error frame must be scrubbed");
+            let text = std::str::from_utf8(&out).unwrap();
+            assert!(text.contains("event: error"), "got {text}");
+            let data = text
+                .lines()
+                .find_map(|l| l.strip_prefix("data: "))
+                .expect("data line");
+            let v: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(v["type"], "error");
+            assert_eq!(v["error"]["type"], "overloaded_error");
+            assert_eq!(
+                v["error"]["message"],
+                crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE
+            );
+            match request_id {
+                Some(id) => assert_eq!(v["request_id"], id, "extra keys must survive"),
+                None => assert!(v.get("request_id").is_none()),
+            }
+            assert!(v.get("message").is_none(), "no top-level message: {v}");
+            assert!(v.get("code").is_none(), "no top-level code: {v}");
+            assert!(
+                !text.contains("account foo"),
+                "upstream wording leaked: {text}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn scrub_rewrites_a_failed_frame_that_has_no_error_object() {
