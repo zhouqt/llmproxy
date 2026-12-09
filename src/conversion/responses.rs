@@ -316,20 +316,26 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
         "user" => {
             // Tool results become function_call_output items. Text/image
             // blocks merge into a single user message with Parts content.
-            let mut parts: Vec<KnownInputPart> = Vec::new();
+            let mut parts: Vec<ResponseInputPart> = Vec::new();
             for b in blocks {
                 match b {
                     ContentBlock::Text { text, .. } => {
-                        parts.push(KnownInputPart::InputText {
-                            text: text.clone(),
-                        });
+                        parts.push(
+                            KnownInputPart::InputText {
+                                text: text.clone(),
+                            }
+                            .into(),
+                        );
                     }
                     ContentBlock::Image { source, .. } => {
                         let url = format!("data:{};base64,{}", source.media_type, source.data);
-                        parts.push(KnownInputPart::InputImage {
-                            image_url: url,
-                            detail: None,
-                        });
+                        parts.push(
+                            KnownInputPart::InputImage {
+                                image_url: url,
+                                detail: None,
+                            }
+                            .into(),
+                        );
                     }
                     ContentBlock::ToolResult {
                         tool_use_id,
@@ -339,15 +345,40 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                         // Tool results are siblings, not children, in Responses input[].
                         out.push(KnownInputItem::FunctionCallOutput {
                             call_id: tool_use_id.clone(),
-                            output: crate::responses::ToolOutputContent::Text(
-                                tool_result_to_string(content),
-                            ),
+                            output: tool_result_to_responses_output(content),
                         });
+                    }
+                    ContentBlock::Document { source, title, .. } => {
+                        // A document is user content. Forward it when the
+                        // source is representable as an input_file part;
+                        // otherwise say so instead of dropping it.
+                        let block = json!({
+                            "type": "document",
+                            "source": source,
+                            "title": title,
+                        });
+                        match document_part(&block) {
+                            Some(part) => {
+                                parts.push(ResponseInputPart::Unknown(part));
+                            }
+                            None => {
+                                tracing::warn!(
+                                    title = title.as_deref().unwrap_or(""),
+                                    "user document attachment dropped in the Responses conversion (unrepresentable source); inserted a placeholder"
+                                );
+                                parts.push(
+                                    KnownInputPart::InputText {
+                                        text: "[attached document omitted: the proxy could not convert its source]"
+                                            .to_string(),
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
                     }
                     ContentBlock::ToolUse { .. }
                     | ContentBlock::Thinking { .. }
                     | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Document { .. }
                     | ContentBlock::SearchResult { .. }
                     | ContentBlock::ServerToolUse { .. }
                     | ContentBlock::WebSearchToolResult { .. }
@@ -360,22 +391,19 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                     | ContentBlock::MidConversationSystem { .. } => {
                         // Skip — only valid in assistant turns.
                     }
-                    ContentBlock::Unknown => {}
+                    ContentBlock::Unknown(_) => {}
                 }
             }
             if !parts.is_empty() {
                 let content = if parts.len() == 1 {
-                    if let KnownInputPart::InputText { text } = &parts[0] {
-                        ResponseInputContent::Text(text.clone())
-                    } else {
-                        ResponseInputContent::Parts(
-                            parts.into_iter().map(ResponseInputPart::Known).collect(),
-                        )
+                    match &parts[0] {
+                        ResponseInputPart::Known(KnownInputPart::InputText { text }) => {
+                            ResponseInputContent::Text(text.clone())
+                        }
+                        _ => ResponseInputContent::Parts(parts),
                     }
                 } else {
-                    ResponseInputContent::Parts(
-                        parts.into_iter().map(ResponseInputPart::Known).collect(),
-                    )
+                    ResponseInputContent::Parts(parts)
                 };
                 out.push(KnownInputItem::Message {
                     role: "user".into(),
@@ -423,7 +451,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                     | ContentBlock::ToolSearchToolResult { .. }
                     | ContentBlock::ContainerUpload { .. }
                     | ContentBlock::MidConversationSystem { .. }
-                    | ContentBlock::Unknown => {}
+                    | ContentBlock::Unknown(_) => {}
                 }
             }
             if !text_acc.is_empty() {
@@ -446,14 +474,148 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
     out
 }
 
-fn tool_result_to_string(c: &crate::anthropic::ToolResultContent) -> String {
-    match c {
-        crate::anthropic::ToolResultContent::Text(s) => s.clone(),
-        crate::anthropic::ToolResultContent::Blocks(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n"),
+/// Convert a tool_result into the Responses
+/// `function_call_output.output` shape.
+///
+/// Unlike a Chat `role: tool` message (a plain string), the Responses
+/// API can carry `input_image` / `input_file` parts, so images and
+/// documents inside a tool result are forwarded instead of dropped. A
+/// text-only result keeps the plain-string form, which is the shape
+/// every Responses backend already accepts. Anything that still cannot
+/// be expressed gets an `input_text` placeholder so the model does not
+/// silently reason about content it never received.
+fn tool_result_to_responses_output(
+    c: &crate::anthropic::ToolResultContent,
+) -> crate::responses::ToolOutputContent {
+    use crate::responses::ToolOutputContent;
+
+    let blocks = match c {
+        crate::anthropic::ToolResultContent::Text(s) => {
+            return ToolOutputContent::Text(s.clone())
+        }
+        crate::anthropic::ToolResultContent::Blocks(blocks) => blocks,
+    };
+
+    let mut parts: Vec<Value> = Vec::with_capacity(blocks.len());
+    let mut text_only: Vec<String> = Vec::new();
+    let mut has_non_text = false;
+    let mut dropped: Vec<String> = Vec::new();
+
+    for b in blocks {
+        match b.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let text = b.get("text").and_then(Value::as_str).unwrap_or_default();
+                text_only.push(text.to_string());
+                parts.push(json!({"type": "input_text", "text": text}));
+            }
+            Some("image") => match base64_source(b) {
+                Some((media_type, data)) => {
+                    has_non_text = true;
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{media_type};base64,{data}"),
+                    }));
+                }
+                None => placeholder_part(
+                    &mut parts,
+                    &mut dropped,
+                    &mut has_non_text,
+                    "image",
+                ),
+            },
+            Some("document") => match document_part(b) {
+                Some(part) => {
+                    has_non_text = true;
+                    parts.push(part);
+                }
+                None => placeholder_part(
+                    &mut parts,
+                    &mut dropped,
+                    &mut has_non_text,
+                    "document",
+                ),
+            },
+            other => placeholder_part(
+                &mut parts,
+                &mut dropped,
+                &mut has_non_text,
+                other.unwrap_or("unknown"),
+            ),
+        }
+    }
+
+    if !dropped.is_empty() {
+        tracing::warn!(
+            kinds = ?dropped,
+            "tool_result carried content the Responses function_call_output cannot express; dropped it"
+        );
+    }
+    if !has_non_text {
+        // Text-only: keep the pre-existing plain-string wire shape.
+        return ToolOutputContent::Text(text_only.join("\n"));
+    }
+    ToolOutputContent::Parts(parts)
+}
+
+/// Mark an unrepresentable tool-output block with an `input_text`
+/// placeholder. Dropping it silently made the model reason about tool
+/// output it never received; the placeholder keeps the gap visible and
+/// forces the `Parts` wire shape (the plain-string form cannot carry a
+/// mixed result).
+fn placeholder_part(
+    parts: &mut Vec<Value>,
+    dropped: &mut Vec<String>,
+    has_non_text: &mut bool,
+    kind: &str,
+) {
+    *has_non_text = true;
+    dropped.push(kind.to_string());
+    parts.push(json!({
+        "type": "input_text",
+        "text": format!(
+            "[{kind} content omitted: the proxy could not convert it for the Responses tool output]"
+        ),
+    }));
+}
+
+/// `(media_type, base64)` from an Anthropic base64 `source` object.
+fn base64_source(block: &Value) -> Option<(&str, &str)> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let media_type = source.get("media_type").and_then(Value::as_str)?;
+    let data = source.get("data").and_then(Value::as_str)?;
+    Some((media_type, data))
+}
+
+/// One `input_file` (or `input_text`, for a text-source document) part
+/// from an Anthropic Document block, when its source is representable.
+fn document_part(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let filename = block
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("attachment");
+    match source.get("type").and_then(Value::as_str) {
+        Some("base64") => {
+            let media_type = source.get("media_type").and_then(Value::as_str)?;
+            let data = source.get("data").and_then(Value::as_str)?;
+            Some(json!({
+                "type": "input_file",
+                "filename": filename,
+                "file_data": format!("data:{media_type};base64,{data}"),
+            }))
+        }
+        Some("url") => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            Some(json!({"type": "input_file", "filename": filename, "file_url": url}))
+        }
+        Some("text") => {
+            let text = source.get("data").and_then(Value::as_str)?;
+            Some(json!({"type": "input_text", "text": text}))
+        }
+        _ => None,
     }
 }
 
@@ -1366,7 +1528,7 @@ mod tests {
                     cache_control: None,
                     caller: None,
                 },
-                ContentBlock::Unknown,
+                ContentBlock::Unknown(json!({"type": "future_block", "data": 1})),
             ]),
         };
         let out = convert_message(&msg);
@@ -1984,7 +2146,7 @@ mod tests {
                     cache_control: None,
                     is_error: None,
                 },
-                ContentBlock::Unknown,
+                ContentBlock::Unknown(json!({"type": "future_block", "data": 1})),
             ]),
         };
         let out = convert_message(&msg);
@@ -2015,10 +2177,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_with_block_content_joins_text_fields() {
-        // A tool_result whose content is an array of blocks (not a bare
-        // string) must have its `text` fields extracted and joined
-        // (tool_result_to_string Blocks arm, lines 227-231).
+    fn tool_result_with_block_content_keeps_text_and_marks_unrepresentable_blocks() {
+        // Text blocks keep their order; an unrepresentable block (an
+        // image with a source the converter cannot read) becomes an
+        // explicit placeholder instead of vanishing.
         let msg = Message {
             role: "user".into(),
             content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
@@ -2037,9 +2199,143 @@ mod tests {
         match &out[0] {
             KnownInputItem::FunctionCallOutput { call_id, output } => {
                 assert_eq!(call_id, "t9");
-                assert_eq!(*output, crate::responses::ToolOutputContent::Text("first\nsecond".into()));
+                expect_variant!(output, crate::responses::ToolOutputContent::Parts(parts) => {
+                    assert_eq!(parts.len(), 3);
+                    assert_eq!(parts[0]["text"], "first");
+                    assert_eq!(parts[1]["text"], "second");
+                    assert_eq!(parts[2]["type"], "input_text");
+                    assert!(
+                        parts[2]["text"].as_str().unwrap().contains("image content omitted"),
+                        "got {parts:?}"
+                    );
+                });
             }
             _ => panic!("expected function_call_output"),
+        }
+    }
+
+    #[test]
+    fn tool_result_with_a_base64_image_is_forwarded_as_parts() {
+        // The Responses API can carry input_image in a
+        // function_call_output; forwarding beats dropping.
+        let msg = Message {
+            role: "user".into(),
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: crate::anthropic::ToolResultContent::Blocks(vec![
+                    json!({"type": "text", "text": "look"}),
+                    json!({"type": "image",
+                           "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}),
+                ]),
+                cache_control: None,
+                is_error: None,
+            }]),
+        };
+        let out = convert_message(&msg);
+        expect_variant!(&out[0], KnownInputItem::FunctionCallOutput { output, .. } => {
+            expect_variant!(output, crate::responses::ToolOutputContent::Parts(parts) => {
+                assert_eq!(parts[0]["type"], "input_text");
+                assert_eq!(parts[0]["text"], "look");
+                assert_eq!(parts[1]["type"], "input_image");
+                assert_eq!(parts[1]["image_url"], "data:image/png;base64,AAAA");
+            });
+        });
+    }
+
+    #[test]
+    fn user_document_block_becomes_an_input_file_part() {
+        let msg = Message {
+            role: "user".into(),
+            content: MessageContent::Blocks(vec![ContentBlock::Document {
+                source: json!({"type": "base64", "media_type": "application/pdf", "data": "PDF"}),
+                cache_control: None,
+                citations: None,
+                context: None,
+                title: Some("a.pdf".into()),
+            }]),
+        };
+        let out = convert_message(&msg);
+        expect_variant!(&out[0], KnownInputItem::Message { content, .. } => {
+            expect_variant!(content,
+                ResponseInputContent::Parts(parts) => {
+                    assert_eq!(parts.len(), 1);
+                    expect_variant!(&parts[0], ResponseInputPart::Unknown(part) => {
+                        assert_eq!(part["type"], "input_file");
+                        assert_eq!(part["filename"], "a.pdf");
+                        assert_eq!(part["file_data"], "data:application/pdf;base64,PDF");
+                    });
+                });
+        });
+    }
+
+    #[test]
+    fn tool_result_unknown_blocks_get_a_placeholder() {
+        // An unrepresentable block kind inside a tool_result is marked
+        // with a placeholder; a text sibling still survives.
+        let msg = Message {
+            role: "user".into(),
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: crate::anthropic::ToolResultContent::Blocks(vec![
+                    json!({"type": "text", "text": "keep"}),
+                    json!({"type": "future_block", "data": 1}),
+                ]),
+                cache_control: None,
+                is_error: None,
+            }]),
+        };
+        let out = convert_message(&msg);
+        expect_variant!(&out[0], KnownInputItem::FunctionCallOutput { output, .. } => {
+            expect_variant!(output, crate::responses::ToolOutputContent::Parts(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0]["text"], "keep");
+                assert!(
+                    parts[1]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("future_block content omitted"),
+                    "got {parts:?}"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn user_documents_map_by_source_kind() {
+        // url source → input_file.file_url; text source → input_text.
+        for (source, expect_type, expect_key, expect_value) in [
+            (
+                json!({"type": "url", "url": "https://example.test/a.pdf"}),
+                "input_file",
+                "file_url",
+                "https://example.test/a.pdf",
+            ),
+            (
+                json!({"type": "text", "media_type": "text/plain", "data": "inline"}),
+                "input_text",
+                "text",
+                "inline",
+            ),
+        ] {
+            let msg = Message {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock::Document {
+                    source,
+                    cache_control: None,
+                    citations: None,
+                    context: None,
+                    title: None,
+                }]),
+            };
+            let out = convert_message(&msg);
+            expect_variant!(&out[0], KnownInputItem::Message { content, .. } => {
+                expect_variant!(content, ResponseInputContent::Parts(parts) => {
+                    expect_variant!(&parts[0], ResponseInputPart::Unknown(part) => {
+                        assert_eq!(part["type"], expect_type);
+                        assert_eq!(part[expect_key], expect_value);
+                    });
+                });
+            });
         }
     }
 

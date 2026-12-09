@@ -101,9 +101,111 @@ pub enum MessageContent {
     Blocks(Vec<ContentBlock>),
 }
 
+#[derive(Debug, Clone)]
+pub enum ContentBlock {
+    Text {
+        text: String,
+        cache_control: Option<CacheControlEphemeral>,
+        citations: Option<Vec<Value>>,
+    },
+    Image {
+        source: ImageSource,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    Document {
+        source: Value,
+        cache_control: Option<CacheControlEphemeral>,
+        citations: Option<Value>,
+        context: Option<String>,
+        title: Option<String>,
+    },
+    SearchResult {
+        source: Value,
+        cache_control: Option<CacheControlEphemeral>,
+        title: Option<String>,
+        content: Option<Vec<Value>>,
+    },
+    Thinking {
+        thinking: String,
+        signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        cache_control: Option<CacheControlEphemeral>,
+        caller: Option<Value>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: ToolResultContent,
+        cache_control: Option<CacheControlEphemeral>,
+        is_error: Option<bool>,
+    },
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        cache_control: Option<CacheControlEphemeral>,
+        caller: Option<Value>,
+    },
+    WebSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    WebFetchToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    CodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    BashCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    TextEditorCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    ToolSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    ContainerUpload {
+        file_id: String,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    MidConversationSystem {
+        content: String,
+        cache_control: Option<CacheControlEphemeral>,
+    },
+    /// Catch-all for unknown future block types — preserves all unknown
+    /// fields so the proxy never silently drops a block the upstream may
+    /// understand.
+    Unknown(Value),
+}
+
+/// The serde mirror of [`ContentBlock`]: one variant per modelled block type.
+///
+/// Deserialisation goes through this type and then [`From<ContentBlockWire>`];
+/// a tag this enum does not know lands on its `#[serde(other)]`
+/// catch-all, and the caller keeps the raw block instead. Serialisation
+/// converts back through the same mirror, so the field attributes
+/// (`skip_serializing_if` in particular) stay in one place.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
+enum ContentBlockWire {
     Text {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +324,87 @@ pub enum ContentBlock {
     #[serde(other)]
     Unknown,
 }
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Parse the raw JSON first: an unmodelled `type` must keep the
+        // block's own bytes, not become a placeholder.
+        let value = Value::deserialize(deserializer)?;
+        match serde_json::from_value::<ContentBlockWire>(value.clone()) {
+            Ok(ContentBlockWire::Unknown) => Ok(ContentBlock::Unknown(value)),
+            Ok(known) => Ok(known.into()),
+            Err(e) => Err(serde::de::Error::custom(e)),
+        }
+    }
+}
+
+impl Serialize for ContentBlock {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            ContentBlock::Unknown(value) => value.serialize(serializer),
+            known => ContentBlockWire::from(known.clone()).serialize(serializer),
+        }
+    }
+}
+
+impl From<ContentBlockWire> for ContentBlock {
+    fn from(wire: ContentBlockWire) -> Self {
+        match wire {
+            ContentBlockWire::Text { text, cache_control, citations } => ContentBlock::Text { text, cache_control, citations },
+            ContentBlockWire::Image { source, cache_control } => ContentBlock::Image { source, cache_control },
+            ContentBlockWire::Document { source, cache_control, citations, context, title } => ContentBlock::Document { source, cache_control, citations, context, title },
+            ContentBlockWire::SearchResult { source, cache_control, title, content } => ContentBlock::SearchResult { source, cache_control, title, content },
+            ContentBlockWire::Thinking { thinking, signature } => ContentBlock::Thinking { thinking, signature },
+            ContentBlockWire::RedactedThinking { data } => ContentBlock::RedactedThinking { data },
+            ContentBlockWire::ToolUse { id, name, input, cache_control, caller } => ContentBlock::ToolUse { id, name, input, cache_control, caller },
+            ContentBlockWire::ToolResult { tool_use_id, content, cache_control, is_error } => ContentBlock::ToolResult { tool_use_id, content, cache_control, is_error },
+            ContentBlockWire::ServerToolUse { id, name, input, cache_control, caller } => ContentBlock::ServerToolUse { id, name, input, cache_control, caller },
+            ContentBlockWire::WebSearchToolResult { tool_use_id, content, cache_control } => ContentBlock::WebSearchToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::WebFetchToolResult { tool_use_id, content, cache_control } => ContentBlock::WebFetchToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::CodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlock::CodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::BashCodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlock::BashCodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::TextEditorCodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlock::TextEditorCodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::ToolSearchToolResult { tool_use_id, content, cache_control } => ContentBlock::ToolSearchToolResult { tool_use_id, content, cache_control },
+            ContentBlockWire::ContainerUpload { file_id, cache_control } => ContentBlock::ContainerUpload { file_id, cache_control },
+            ContentBlockWire::MidConversationSystem { content, cache_control } => ContentBlock::MidConversationSystem { content, cache_control },
+            // Classified by `Deserialize` before this conversion runs.
+            ContentBlockWire::Unknown => unreachable!("ContentBlockWire::Unknown is classified in Deserialize"),
+        }
+    }
+}
+
+impl From<ContentBlock> for ContentBlockWire {
+    fn from(block: ContentBlock) -> Self {
+        match block {
+            ContentBlock::Text { text, cache_control, citations } => ContentBlockWire::Text { text, cache_control, citations },
+            ContentBlock::Image { source, cache_control } => ContentBlockWire::Image { source, cache_control },
+            ContentBlock::Document { source, cache_control, citations, context, title } => ContentBlockWire::Document { source, cache_control, citations, context, title },
+            ContentBlock::SearchResult { source, cache_control, title, content } => ContentBlockWire::SearchResult { source, cache_control, title, content },
+            ContentBlock::Thinking { thinking, signature } => ContentBlockWire::Thinking { thinking, signature },
+            ContentBlock::RedactedThinking { data } => ContentBlockWire::RedactedThinking { data },
+            ContentBlock::ToolUse { id, name, input, cache_control, caller } => ContentBlockWire::ToolUse { id, name, input, cache_control, caller },
+            ContentBlock::ToolResult { tool_use_id, content, cache_control, is_error } => ContentBlockWire::ToolResult { tool_use_id, content, cache_control, is_error },
+            ContentBlock::ServerToolUse { id, name, input, cache_control, caller } => ContentBlockWire::ServerToolUse { id, name, input, cache_control, caller },
+            ContentBlock::WebSearchToolResult { tool_use_id, content, cache_control } => ContentBlockWire::WebSearchToolResult { tool_use_id, content, cache_control },
+            ContentBlock::WebFetchToolResult { tool_use_id, content, cache_control } => ContentBlockWire::WebFetchToolResult { tool_use_id, content, cache_control },
+            ContentBlock::CodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlockWire::CodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlock::BashCodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlockWire::BashCodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlock::TextEditorCodeExecutionToolResult { tool_use_id, content, cache_control } => ContentBlockWire::TextEditorCodeExecutionToolResult { tool_use_id, content, cache_control },
+            ContentBlock::ToolSearchToolResult { tool_use_id, content, cache_control } => ContentBlockWire::ToolSearchToolResult { tool_use_id, content, cache_control },
+            ContentBlock::ContainerUpload { file_id, cache_control } => ContentBlockWire::ContainerUpload { file_id, cache_control },
+            ContentBlock::MidConversationSystem { content, cache_control } => ContentBlockWire::MidConversationSystem { content, cache_control },
+            // Serialized verbatim by the `Serialize` impl above.
+            ContentBlock::Unknown(_) => unreachable!("ContentBlock::Unknown is serialized verbatim"),
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageSource {
@@ -347,9 +530,72 @@ pub struct MessagesResponse {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum ResponseBlock {
+    Text {
+        text: String,
+        citations: Option<Vec<Value>>,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        caller: Option<Value>,
+    },
+    Thinking {
+        thinking: String,
+        signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        caller: Option<Value>,
+    },
+    WebSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    WebFetchToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    CodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    BashCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    TextEditorCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    ToolSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+    },
+    ContainerUpload {
+        file_id: String,
+    },
+    /// Forward-compat hatch for response block types we don't yet model.
+    Unknown(Value),
+}
+
+/// The serde mirror of [`ResponseBlock`]: one variant per modelled block type.
+///
+/// Deserialisation goes through this type and then [`From<ResponseBlockWire>`];
+/// a tag this enum does not know lands on its `#[serde(other)]`
+/// catch-all, and the caller keeps the raw block instead. Serialisation
+/// converts back through the same mirror, so the field attributes
+/// (`skip_serializing_if` in particular) stay in one place.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponseBlockWire {
     Text {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +654,77 @@ pub enum ResponseBlock {
     #[serde(other)]
     Unknown,
 }
+
+impl<'de> Deserialize<'de> for ResponseBlock {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Parse the raw JSON first: an unmodelled `type` must keep the
+        // block's own bytes, not become a placeholder.
+        let value = Value::deserialize(deserializer)?;
+        match serde_json::from_value::<ResponseBlockWire>(value.clone()) {
+            Ok(ResponseBlockWire::Unknown) => Ok(ResponseBlock::Unknown(value)),
+            Ok(known) => Ok(known.into()),
+            Err(e) => Err(serde::de::Error::custom(e)),
+        }
+    }
+}
+
+impl Serialize for ResponseBlock {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            ResponseBlock::Unknown(value) => value.serialize(serializer),
+            known => ResponseBlockWire::from(known.clone()).serialize(serializer),
+        }
+    }
+}
+
+impl From<ResponseBlockWire> for ResponseBlock {
+    fn from(wire: ResponseBlockWire) -> Self {
+        match wire {
+            ResponseBlockWire::Text { text, citations } => ResponseBlock::Text { text, citations },
+            ResponseBlockWire::ToolUse { id, name, input, caller } => ResponseBlock::ToolUse { id, name, input, caller },
+            ResponseBlockWire::Thinking { thinking, signature } => ResponseBlock::Thinking { thinking, signature },
+            ResponseBlockWire::RedactedThinking { data } => ResponseBlock::RedactedThinking { data },
+            ResponseBlockWire::ServerToolUse { id, name, input, caller } => ResponseBlock::ServerToolUse { id, name, input, caller },
+            ResponseBlockWire::WebSearchToolResult { tool_use_id, content } => ResponseBlock::WebSearchToolResult { tool_use_id, content },
+            ResponseBlockWire::WebFetchToolResult { tool_use_id, content } => ResponseBlock::WebFetchToolResult { tool_use_id, content },
+            ResponseBlockWire::CodeExecutionToolResult { tool_use_id, content } => ResponseBlock::CodeExecutionToolResult { tool_use_id, content },
+            ResponseBlockWire::BashCodeExecutionToolResult { tool_use_id, content } => ResponseBlock::BashCodeExecutionToolResult { tool_use_id, content },
+            ResponseBlockWire::TextEditorCodeExecutionToolResult { tool_use_id, content } => ResponseBlock::TextEditorCodeExecutionToolResult { tool_use_id, content },
+            ResponseBlockWire::ToolSearchToolResult { tool_use_id, content } => ResponseBlock::ToolSearchToolResult { tool_use_id, content },
+            ResponseBlockWire::ContainerUpload { file_id } => ResponseBlock::ContainerUpload { file_id },
+            // Classified by `Deserialize` before this conversion runs.
+            ResponseBlockWire::Unknown => unreachable!("ResponseBlockWire::Unknown is classified in Deserialize"),
+        }
+    }
+}
+
+impl From<ResponseBlock> for ResponseBlockWire {
+    fn from(block: ResponseBlock) -> Self {
+        match block {
+            ResponseBlock::Text { text, citations } => ResponseBlockWire::Text { text, citations },
+            ResponseBlock::ToolUse { id, name, input, caller } => ResponseBlockWire::ToolUse { id, name, input, caller },
+            ResponseBlock::Thinking { thinking, signature } => ResponseBlockWire::Thinking { thinking, signature },
+            ResponseBlock::RedactedThinking { data } => ResponseBlockWire::RedactedThinking { data },
+            ResponseBlock::ServerToolUse { id, name, input, caller } => ResponseBlockWire::ServerToolUse { id, name, input, caller },
+            ResponseBlock::WebSearchToolResult { tool_use_id, content } => ResponseBlockWire::WebSearchToolResult { tool_use_id, content },
+            ResponseBlock::WebFetchToolResult { tool_use_id, content } => ResponseBlockWire::WebFetchToolResult { tool_use_id, content },
+            ResponseBlock::CodeExecutionToolResult { tool_use_id, content } => ResponseBlockWire::CodeExecutionToolResult { tool_use_id, content },
+            ResponseBlock::BashCodeExecutionToolResult { tool_use_id, content } => ResponseBlockWire::BashCodeExecutionToolResult { tool_use_id, content },
+            ResponseBlock::TextEditorCodeExecutionToolResult { tool_use_id, content } => ResponseBlockWire::TextEditorCodeExecutionToolResult { tool_use_id, content },
+            ResponseBlock::ToolSearchToolResult { tool_use_id, content } => ResponseBlockWire::ToolSearchToolResult { tool_use_id, content },
+            ResponseBlock::ContainerUpload { file_id } => ResponseBlockWire::ContainerUpload { file_id },
+            // Serialized verbatim by the `Serialize` impl above.
+            ResponseBlock::Unknown(_) => unreachable!("ResponseBlock::Unknown is serialized verbatim"),
+        }
+    }
+}
+
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
@@ -661,13 +978,44 @@ mod schema_tests {
 
     #[test]
     fn unknown_content_block_is_preserved_not_dropped() {
-        // Forward-compat: a block type we don't yet model must still
-        // deserialize (as `Unknown`) instead of failing the whole
-        // request. The Unknown arm carries no fields, so it can't
-        // preserve structured data — but the request still parses.
+        // Forward-compat: a block type we don't model must deserialize
+        // (as `Unknown`) *and* re-serialize verbatim. The passthrough
+        // path re-serialises the typed request, so a placeholder would
+        // corrupt the block (`{"type":"unknown"}`) on the way out.
         let raw = json!({"type": "future_block_2027", "payload": {"x": 1}});
-        let parsed: ContentBlock = serde_json::from_value(raw).unwrap();
-        assert!(matches!(parsed, ContentBlock::Unknown));
+        let parsed: ContentBlock = serde_json::from_value(raw.clone()).unwrap();
+        match &parsed {
+            ContentBlock::Unknown(v) => assert_eq!(*v, raw),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+
+        // Same for response blocks (upstream → client).
+        let raw = json!({"type": "future_response_block", "x": [1, 2]});
+        let parsed: ResponseBlock = serde_json::from_value(raw.clone()).unwrap();
+        match &parsed {
+            ResponseBlock::Unknown(v) => assert_eq!(*v, raw),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+    }
+
+    #[test]
+    fn known_blocks_still_round_trip_through_the_mirror() {
+        // The raw-capture rework must not change how modelled blocks
+        // serialise: absent optional fields stay absent.
+        for raw in [
+            json!({"type": "text", "text": "hi"}),
+            json!({"type": "tool_use", "id": "t1", "name": "f", "input": {}}),
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "ok"}),
+            json!({"type": "thinking", "thinking": "t", "signature": "sig"}),
+        ] {
+            let parsed: ContentBlock = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+        }
+        let raw = json!({"type": "text", "text": "hi"});
+        let parsed: ResponseBlock = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
     }
 
     #[test]
