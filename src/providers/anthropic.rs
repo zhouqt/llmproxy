@@ -81,6 +81,19 @@ enum InjectedParam {
     EffortLow,
 }
 
+/// What to do after a provider-side 400 on an OpenRouter-backed request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenRouterOnlyRetry {
+    /// The failed provider was removed from `only`; retry the same body.
+    Retry,
+    /// `only` is now empty (or the last candidate was removed); surface
+    /// `ProxyError::OpenRouterProvidersExhausted` to the router.
+    Exhausted,
+    /// No safe removal (no config `only`, no provider name, or the name
+    /// did not match any entry); surface the original 400.
+    NoRetry,
+}
+
 impl AnthropicProvider {
     pub fn new(
         name: String,
@@ -290,6 +303,105 @@ impl AnthropicProvider {
         }
     }
 
+    /// On an OpenRouter provider-side 400, remove the failed provider
+    /// from the serialized `provider.only` list and decide whether to
+    /// retry.
+    ///
+    /// Only the provider lists are touched — every other routing field
+    /// (`sort`, `zdr`, `allow_fallbacks`, `preferred_min_throughput`,
+    /// `max_price`, `data_collection`, ...) stays byte-identical. The
+    /// loop is bounded by the `only` list itself: each successful removal
+    /// lets the caller retry once; an empty list means exhaustion.
+    ///
+    /// The failed provider is matched against the configured slugs with
+    /// `providers::provider_name_matches` (case-, space- and
+    /// base-slug-aware), because OpenRouter reports a display name
+    /// ("Amazon Bedrock") where the config carries a slug
+    /// ("amazon-bedrock"). The sibling `order` list gets the same
+    /// treatment: it is the explicit candidate order, and leaving the
+    /// failed provider in it would send the retry straight back to the
+    /// endpoint that just failed.
+    fn retry_openrouter_only(&self, body: &mut Value, error_body: &str) -> OpenRouterOnlyRetry {
+        if !self.is_openrouter {
+            return OpenRouterOnlyRetry::NoRetry;
+        }
+        let Some(routing) = self.routing.as_ref() else {
+            return OpenRouterOnlyRetry::NoRetry;
+        };
+        let has_only = routing
+            .only
+            .as_ref()
+            .map(|only| !only.is_empty())
+            .unwrap_or(false);
+        if !has_only {
+            return OpenRouterOnlyRetry::NoRetry;
+        }
+        let Some(provider_name) = crate::providers::openrouter_provider_name(error_body) else {
+            return OpenRouterOnlyRetry::NoRetry;
+        };
+        let Some(provider) = body.get_mut("provider").and_then(|p| p.as_object_mut()) else {
+            return OpenRouterOnlyRetry::NoRetry;
+        };
+        let removed = {
+            let Some(only) = provider.get_mut("only").and_then(|v| v.as_array_mut()) else {
+                return OpenRouterOnlyRetry::NoRetry;
+            };
+            let before = only.len();
+            only.retain(|entry| {
+                entry
+                    .as_str()
+                    .map(|s| !crate::providers::provider_name_matches(s, &provider_name))
+                    .unwrap_or(true)
+            });
+            before - only.len()
+        };
+        if removed == 0 {
+            return OpenRouterOnlyRetry::NoRetry;
+        }
+        if let Some(order) = provider.get_mut("order").and_then(|v| v.as_array_mut()) {
+            order.retain(|entry| {
+                entry
+                    .as_str()
+                    .map(|s| !crate::providers::provider_name_matches(s, &provider_name))
+                    .unwrap_or(true)
+            });
+        }
+        let empty = provider
+            .get("only")
+            .and_then(|v| v.as_array())
+            .map(|only| only.is_empty())
+            .unwrap_or(false);
+        if empty {
+            OpenRouterOnlyRetry::Exhausted
+        } else {
+            OpenRouterOnlyRetry::Retry
+        }
+    }
+
+    /// One structured WARN per provider-side error: names the OpenRouter
+    /// provider, the generation id, and the innermost provider message
+    /// (Cloudflare's pydantic pickle error in the 2026-12-09 incident).
+    fn log_openrouter_error(&self, status: u16, body: &str) {
+        let Some(summary) = crate::providers::summarize_openrouter_error(body) else {
+            return;
+        };
+        let upstream_error = summary
+            .raw_error
+            .as_deref()
+            .or(summary.error_message.as_deref())
+            .unwrap_or("");
+        tracing::warn!(
+            provider = %self.name,
+            status,
+            upstream_provider = summary.provider_name.as_deref().unwrap_or(""),
+            request_id = summary.request_id.as_deref().unwrap_or(""),
+            upstream_error_type = summary.error_type.as_deref().unwrap_or(""),
+            upstream_error_code = summary.raw_code.unwrap_or(0),
+            upstream_error = upstream_error,
+            "OpenRouter provider-side error"
+        );
+    }
+
     /// Build a friendly Anthropic-shaped error body when an upstream rejects
     /// the request because it doesn't support thinking/reasoning mode. The
     /// proxy does NOT silently strip thinking and retry — the user has
@@ -442,8 +554,13 @@ impl Provider for AnthropicProvider {
 
         let mut attempt: u32 = 0;
         let max_attempts: u32 = 2;
+        // The provider-removal retry has its own budget (it is bounded by
+        // the `only` list). It must not spend the one retry the
+        // thinking-strip / injection-rollback paths below are allowed, so
+        // a response that continues a removal retry does not advance the
+        // ordinary counter.
+        let mut removal_continuation = false;
         loop {
-            attempt += 1;
             let rb = self
                 .http
                 .post(&url)
@@ -459,6 +576,48 @@ impl Provider for AnthropicProvider {
                 .await?;
             let status = resp.status();
             let text = resp.text().await?;
+            if !removal_continuation {
+                attempt += 1;
+            }
+            removal_continuation = false;
+
+            // OpenRouter's provider-side error: the provider it routed to
+            // rejected the request. Drop that provider from the outbound
+            // `only` list and retry with the remaining candidates. Only
+            // an OpenRouter endpoint produces this envelope, so the check
+            // is scoped to one — another backend that happens to answer
+            // with the same words keeps the normal 400 handling.
+            if self.is_openrouter
+                && (status.is_success() || status.as_u16() == 400)
+                && crate::providers::is_openrouter_provider_error_body(&text)
+            {
+                // The log names the status the upstream actually
+                // answered: a provider-side error can arrive as a 400 or
+                // as a 200 carrying the error envelope.
+                let log_status = status.as_u16();
+                self.log_openrouter_error(log_status, &text);
+                match self.retry_openrouter_only(&mut body, &text) {
+                    OpenRouterOnlyRetry::Retry => {
+                        removal_continuation = true;
+                        continue;
+                    }
+                    OpenRouterOnlyRetry::Exhausted => {
+                        return Err(ProxyError::OpenRouterProvidersExhausted {
+                            status: 400,
+                            body: text,
+                        });
+                    }
+                    // No safe removal: surface the provider error; the
+                    // router's provider-error rule advances the chain
+                    // without a cooldown.
+                    OpenRouterOnlyRetry::NoRetry => {
+                        return Err(ProxyError::OpenRouterProviderError {
+                            status: 400,
+                            body: text,
+                        });
+                    }
+                }
+            }
             if status.is_success() {
                 let val: Value = serde_json::from_str(&text)?;
                 // A 200 carrying an error envelope is an upstream
@@ -581,8 +740,11 @@ impl Provider for AnthropicProvider {
         // stays disabled on the streaming side by design.
         let mut attempt: u32 = 0;
         let max_attempts: u32 = 2;
+        // The provider-removal retry has its own budget (bounded by the
+        // `only` list) and must not spend the one retry the injection
+        // rollback below is allowed.
+        let mut removal_continuation = false;
         loop {
-            attempt += 1;
             let rb = self
                 .http
                 .post(&url)
@@ -604,23 +766,89 @@ impl Provider for AnthropicProvider {
                 // bytes as SSE hides the failure: the client gets a
                 // non-SSE payload while the router records a success and
                 // never falls back. Make it an upstream error instead.
-                let resp = crate::providers::reject_json_stream(resp).await?;
-                let stream = resp.bytes_stream();
-                if self.expose_upstream_details {
-                    return Ok(ProviderOutput::Stream(Box::new(PassthroughSse {
-                        inner: stream,
-                    })));
+                // `reject_json_stream` returns the response untouched for
+                // a real SSE body.
+                match crate::providers::reject_json_stream(resp).await {
+                    Ok(resp) => {
+                        let stream = resp.bytes_stream();
+                        if self.expose_upstream_details {
+                            return Ok(ProviderOutput::Stream(Box::new(PassthroughSse {
+                                inner: stream,
+                            })));
+                        }
+                        // The `event: error` frames inside a 200 SSE body are
+                        // `Ok(bytes)` and never reach the server's error
+                        // rendering, so `expose_upstream_details=false` must
+                        // be applied here (same treatment the Responses/Chat
+                        // passthroughs get).
+                        return Ok(ProviderOutput::Stream(Box::new(
+                            crate::providers::PassthroughErrorScrub::new(stream, false),
+                        )));
+                    }
+                    Err(ProxyError::Upstream {
+                        status: 400,
+                        body: upstream_body,
+                    }) if self.is_openrouter
+                        && crate::providers::is_openrouter_provider_error_body(&upstream_body) =>
+                    {
+                        // The upstream answered 200 with an error envelope:
+                        // the log names the status it really sent.
+                        self.log_openrouter_error(status.as_u16(), &upstream_body);
+                        match self.retry_openrouter_only(&mut body, &upstream_body) {
+                            OpenRouterOnlyRetry::Retry => {
+                                removal_continuation = true;
+                                continue;
+                            }
+                            OpenRouterOnlyRetry::Exhausted => {
+                                return Err(ProxyError::OpenRouterProvidersExhausted {
+                                    status: 400,
+                                    body: upstream_body,
+                                });
+                            }
+                            OpenRouterOnlyRetry::NoRetry => {
+                                return Err(ProxyError::OpenRouterProviderError {
+                                    status: 400,
+                                    body: upstream_body,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                // The `event: error` frames inside a 200 SSE body are
-                // `Ok(bytes)` and never reach the server's error
-                // rendering, so `expose_upstream_details=false` must be
-                // applied here (same treatment the Responses/Chat
-                // passthroughs get).
-                return Ok(ProviderOutput::Stream(Box::new(
-                    crate::providers::PassthroughErrorScrub::new(stream, false),
-                )));
             }
             let text = resp.text().await?;
+            if !removal_continuation {
+                attempt += 1;
+            }
+            removal_continuation = false;
+
+            // Provider-side OpenRouter errors are retried before the
+            // thinking/injection handling: the 400 is pre-SSE, so this is
+            // safe, and the same body may succeed on another endpoint.
+            if self.is_openrouter
+                && status.as_u16() == 400
+                && crate::providers::is_openrouter_provider_error_body(&text)
+            {
+                self.log_openrouter_error(status.as_u16(), &text);
+                match self.retry_openrouter_only(&mut body, &text) {
+                    OpenRouterOnlyRetry::Retry => {
+                        removal_continuation = true;
+                        continue;
+                    }
+                    OpenRouterOnlyRetry::Exhausted => {
+                        return Err(ProxyError::OpenRouterProvidersExhausted {
+                            status: 400,
+                            body: text,
+                        });
+                    }
+                    OpenRouterOnlyRetry::NoRetry => {
+                        return Err(ProxyError::OpenRouterProviderError {
+                            status: 400,
+                            body: text,
+                        });
+                    }
+                }
+            }
 
             // 400 fallback for OUR OWN injection — see the matching block
             // in `complete()`. Guarded on "we injected it" so a
@@ -4176,6 +4404,453 @@ mod tests {
         ));
         // Empty body.
         assert!(!has_thinking_param_error(""));
+    }
+
+    fn cloudflare_provider_error() -> Value {
+        json!({
+            "error": {
+                "error_type": "invalid_request",
+                "message": "Provider returned error",
+                "type": "invalid_request_error"
+            },
+            "metadata": {
+                "is_byok": false,
+                "provider_name": "Cloudflare",
+                "raw": "{\"errors\":[{\"message\":\"AiError: AiError: {\\\"error\\\":{\\\"message\\\":\\\"cannot pickle 'pydantic_core._pydantic_core.ValidatorIterator' object\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"param\\\":null,\\\"code\\\":400}} (uuid)\",\"code\":8007}],\"success\":false,\"result\":{},\"messages\":[]}"
+            },
+            "request_id": "gen-test-1",
+            "type": "error"
+        })
+    }
+
+    fn only_routing() -> ProviderRouting {
+        ProviderRouting {
+            only: Some(vec!["Cloudflare".to_string(), "DeepInfra".to_string()]),
+            sort: Some(SortPreference::Name(SortKey::Throughput)),
+            zdr: Some(true),
+            allow_fallbacks: Some(true),
+            preferred_min_throughput: Some(ThroughputCutoffs::Number(42.0)),
+            ..Default::default()
+        }
+    }
+
+    fn openrouter_provider(server: &MockServer, routing: ProviderRouting) -> AnthropicProvider {
+        AnthropicProvider::new_for_test(
+            "or_ds".to_string(),
+            secret_string("test-key"),
+            format!("{}/v1", server.uri()),
+            HashMap::new(),
+            Some(routing),
+            true,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    fn provider_error_for(name: &str) -> Value {
+        let mut body = cloudflare_provider_error();
+        body["metadata"]["provider_name"] = json!(name);
+        body
+    }
+
+    #[tokio::test]
+    async fn complete_retries_without_the_failed_openrouter_provider() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    // Lower-case slug: removal must be case-insensitive.
+                    ResponseTemplate::new(400)
+                        .set_body_json(provider_error_for("cloudflare"))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(ok_message_body())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let provider = openrouter_provider(&server, only_routing());
+        let out = provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .expect("retry should succeed");
+        assert!(matches!(out, ProviderOutput::Json(_)));
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0]["provider"]["only"],
+            json!(["Cloudflare", "DeepInfra"])
+        );
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+        assert_eq!(seen[1]["provider"]["sort"], json!("throughput"));
+        assert_eq!(seen[1]["provider"]["zdr"], json!(true));
+        assert_eq!(seen[1]["provider"]["allow_fallbacks"], json!(true));
+        assert_eq!(
+            seen[1]["provider"]["preferred_min_throughput"],
+            json!(42.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_exhausts_the_openrouter_only_list() {
+        let server = MockServer::start().await;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let name = body["provider"]["only"][0]
+                    .as_str()
+                    .unwrap_or("Cloudflare")
+                    .to_string();
+                ResponseTemplate::new(400).set_body_json(provider_error_for(&name))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let provider = openrouter_provider(&server, only_routing());
+        let err = match provider.complete(&request(false), &HashMap::new()).await {
+            Ok(_) => panic!("expected exhaustion"),
+            Err(err) => err,
+        };
+        expect_variant!(err, ProxyError::OpenRouterProvidersExhausted { status, body } => {
+            assert_eq!(status, 400);
+            assert!(body.contains("Provider returned error"));
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_does_not_retry_when_the_provider_name_is_not_in_only() {
+        let server = MockServer::start().await;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |_req: &wiremock::Request| {
+                calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(400).set_body_json(provider_error_for("Other"))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = openrouter_provider(&server, only_routing());
+        let err = match provider.complete(&request(false), &HashMap::new()).await {
+            Ok(_) => panic!("expected a 400"),
+            Err(err) => err,
+        };
+        expect_variant!(err, ProxyError::OpenRouterProviderError { status, body } => {
+            assert_eq!(status, 400);
+            assert!(body.contains("Provider returned error"));
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_retries_a_200_openrouter_error_envelope() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    ResponseTemplate::new(200).set_body_json(cloudflare_provider_error())
+                } else {
+                    ResponseTemplate::new(200).set_body_json(ok_message_body())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let provider = openrouter_provider(&server, only_routing());
+        let out = provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .expect("200 envelope retry should succeed");
+        assert!(matches!(out, ProviderOutput::Json(_)));
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+    }
+
+    #[tokio::test]
+    async fn stream_retries_before_the_first_sse_byte() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    ResponseTemplate::new(400).set_body_json(cloudflare_provider_error())
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("event: message_stop\ndata: {}\n\n")
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let provider = openrouter_provider(&server, only_routing());
+        let out = provider
+            .stream(&request(true), &HashMap::new())
+            .await
+            .expect("retry should start the stream");
+        assert!(matches!(out, ProviderOutput::Stream(_)));
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+    }
+
+    /// OpenRouter reports a **display name** ("Amazon Bedrock") where the
+    /// config carries a **slug** ("amazon-bedrock"). A plain string
+    /// comparison misses the entry, the removal silently does nothing and
+    /// the retry never happens.
+    #[tokio::test]
+    async fn complete_removes_the_failed_provider_across_display_names_and_slugs() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    ResponseTemplate::new(400).set_body_json(provider_error_for("Amazon Bedrock"))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(ok_message_body())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let routing = ProviderRouting {
+            only: Some(vec!["amazon-bedrock".to_string(), "DeepInfra".to_string()]),
+            ..Default::default()
+        };
+        let provider = openrouter_provider(&server, routing);
+        provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .expect("retry should succeed");
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+    }
+
+    /// A tier variant of the failing provider ("deepinfra/fp8/priority")
+    /// names the same provider as its base ("deepinfra") and has to go
+    /// with it.
+    #[tokio::test]
+    async fn complete_removes_the_base_slug_of_a_failed_tier_variant() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    ResponseTemplate::new(400).set_body_json(provider_error_for("DeepInfra"))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(ok_message_body())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let routing = ProviderRouting {
+            only: Some(vec![
+                "deepinfra/fp8/priority".to_string(),
+                "Phala".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let provider = openrouter_provider(&server, routing);
+        provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .expect("retry should succeed");
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["provider"]["only"], json!(["Phala"]));
+    }
+
+    /// `order` is the explicit candidate order. Leaving the failed
+    /// provider in it would send the retry straight back to the endpoint
+    /// that just failed.
+    #[tokio::test]
+    async fn complete_removes_the_failed_provider_from_the_order_list() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    ResponseTemplate::new(400).set_body_json(cloudflare_provider_error())
+                } else {
+                    ResponseTemplate::new(200).set_body_json(ok_message_body())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let routing = ProviderRouting {
+            only: Some(vec!["Cloudflare".to_string(), "DeepInfra".to_string()]),
+            order: Some(vec!["Cloudflare".to_string(), "DeepInfra".to_string()]),
+            ..Default::default()
+        };
+        let provider = openrouter_provider(&server, routing);
+        provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .expect("retry should succeed");
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+        assert_eq!(seen[1]["provider"]["order"], json!(["DeepInfra"]));
+    }
+
+    /// The provider-removal retry has its own budget and must not spend
+    /// the one retry the thinking-strip path is allowed: an OpenRouter
+    /// provider error followed by a cross-model thinking 400 still has to
+    /// strip and retry.
+    #[tokio::test]
+    async fn complete_keeps_the_thinking_retry_after_an_openrouter_removal() {
+        let server = MockServer::start().await;
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bodies_for_mock = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut seen = bodies_for_mock.lock().unwrap();
+                seen.push(body);
+                match seen.len() {
+                    1 => ResponseTemplate::new(400).set_body_json(cloudflare_provider_error()),
+                    2 => ResponseTemplate::new(400).set_body_json(json!({
+                        "error": {
+                            "message": "The `content[].thinking` in the thinking mode must be passed back to the API."
+                        }
+                    })),
+                    _ => ResponseTemplate::new(200).set_body_json(ok_message_body()),
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let req_with_thinking: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-model",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let provider = openrouter_provider(&server, only_routing());
+        let out = provider
+            .complete(&req_with_thinking, &HashMap::new())
+            .await
+            .expect("the thinking retry must survive the removal retry");
+        assert!(matches!(out, ProviderOutput::Json(_)));
+
+        let seen = bodies.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        // The removal happened on the first retry...
+        assert_eq!(seen[1]["provider"]["only"], json!(["DeepInfra"]));
+        // ...and the thinking blocks were stripped on the second one.
+        let messages = seen[2]["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|m| m["content"].as_array().map(|c| c.is_empty()).unwrap_or(true)),
+            "the thinking block must be gone: {messages:?}"
+        );
+    }
+
+    /// Only an OpenRouter endpoint produces the provider-side envelope.
+    /// Another backend that answers with the same words keeps the ordinary
+    /// 400 handling — the router must not treat it as an OpenRouter
+    /// provider error.
+    #[tokio::test]
+    async fn complete_does_not_treat_a_non_openrouter_400_as_a_provider_error() {
+        let server = MockServer::start().await;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls_for_mock = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |_req: &wiremock::Request| {
+                calls_for_mock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(400).set_body_json(cloudflare_provider_error())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = AnthropicProvider::new_for_test(
+            "plain".to_string(),
+            secret_string("test-key"),
+            format!("{}/v1", server.uri()),
+            HashMap::new(),
+            Some(only_routing()),
+            false,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let err = match provider.complete(&request(false), &HashMap::new()).await {
+            Ok(_) => panic!("expected a 400"),
+            Err(err) => err,
+        };
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 

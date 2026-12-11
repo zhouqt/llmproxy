@@ -286,6 +286,12 @@ enum AttemptOutcome {
     /// retry that succeeds must not leave the provider it just served
     /// cooling down for the rest of the TTL.
     Recorded { cooldown: Option<PendingCooldown> },
+    /// The failure was recorded, but this provider cannot serve the
+    /// request: do **not** retry it in place, advance to the next chain
+    /// entry. Used for OpenRouter provider-side errors and for an
+    /// exhausted OpenRouter `only` list (the latter is already cooled
+    /// down inside `record_attempt_error_with`).
+    Advance,
     /// The error aborts the whole request — it is not a routing event.
     Abort,
 }
@@ -832,6 +838,60 @@ impl Router {
                 }),
             };
         }
+        if let ProxyError::OpenRouterProvidersExhausted { status, body } = err {
+            // The provider tried every remaining OpenRouter `only`
+            // candidate and they all failed. Record the attempt, bench
+            // the provider with the model's normal cooldown, and advance
+            // without an in-place retry.
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: *status,
+                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
+            });
+            self.cooldown
+                .mark_cooldown(
+                    name,
+                    Duration::from_secs(model.cooldown_seconds),
+                    *status,
+                    body,
+                )
+                .await;
+            return AttemptOutcome::Advance;
+        }
+        if let ProxyError::OpenRouterProviderError { status, body } = err {
+            // OpenRouter's wrapper for "the routed provider returned an
+            // error", with no provider left to drop from the `only`
+            // list. The same request may succeed on another provider;
+            // record the attempt and advance without cooling the
+            // provider down (it is healthy for other requests) and
+            // without retrying the same body in place.
+            //
+            // The variant is produced only by an OpenRouter endpoint, so
+            // no body-shape matching happens here: another backend that
+            // answers 400 with the same words keeps the ordinary
+            // handling below.
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: *status,
+                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
+            });
+            // A model-unsupported phrase inside the provider's message
+            // still means this provider cannot serve the model: that
+            // bench is more specific than "try the next chain entry".
+            if is_model_unsupported(&ProxyError::Upstream {
+                status: *status,
+                body: body.clone(),
+            }) {
+                return AttemptOutcome::Recorded {
+                    cooldown: Some(PendingCooldown {
+                        ttl: Duration::from_secs(60),
+                        status: *status,
+                        reason: body.clone(),
+                    }),
+                };
+            }
+            return AttemptOutcome::Advance;
+        }
         if is_model_unsupported(err) {
             // The upstream explicitly told us this provider can't serve
             // the requested model (HTTP 400 + body that mentions the
@@ -980,6 +1040,11 @@ impl Router {
                             AttemptOutcome::Recorded { cooldown } => {
                                 pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
+                            }
+                            AttemptOutcome::Advance => {
+                                // Do not retry this provider in place.
+                                last_error = Some(e);
+                                break;
                             }
                             // Non-cooldownable error (e.g., bad request
                             // shape) — return immediately: it is the
@@ -1137,6 +1202,12 @@ impl Router {
                             // request is done with the provider, so its
                             // bench applies right away.
                             self.apply_pending_cooldown(name, cooldown).await;
+                            last_error = Some(e);
+                            continue;
+                        }
+                        AttemptOutcome::Advance => {
+                            // No in-place retry on the streaming path; the
+                            // chain's next entry gets the request.
                             last_error = Some(e);
                             continue;
                         }
@@ -1702,6 +1773,12 @@ impl Router {
                                 pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
+                            AttemptOutcome::Advance => {
+                                // Do not retry this provider in place; the
+                                // chain's next entry takes the request.
+                                last_error = Some(e);
+                                break;
+                            }
                             AttemptOutcome::Abort => {
                                 self.apply_pending_cooldown(name, pending_cooldown.take())
                                     .await;
@@ -1942,6 +2019,12 @@ impl Router {
                                 pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
+                            AttemptOutcome::Advance => {
+                                // Do not retry this provider in place; the
+                                // chain's next entry takes the request.
+                                last_error = Some(e);
+                                break;
+                            }
                             AttemptOutcome::Abort => {
                                 self.apply_pending_cooldown(name, pending_cooldown.take())
                                     .await;
@@ -2158,6 +2241,10 @@ impl Router {
                                 // the bench applies immediately.
                                 self.apply_pending_cooldown(name, cooldown).await;
                                 last_error = Some(e);
+                            }
+                            AttemptOutcome::Advance => {
+                                last_error = Some(e);
+                                break;
                             }
                             AttemptOutcome::Abort => return Err(e),
                         }
@@ -6362,5 +6449,340 @@ mod tests {
         assert!(with_tpm
             .systemone_token_estimate(&chain, &raw)
             .is_some_and(|v| v > 0));
+    }
+
+    // ── OpenRouter provider-side error handling ────────────────────────
+
+    fn openrouter_envelope() -> String {
+        serde_json::json!({
+            "error": {
+                "error_type": "invalid_request",
+                "message": "Provider returned error",
+                "type": "invalid_request_error"
+            },
+            "metadata": {
+                "provider_name": "Cloudflare",
+                "raw": "{\"errors\":[{\"message\":\"AiError: AiError: cannot pickle\",\"code\":8007}]}"
+            },
+            "request_id": "gen-test-1",
+            "type": "error"
+        })
+        .to_string()
+    }
+
+    /// The provider-side error with a model-unsupported phrase inside
+    /// the upstream message: the provider cannot serve this model, which
+    /// is a stronger signal than "try the next chain entry".
+    fn openrouter_model_unsupported_envelope() -> String {
+        serde_json::json!({
+            "error": {
+                "message": "Provider returned error",
+                "type": "invalid_request_error"
+            },
+            "metadata": {
+                "provider_name": "Cloudflare",
+                "raw": "model_not_found: the model does not exist"
+            },
+            "request_id": "gen-test-2",
+            "type": "error"
+        })
+        .to_string()
+    }
+
+    #[derive(Clone, Copy)]
+    enum OpenRouterFailure {
+        /// The provider-side error, in its dedicated variant.
+        Envelope,
+        /// Every candidate failed: the `only` list is exhausted.
+        Exhausted,
+        /// The same body, but as a plain 400 from a provider that is not
+        /// OpenRouter: the router must not read it as a provider error.
+        Plain400,
+        /// A provider-side error that also says the model is unknown.
+        EnvelopeModelUnsupported,
+    }
+
+    struct OpenRouterFailureProvider {
+        name: String,
+        kind: OpenRouterFailure,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl Provider for OpenRouterFailureProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.kind {
+                OpenRouterFailure::Envelope => Err(ProxyError::OpenRouterProviderError {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::Exhausted => Err(ProxyError::OpenRouterProvidersExhausted {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::Plain400 => Err(ProxyError::Upstream {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::EnvelopeModelUnsupported => {
+                    Err(ProxyError::OpenRouterProviderError {
+                        status: 400,
+                        body: openrouter_model_unsupported_envelope(),
+                    })
+                }
+            }
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.kind {
+                OpenRouterFailure::Envelope => Err(ProxyError::OpenRouterProviderError {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::Exhausted => Err(ProxyError::OpenRouterProvidersExhausted {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::Plain400 => Err(ProxyError::Upstream {
+                    status: 400,
+                    body: openrouter_envelope(),
+                }),
+                OpenRouterFailure::EnvelopeModelUnsupported => {
+                    Err(ProxyError::OpenRouterProviderError {
+                        status: 400,
+                        body: openrouter_model_unsupported_envelope(),
+                    })
+                }
+            }
+        }
+    }
+
+    fn openrouter_failure_config(cooldown_seconds: u64) -> Config {
+        Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![
+                ProviderConfig::OpenaiCompat {
+                    name: "primary".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+                ProviderConfig::OpenaiCompat {
+                    name: "backup".into(),
+                    api_key: secret_string("k"),
+                    api_base: "http://x".into(),
+                    model_rewrite: Default::default(),
+                    use_proxy: false,
+                    provider_routing: None,
+                    reasoning_echo: false,
+                    user_agent: None,
+                    referer: None,
+                    headers: std::collections::BTreeMap::new(),
+                    rate_limit: None,
+                },
+            ],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds,
+                max_retries_per_provider: 3,
+                max_retries_total: 6,
+            }],
+            ..Config::default()
+        }
+    }
+
+    fn openrouter_failure_router(
+        kind: OpenRouterFailure,
+        cooldown_seconds: u64,
+    ) -> (Router, Arc<AtomicU32>) {
+        let primary_calls = Arc::new(AtomicU32::new(0));
+        let mut providers: HashMap<String, SharedProvider> = HashMap::new();
+        providers.insert(
+            "primary".to_string(),
+            Arc::new(OpenRouterFailureProvider {
+                name: "primary".into(),
+                kind,
+                calls: primary_calls.clone(),
+            }) as SharedProvider,
+        );
+        providers.insert(
+            "backup".to_string(),
+            Arc::new(MockProvider {
+                name: "backup".into(),
+                fail_status: 0,
+                fail_count: 0,
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        (
+            Router::new(
+                Arc::new(openrouter_failure_config(cooldown_seconds)),
+                providers,
+                CooldownCache::new(),
+            ),
+            primary_calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn openrouter_provider_error_advances_without_retrying_in_place() {
+        let (router, primary_calls) =
+            openrouter_failure_router(OpenRouterFailure::Envelope, 60);
+        let model = router.find_model("m").unwrap();
+        let req = dummy_request();
+        let (out, attempts, served) = router.complete(model, &req).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            1,
+            "the same provider must not be retried in place"
+        );
+        match &attempts[0] {
+            RouteStep::Failed {
+                provider, status, ..
+            } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(*status, 400);
+            }
+            other => panic!("expected RouteStep::Failed, got {other:?}"),
+        }
+        assert!(
+            !router.cooldown().is_cooling_down("primary").await,
+            "a provider-side 400 is not an upstream cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_exhaustion_cools_down_and_advances() {
+        let (router, primary_calls) =
+            openrouter_failure_router(OpenRouterFailure::Exhausted, 60);
+        let model = router.find_model("m").unwrap();
+        let req = dummy_request();
+        let (out, attempts, served) = router.complete(model, &req).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert!(attempts[0].is_upstream_failure());
+        assert!(
+            router.cooldown().is_cooling_down("primary").await,
+            "an exhausted only list cools the provider down"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_all_advance_chain_surfaces_failed_attempts() {
+        let primary_calls = Arc::new(AtomicU32::new(0));
+        let mut providers: HashMap<String, SharedProvider> = HashMap::new();
+        providers.insert(
+            "primary".to_string(),
+            Arc::new(OpenRouterFailureProvider {
+                name: "primary".into(),
+                kind: OpenRouterFailure::Envelope,
+                calls: primary_calls.clone(),
+            }) as SharedProvider,
+        );
+        let mut cfg = openrouter_failure_config(60);
+        cfg.models[0].fallback_chain.clear();
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap();
+        match router.complete(model, &dummy_request()).await {
+            Ok(_) => panic!("the only provider failed"),
+            Err(ProxyError::AllProvidersFailed { attempts, .. }) => {
+                assert_eq!(attempts.len(), 1);
+                assert!(attempts[0].is_upstream_failure());
+            }
+            Err(other) => panic!("expected AllProvidersFailed, got {other:?}"),
+        }
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn openrouter_provider_error_advances_before_streaming() {
+        let (router, primary_calls) =
+            openrouter_failure_router(OpenRouterFailure::Envelope, 60);
+        let model = router.find_model("m").unwrap();
+        let mut req = dummy_request();
+        req.stream = true;
+        let (_provider, out, attempts, _ticket) = router.stream(model, &req).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Stream(_)));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert!(attempts[0].is_upstream_failure());
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    /// The provider-side shape is recognised by the **variant** the
+    /// OpenRouter provider raises, never by the body text: a backend that
+    /// is not OpenRouter but answers 400 with the same words keeps the
+    /// ordinary handling (surface the 400, no failover).
+    #[tokio::test]
+    async fn a_plain_400_with_the_openrouter_body_is_not_a_provider_error() {
+        let (router, primary_calls) =
+            openrouter_failure_router(OpenRouterFailure::Plain400, 60);
+        let model = router.find_model("m").unwrap();
+        let err = match router.complete(model, &dummy_request()).await {
+            Ok(_) => panic!("the 400 must surface"),
+            Err(err) => err,
+        };
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !router.cooldown().is_cooling_down("primary").await,
+            "a plain 400 is not a provider error"
+        );
+    }
+
+    /// A model-unsupported phrase inside the provider's message is a
+    /// stronger signal than "try the next chain entry": the provider
+    /// cannot serve this model and has to be benched for it.
+    #[tokio::test]
+    async fn openrouter_provider_error_keeps_the_model_unsupported_bench() {
+        let (router, primary_calls) =
+            openrouter_failure_router(OpenRouterFailure::EnvelopeModelUnsupported, 60);
+        let model = router.find_model("m").unwrap();
+        let req = dummy_request();
+        let (_out, attempts, served) = router.complete(model, &req).await.unwrap();
+        assert_eq!(served.as_deref(), Some("backup"));
+        // Same shape as a plain model-unsupported 400: the attempt is
+        // recorded, so the provider is retried in place up to
+        // `max_retries_per_provider` and benched only once this
+        // request gives up on it.
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            model.max_retries_per_provider
+        );
+        assert_eq!(attempts.len(), model.max_retries_per_provider as usize);
+        assert!(attempts.iter().all(|s| s.is_upstream_failure()));
+        assert!(
+            router.cooldown().is_cooling_down("primary").await,
+            "a model the provider cannot serve keeps its bench"
+        );
     }
 }
