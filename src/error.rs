@@ -71,6 +71,33 @@ pub enum ProxyError {
     #[error("thinking is not supported by the upstream for this model")]
     ThinkingNotSupported { body: String },
 
+    /// Every candidate inside one OpenRouter provider was rejected with a
+    /// provider-side error and the provider-internal `only` list is now
+    /// exhausted. The router benches the provider (the model's normal
+    /// `cooldown_seconds`) and advances to the next chain entry; the
+    /// carried status/body are the last upstream error, kept for logs and
+    /// for `expose_upstream_details`.
+    #[error("OpenRouter providers exhausted after provider-side errors: status={status}, body={body}")]
+    OpenRouterProvidersExhausted { status: u16, body: String },
+
+    /// OpenRouter's wrapper for "the provider it routed to returned an
+    /// error", with **no** provider left to drop from the `only` list
+    /// (or no `only` list at all).
+    ///
+    /// A dedicated variant, not a plain `Upstream { status: 400 }`: only
+    /// an OpenRouter endpoint produces this envelope, and the router
+    /// must be able to tell it apart from an ordinary 400 without
+    /// matching on the body shape — another backend that happens to
+    /// answer with the same words keeps the normal 400 handling (a
+    /// client error that surfaces, or a model-unsupported error that
+    /// benches the provider).
+    ///
+    /// It is not cooldownable: the OpenRouter endpoint itself is
+    /// healthy, only the provider behind it failed. The router records
+    /// the attempt and advances to the next chain entry.
+    #[error("OpenRouter provider error: status={status}, body={body}")]
+    OpenRouterProviderError { status: u16, body: String },
+
     /// Explicitly marks an error whose message is upstream text.
     ///
     /// `Other` carries both purely client-side errors (e.g. "copilot bootstrap
@@ -225,6 +252,16 @@ impl ProxyError {
             }
             // The proxy authored this one; its envelope is always 400.
             ProxyError::ThinkingNotSupported { .. } => StatusCode::BAD_REQUEST,
+            // Every OpenRouter endpoint rejected the request; this is a
+            // gateway failure, not the client's 400. The carried status is
+            // the last upstream status and is kept for logs.
+            ProxyError::OpenRouterProvidersExhausted { .. } => StatusCode::BAD_GATEWAY,
+            // The upstream's own status (400 for the provider-side
+            // envelope): the client is not to blame, but the failure is
+            // the upstream's, not the proxy's.
+            ProxyError::OpenRouterProviderError { status, .. } => {
+                StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
+            }
             // 500 like `Other` / `Internal`: the error says what the upstream
             // said, not what status it answered with.
             ProxyError::UpstreamText { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -296,6 +333,18 @@ impl ProxyError {
                 status,
                 body: Self::GENERIC_UPSTREAM_BODY.to_string(),
             },
+            ProxyError::OpenRouterProvidersExhausted { status, .. } => {
+                ProxyError::OpenRouterProvidersExhausted {
+                    status,
+                    body: Self::GENERIC_UPSTREAM_BODY.to_string(),
+                }
+            }
+            ProxyError::OpenRouterProviderError { status, .. } => {
+                ProxyError::OpenRouterProviderError {
+                    status,
+                    body: Self::GENERIC_UPSTREAM_BODY.to_string(),
+                }
+            }
             ProxyError::AllProvidersFailed { last, .. } => {
                 // Keep the status the client would have seen today (the
                 // last upstream error's status), drop everything else.
@@ -341,6 +390,8 @@ impl ProxyError {
             // Only the variants that carry upstream text (or the upstream URL) are
             // replaced; errors about the request shape are backend-agnostic and readable.
             ProxyError::Upstream { .. }
+            | ProxyError::OpenRouterProvidersExhausted { .. }
+            | ProxyError::OpenRouterProviderError { .. }
             | ProxyError::AllProvidersFailed { .. }
             | ProxyError::UpstreamText { .. }
             | ProxyError::Http(_)
@@ -376,6 +427,15 @@ impl IntoResponse for ProxyError {
         }
 
         if let ProxyError::Upstream { body, .. } | ProxyError::ThinkingNotSupported { body } = &self
+        {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+                return (status, Json(parsed)).into_response();
+            }
+            return (status, body.clone()).into_response();
+        }
+
+        if let ProxyError::OpenRouterProvidersExhausted { body, .. }
+        | ProxyError::OpenRouterProviderError { body, .. } = &self
         {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
                 return (status, Json(parsed)).into_response();
@@ -482,6 +542,8 @@ fn openai_error_kind(err: &ProxyError) -> (&'static str, serde_json::Value) {
         }
         ProxyError::AllProvidersFailed { .. }
         | ProxyError::Upstream { .. }
+        | ProxyError::OpenRouterProvidersExhausted { .. }
+        | ProxyError::OpenRouterProviderError { .. }
         | ProxyError::UpstreamText { .. }
         | ProxyError::Http(_) => ("api_error", serde_json::Value::Null),
         _ => ("server_error", serde_json::Value::Null),
@@ -1034,5 +1096,69 @@ mod tests {
 
         let err = ProxyError::ProviderNotFound("m".into());
         assert!(err.failed_providers_header().is_none());
+    }
+
+    #[test]
+    fn openrouter_providers_exhausted_is_a_gateway_failure() {
+        let err = ProxyError::OpenRouterProvidersExhausted {
+            status: 400,
+            body: r#"{"error":{"message":"Provider returned error"}}"#.into(),
+        };
+        assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
+        assert!(!err.is_cooldownable());
+        assert_eq!(
+            err.client_message(false),
+            ProxyError::GENERIC_UPSTREAM_MESSAGE
+        );
+        match err.without_upstream_details() {
+            ProxyError::OpenRouterProvidersExhausted { status, body } => {
+                assert_eq!(status, 400);
+                assert_eq!(body, ProxyError::GENERIC_UPSTREAM_BODY);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openrouter_providers_exhausted_renders_502_without_upstream_details() {
+        let err = ProxyError::OpenRouterProvidersExhausted {
+            status: 400,
+            body: r#"{"metadata":{"raw":"secret upstream detail"}}"#.into(),
+        };
+        let resp = axum::response::IntoResponse::into_response(
+            err.without_upstream_details(),
+        );
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn openrouter_provider_error_keeps_the_upstream_status_and_is_not_cooldownable() {
+        let err = ProxyError::OpenRouterProviderError {
+            status: 400,
+            body: r#"{"error":{"message":"Provider returned error"}}"#.into(),
+        };
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert!(!err.is_cooldownable());
+        assert_eq!(
+            err.client_message(false),
+            ProxyError::GENERIC_UPSTREAM_MESSAGE
+        );
+        match err.without_upstream_details() {
+            ProxyError::OpenRouterProviderError { status, body } => {
+                assert_eq!(status, 400);
+                assert_eq!(body, ProxyError::GENERIC_UPSTREAM_BODY);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openrouter_provider_error_renders_the_upstream_body() {
+        let err = ProxyError::OpenRouterProviderError {
+            status: 400,
+            body: r#"{"error":{"message":"Provider returned error"}}"#.into(),
+        };
+        let resp = axum::response::IntoResponse::into_response(err);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

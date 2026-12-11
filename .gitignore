@@ -24,6 +24,9 @@ config.local.yaml
 # Claude Code session data (per-machine, not source)
 /.claude/
 
+# OMP session data (per-machine, not source)
+/.agent/
+
 # Local planning docs (work-in-progress, not source — never commit)
 /plans/
 
