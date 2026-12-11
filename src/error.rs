@@ -55,6 +55,22 @@ pub enum ProxyError {
     #[error("upstream error: status={status}, body={body}")]
     Upstream { status: u16, body: String },
 
+    /// An actionable, proxy-authored error: the client's conversation
+    /// carries an assistant thinking block, but the chosen upstream
+    /// model cannot accept one (a cross-model thinking-signature
+    /// mismatch on a streaming request, where retrying is not possible).
+    ///
+    /// Rendered like `Upstream` — `body` is a ready-made Anthropic error
+    /// envelope — but deliberately **outside** the cooldown and
+    /// model-unsupported classification: the provider answered, and the
+    /// answer is "reconfigure the fallback chain", not "try the next
+    /// provider". Routing this as `Upstream { status: 400, .. }` made
+    /// `is_model_unsupported` match the `thinking_not_supported` marker
+    /// in the envelope, cool the provider down for 60 s and fail over,
+    /// so the client never saw the guidance.
+    #[error("thinking is not supported by the upstream for this model")]
+    ThinkingNotSupported { body: String },
+
     /// Explicitly marks an error whose message is upstream text.
     ///
     /// `Other` carries both purely client-side errors (e.g. "copilot bootstrap
@@ -207,9 +223,14 @@ impl ProxyError {
             ProxyError::Upstream { status, .. } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
             }
+            // The proxy authored this one; its envelope is always 400.
+            ProxyError::ThinkingNotSupported { .. } => StatusCode::BAD_REQUEST,
             // 500 like `Other` / `Internal`: the error says what the upstream
             // said, not what status it answered with.
             ProxyError::UpstreamText { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            // The upstream never answered (DNS, refused connection,
+            // TLS, timeout): a gateway failure, not a proxy fault.
+            ProxyError::Http(_) => StatusCode::BAD_GATEWAY,
             ProxyError::Schema(_) => StatusCode::BAD_REQUEST,
             // Defensive only: the router consumes this as a protocol skip
             // before any response is built.
@@ -292,6 +313,13 @@ impl ProxyError {
             ProxyError::Http(_) => ProxyError::UpstreamText {
                 message: Self::GENERIC_UPSTREAM_MESSAGE.to_string(),
             },
+            // Proxy-authored, but the friendly message embeds a snippet
+            // of the upstream body; keep the variant (and its 400) and
+            // drop the text.
+            ProxyError::ThinkingNotSupported { .. } => ProxyError::ThinkingNotSupported {
+                body: r#"{"type":"error","error":{"type":"thinking_not_supported","message":"thinking is not supported by the upstream for this model"}}"#
+                    .to_string(),
+            },
             // An internal error may hold upstream response parsing details.
             ProxyError::Internal(_) => ProxyError::UpstreamText {
                 message: Self::GENERIC_UPSTREAM_MESSAGE.to_string(),
@@ -316,7 +344,10 @@ impl ProxyError {
             | ProxyError::AllProvidersFailed { .. }
             | ProxyError::UpstreamText { .. }
             | ProxyError::Http(_)
-            | ProxyError::Internal(_) => Self::GENERIC_UPSTREAM_MESSAGE.to_string(),
+            | ProxyError::Internal(_)
+            | ProxyError::ThinkingNotSupported { .. } => {
+                Self::GENERIC_UPSTREAM_MESSAGE.to_string()
+            }
             other => other.to_string(),
         }
     }
@@ -344,7 +375,8 @@ impl IntoResponse for ProxyError {
             return resp;
         }
 
-        if let ProxyError::Upstream { body, .. } = &self {
+        if let ProxyError::Upstream { body, .. } | ProxyError::ThinkingNotSupported { body } = &self
+        {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
                 return (status, Json(parsed)).into_response();
             }

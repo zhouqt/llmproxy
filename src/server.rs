@@ -403,6 +403,14 @@ async fn responses_inner(
     // here; anything that does is a client-side problem.
     let mut req: ResponsesRequest = serde_json::from_value(raw.clone())
         .map_err(|e| ProxyError::BadRequest(format!("invalid request body: {e}")))?;
+    // Client-controlled model names are bounded before they can reach
+    // the usage ring or a log line.
+    if !crate::util::model_name_in_bounds(&req.model) {
+        return Err(ProxyError::BadRequest(format!(
+            "model name must not exceed {} bytes",
+            crate::util::MAX_MODEL_NAME_LEN
+        )));
+    }
     req.client_session = client_session;
 
     let model_cfg = match state.router.find_model(&req.model) {
@@ -2975,6 +2983,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn responses_inner_rejects_an_over_long_model_name() {
+        // The model is client-controlled and would otherwise reach the
+        // usage ring / logs at body-limit size.
+        let cfg = std::sync::Arc::new(crate::config::Config::default());
+        let cooldown = crate::cooldown::CooldownCache::new();
+        let router = std::sync::Arc::new(crate::router::Router::new(
+            cfg.clone(),
+            HashMap::new(),
+            cooldown.clone(),
+        ));
+        let state = AppState {
+            config: cfg,
+            router,
+            cooldown,
+            http: reqwest::Client::new(),
+            copilot: None,
+            usage: UsageStats::new(8),
+            auth_limiter: crate::auth::AuthRateLimiter::new(),
+            expose_upstream_details: true,
+        };
+        let raw = serde_json::json!({
+            "model": "m".repeat(crate::util::MAX_MODEL_NAME_LEN + 1),
+            "input": "hi",
+        });
+        let err = responses_inner(&state, raw, None)
+            .await
+            .expect_err("the model must be bounded");
+        match err {
+            ProxyError::BadRequest(msg) => {
+                assert!(msg.contains("model name"), "got {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
     /// Single shared panic message for all `assert_matches!`-style helpers.
     /// Keeping the message in one helper means each test call site is free
     /// of its own missed panic-string line.
@@ -3571,12 +3615,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 500 from the upstream device-code endpoint is propagated
-            // through `ProxyError::into_response`, not 409 (which is the
-            // "already in progress" branch).
+            // The upstream device-code error is a `reqwest::Error` from
+            // `error_for_status()` and renders as 502 (gateway failure),
+            // not 409 (which is the "already in progress" branch) and not
+            // a proxy-side 500.
             assert_eq!(
                 resp.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "non-conflict bootstrap failure must surface as 5xx, not 409"
             );
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();

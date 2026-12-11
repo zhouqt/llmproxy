@@ -19,20 +19,27 @@ use crate::systemone::SystemOneInbound;
 use serde::Serialize;
 
 /// Detect "this upstream cannot serve the requested model" responses
-/// that arrive at runtime as a 400-level `Upstream` error. Used by the
+/// that arrive at runtime as a 400/404 `Upstream` error. Used by the
 /// router to skip such providers instead of returning the error to the
 /// client — see fix-R11 in docs/TEST_ISSUES.md.
 ///
-/// Heuristic: 400-class status with a body that mentions either
-/// `model` / `not supported` / `not_found` / `not exist` / `not a valid`
-/// / `model_not_*` substrings. This is intentionally narrow so a generic
-/// `400 Bad Request` from a misconfigured client still surfaces to the
-/// operator rather than silently chaining to the next provider.
+/// Heuristic: a 400 or 404 whose body *names the model in the same
+/// breath as the failure* — `model_not_*` codes, "model not found",
+/// "the requested model is not supported", DeepSeek's "supported API
+/// model names ... but you passed", or Copilot's endpoint rejection.
+/// The pairing matters: a bare `not supported` / `not_found` / quoted
+/// `"model"` substring is not evidence that the *requested model* is
+/// the problem. A FastAPI-style 422 echoes the request fields
+/// (`loc: ["body","model"]`), and matching on those used to cool the
+/// whole provider down for a client-side request-shape fault.
 fn is_model_unsupported(err: &ProxyError) -> bool {
     let ProxyError::Upstream { status, body } = err else {
         return false;
     };
-    if !(400..500).contains(status) {
+    // Only these two statuses assert "no such model". Every other 4xx
+    // is either a client fault that must surface or is already handled
+    // by the cooldownable branch (401/402/404/408/429).
+    if !matches!(*status, 400 | 404) {
         return false;
     }
     let body_lower = body.to_ascii_lowercase();
@@ -40,25 +47,38 @@ fn is_model_unsupported(err: &ProxyError) -> bool {
     // - Copilot:        "model_not_supported" / "The requested model is not supported"
     // - DeepSeek:       "The supported API model names are X or Y, but you passed Z"
     // - OpenAI generic: {"error":{"code":"model_not_found", ...}}
-    // We deliberately do NOT include a bare "model" substring (it would
-    // match too broadly — e.g. a malformed-JSON 400 like
-    // "missing field `model`" still has to surface to the operator).
-    let mentions_model = body_lower.contains("not supported")
-        || body_lower.contains("not_supported")
-        || body_lower.contains("not_found")
-        || body_lower.contains("not exist")
-        || body_lower.contains("not a valid")
-        || body_lower.contains("model_not_")
-        || body_lower.contains("\"model\"")
+    body_lower.contains("model_not_")
+        || body_lower.contains("model not found")
+        || body_lower.contains("model not exist")
+        || body_lower.contains("model does not exist")
+        || body_lower.contains("model not supported")
+        || body_lower.contains("model is not supported")
+        || body_lower.contains("model is not a valid")
+        || body_lower.contains("model is not available")
         || (body_lower.contains("supported api model") && body_lower.contains("you passed"))
+        // The model name can sit between "model" and the failure phrase
+        // (OpenAI's own 400 shape, and compat backends that omit the
+        // `model_not_*` code): "The model `x` does not exist ...".
+        || (body_lower.contains("model")
+            && (body_lower.contains("does not exist")
+                || body_lower.contains("not a valid")
+                || body_lower.contains("not found")))
         // Copilot rejections of the wrong endpoint, e.g.
         // model "grok-4.5" is not accessible via the /chat/completions endpoint.
         // Gated on the trailing "the /" so generic routing errors like
         // "file is not accessible via fallback proxy" do not match. This
         // phrase is currently only observed in Copilot's endpoint-rejection
         // shape; if another source surfaces it, revisit the gate.
-        || body_lower.contains("is not accessible via the /");
-    mentions_model
+        || body_lower.contains("is not accessible via the /")
+}
+
+/// 413/415/422 are deterministic client faults: the same request would
+/// be rejected by every provider in the chain the same way. They must
+/// surface to the client without a cooldown and without failing over;
+/// a FastAPI-style 422 whose `loc` names "model" used to be mistaken
+/// for a model-catalog mismatch and bench the provider (plan D9a).
+fn is_deterministic_client_fault(err: &ProxyError) -> bool {
+    matches!(err, ProxyError::Upstream { status: 413 | 415 | 422, .. })
 }
 
 pub struct Router {
@@ -259,12 +279,40 @@ enum ChainEntry {
 
 /// What a failed provider attempt means for the chain.
 enum AttemptOutcome {
-    /// The failure was recorded (and the provider cooled down when the
-    /// error was cooldownable). The caller may retry the same provider
-    /// (non-streaming) or move on to the next one.
-    Recorded,
+    /// The failure was recorded. `cooldown` is the bench the failure
+    /// earns; the caller applies it only when it gives up on this
+    /// provider (retries exhausted, throttled, or moving to the next
+    /// chain entry). Deferring the write is deliberate: an in-place
+    /// retry that succeeds must not leave the provider it just served
+    /// cooling down for the rest of the TTL.
+    Recorded { cooldown: Option<PendingCooldown> },
     /// The error aborts the whole request — it is not a routing event.
     Abort,
+}
+
+/// A cooldown waiting to be written, built by
+/// `record_attempt_error_with` when a failure is recorded.
+struct PendingCooldown {
+    ttl: Duration,
+    status: u16,
+    reason: String,
+}
+
+/// Combine the pending cooldown of an earlier failed attempt with a
+/// later one, keeping the **longer** bench.
+///
+/// A later short failure (5xx, transport) must not shorten a
+/// rate-limit/quota bench earned by an earlier attempt: the provider is
+/// still rate-limited either way, and re-trying it five seconds later
+/// walks straight back into the same wall.
+fn merge_pending_cooldown(
+    current: Option<PendingCooldown>,
+    next: Option<PendingCooldown>,
+) -> Option<PendingCooldown> {
+    match (current, next) {
+        (Some(a), Some(b)) => Some(if b.ttl >= a.ttl { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// A provider error that means "this provider cannot serve this
@@ -720,6 +768,39 @@ impl Router {
         attempts: &mut Vec<RouteStep>,
         extra_cooldownable: &[u16],
     ) -> AttemptOutcome {
+        // Deterministic client faults abort on every route: failing
+        // over or cooling a provider down would mislabel the client's
+        // request-shape error as an upstream outage.
+        if is_deterministic_client_fault(err) {
+            return AttemptOutcome::Abort;
+        }
+        if let ProxyError::Http(http_err) = err {
+            // The upstream never answered: DNS failure, refused
+            // connection, TLS error or timeout. There is no HTTP
+            // status, and this is exactly the case the fallback chain
+            // exists for -- before this branch a transport failure
+            // aborted the whole request at the first provider, the
+            // healthy fallbacks were never tried, and the dead
+            // provider was not benched. Record status 0 (no response)
+            // so the attempt log and the failed-providers header still
+            // name it, and cool it down for the same 5 s a 5xx gets.
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: 0,
+                body: crate::util::truncate_for_log(
+                    &http_err.to_string(),
+                    FAILED_BODY_LOG_CAP_BYTES,
+                )
+                .to_string(),
+            });
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl: Duration::from_secs(5),
+                    status: 0,
+                    reason: http_err.to_string(),
+                }),
+            };
+        }
         let extra = matches!(
             err,
             ProxyError::Upstream { status, .. } if extra_cooldownable.contains(status)
@@ -743,8 +824,13 @@ impl Router {
             } else {
                 Duration::from_secs(5)
             };
-            self.cooldown.mark_cooldown(name, ttl, *status, body).await;
-            return AttemptOutcome::Recorded;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl,
+                    status: *status,
+                    reason: body.clone(),
+                }),
+            };
         }
         if is_model_unsupported(err) {
             // The upstream explicitly told us this provider can't serve
@@ -763,12 +849,27 @@ impl Router {
                 status: *status,
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
-            self.cooldown
-                .mark_cooldown(name, Duration::from_secs(60), *status, body)
-                .await;
-            return AttemptOutcome::Recorded;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    ttl: Duration::from_secs(60),
+                    status: *status,
+                    reason: body.clone(),
+                }),
+            };
         }
         AttemptOutcome::Abort
+    }
+
+    /// Write a recorded failure's cooldown into the cache. Called only
+    /// when the request gives up on the provider — never after an
+    /// in-place retry succeeded, so a healthy provider is not benched
+    /// for an error it recovered from.
+    async fn apply_pending_cooldown(&self, name: &str, pending: Option<PendingCooldown>) {
+        if let Some(p) = pending {
+            self.cooldown
+                .mark_cooldown(name, p.ttl, p.status, &p.reason)
+                .await;
+        }
     }
 
     /// Execute a complete request with retries across the chain.
@@ -830,11 +931,14 @@ impl Router {
             }
 
             // Try the primary provider up to max_retries_per_provider times.
-            // Each attempt that returns a cooldownable error marks the
-            // provider on cooldown and falls through to the next iteration;
-            // when the loop exhausts, control returns to the outer chain
-            // loop which moves to the next provider. We do NOT `break` on
-            // the first error — that's the whole point of this counter.
+            // Each attempt that returns a cooldownable error records the
+            // attempt; the bench it earns is applied only once this
+            // request gives up on the provider, so a successful in-place
+            // retry does not leave it cooling down. When the loop
+            // exhausts, control returns to the outer chain loop which
+            // moves to the next provider. We do NOT `break` on the first
+            // error — that's the whole point of this counter.
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..model.max_retries_per_provider {
                 let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
                     Ok(t) => t,
@@ -873,17 +977,26 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
                             // Non-cooldownable error (e.g., bad request
                             // shape) — return immediately: it is the
                             // client's problem, not a routing event.
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // Retries exhausted (or a local throttle ended them): the
+            // provider has earned its bench now.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             // `max_total` only counts real upstream calls (RouteStep::Failed).
             // Local skips (cooldown / model_rewrite miss) have no upstream
@@ -1019,7 +1132,11 @@ impl Router {
                         .record_attempt_error(name, model, &e, &mut attempts)
                         .await
                     {
-                        AttemptOutcome::Recorded => {
+                        AttemptOutcome::Recorded { cooldown } => {
+                            // No in-place retry on the stream path: this
+                            // request is done with the provider, so its
+                            // bench applies right away.
+                            self.apply_pending_cooldown(name, cooldown).await;
                             last_error = Some(e);
                             continue;
                         }
@@ -1159,6 +1276,15 @@ impl Router {
         limiter.acquire(est).await.map(Some)
     }
 
+    /// Ceiling on the output-token reserve in the pre-dispatch estimate.
+    ///
+    /// `max_tokens` / `max_output_tokens` come from the raw client body
+    /// and are unvalidated `u64`s there; `u64::MAX` would make the
+    /// estimate (and the window arithmetic) nonsense. No real model
+    /// generates anywhere near this, and the figure only shapes the
+    /// tpm pacing charge, so clamping it is safe.
+    const MAX_OUTPUT_RESERVE: u64 = 1_000_000;
+
     /// [`Router::chain_token_estimate`] for the Responses route.
     ///
     /// Same shape as the Messages estimate: the request-text heuristic
@@ -1191,7 +1317,8 @@ impl Router {
         let reserve = raw
             .get("max_output_tokens")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(Self::MAX_OUTPUT_RESERVE);
         input.saturating_add(reserve)
     }
 
@@ -1232,7 +1359,8 @@ impl Router {
                 raw.get("max_tokens")
                     .and_then(serde_json::Value::as_u64)
             })
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(Self::MAX_OUTPUT_RESERVE);
         input.saturating_add(reserve)
     }
 
@@ -1479,6 +1607,9 @@ impl Router {
             } else {
                 model.max_retries_per_provider
             };
+            // The bench a failure earns is applied only when this
+            // request gives up on the provider (see `AttemptOutcome`).
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..attempts_allowed {
                 // Client-side pacing gate, at the same position as on
                 // the Messages path: pre-first-byte, re-acquired on
@@ -1567,14 +1698,23 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // This request is done with the provider: apply the bench
+            // its failures earned.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
             if failed_count >= max_total {
@@ -1729,6 +1869,9 @@ impl Router {
             } else {
                 model.max_retries_per_provider
             };
+            // The bench a failure earns is applied only when this
+            // request gives up on the provider (see `AttemptOutcome`).
+            let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..attempts_allowed {
                 let ticket = match self
                     .acquire_chat_rate_ticket(name, req.raw, token_estimate)
@@ -1795,14 +1938,23 @@ impl Router {
                             .record_attempt_error(name, model, &e, &mut attempts)
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
                                 last_error = Some(e);
                             }
-                            AttemptOutcome::Abort => return Err(e),
+                            AttemptOutcome::Abort => {
+                                self.apply_pending_cooldown(name, pending_cooldown.take())
+                                    .await;
+                                return Err(e);
+                            }
                         }
                     }
                 }
             }
+            // This request is done with the provider: apply the bench
+            // its failures earned.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
 
             let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
             if failed_count >= max_total {
@@ -1987,20 +2139,10 @@ impl Router {
                             break;
                         }
                         // Validation failures and other non-cooldownable
-                        // client-side errors abort; 403/451 are recorded
-                        // as cooldowns through the route-local list.
-                        //
-                        // 413/415/422 are deterministic client faults: fail
-                        // immediately. Without this guard, a FastAPI 422
-                        // whose `loc` contains `"model"` matches
-                        // `is_model_unsupported` and is cooled down + failed
-                        // over (plan D9a).
-                        if matches!(
-                            &e,
-                            ProxyError::Upstream { status: 413 | 415 | 422, .. }
-                        ) {
-                            return Err(e);
-                        }
+                        // client-side errors abort (the shared
+                        // `record_attempt_error_with` also guards
+                        // 413/415/422); 403/451 are recorded as
+                        // cooldowns through the route-local list.
                         match self
                             .record_attempt_error_with(
                                 name,
@@ -2011,7 +2153,10 @@ impl Router {
                             )
                             .await
                         {
-                            AttemptOutcome::Recorded => {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                // System One has no inner retry loop, so
+                                // the bench applies immediately.
+                                self.apply_pending_cooldown(name, cooldown).await;
                                 last_error = Some(e);
                             }
                             AttemptOutcome::Abort => return Err(e),
@@ -2151,6 +2296,74 @@ mod tests {
                 });
             }
             Ok(ProviderOutput::Stream(Box::new(stream::empty())))
+        }
+    }
+
+    /// A provider that fails with a caller-chosen error shape, for
+    /// classification tests. `Transport` produces a *real*
+    /// `reqwest::Error` (the type has no public constructor) by
+    /// dialling a port that refuses connections.
+    enum TestError {
+        Transport,
+        ThinkingNotSupported,
+        Upstream { status: u16, body: String },
+    }
+
+    struct ErrorProvider {
+        name: String,
+        err: TestError,
+        call_count: AtomicU32,
+    }
+
+    impl ErrorProvider {
+        async fn make_err(&self) -> ProxyError {
+            match &self.err {
+                TestError::Transport => {
+                    let e = reqwest::Client::new()
+                        .get("http://127.0.0.1:1/")
+                        .send()
+                        .await
+                        .expect_err("port 1 must refuse the connection");
+                    ProxyError::Http(e)
+                }
+                TestError::ThinkingNotSupported => ProxyError::ThinkingNotSupported {
+                    body: serde_json::json!({
+                        "type": "error",
+                        "error": {
+                            "type": "thinking_not_supported",
+                            "message": "Provider 'primary' does not support thinking/reasoning mode for model 'm'",
+                        }
+                    })
+                    .to_string(),
+                },
+                TestError::Upstream { status, body } => ProxyError::Upstream {
+                    status: *status,
+                    body: body.clone(),
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ErrorProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(self.make_err().await)
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(self.make_err().await)
         }
     }
 
@@ -2364,6 +2577,10 @@ mod tests {
                 other => panic!("expected RouteStep::Failed, got {other:?}"),
             }
         }
+        // The two 429s earn a bench, but the provider then served the
+        // request: it must not be cooling down afterwards (the bench is
+        // applied only when the request gives up on the provider).
+        assert!(!router.cooldown().is_cooling_down("primary").await);
         // Touch `.name()` on each mock provider so the trait impl method
         // is not just compiled but actually exercised in this test.
         for (label, expected) in [("primary", "primary"), ("backup", "backup")] {
@@ -3375,6 +3592,212 @@ mod tests {
         assert!(router.cooldown().is_cooling_down("primary").await);
     }
 
+    /// Build a two-provider router: `primary` fails with `err`, `backup`
+    /// always succeeds.
+    fn router_with_failing_primary(err: TestError) -> Router {
+        let base = build_test_router();
+        let mut providers = HashMap::new();
+        providers.insert(
+            "primary".to_string(),
+            Arc::new(ErrorProvider {
+                name: "primary".into(),
+                err,
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        providers.insert(
+            "backup".to_string(),
+            Arc::new(MockProvider {
+                name: "backup".into(),
+                fail_status: 0,
+                fail_count: 0,
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        Router::new(
+            Arc::new(base.config().clone()),
+            providers,
+            CooldownCache::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn transport_failure_falls_back_and_cools_provider() {
+        // A DNS/connect/TLS/timeout failure has no HTTP status and used
+        // to abort the request at the first provider. It must behave
+        // like a 5xx: record the attempt (status 0 = no response), cool
+        // the provider down briefly, and try the fallback.
+        let router = router_with_failing_primary(TestError::Transport);
+        let model = router.find_model("m").unwrap();
+        let (out, attempts, served) = router
+            .complete(model, &dummy_request())
+            .await
+            .unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts.len(), 1);
+        match &attempts[0] {
+            RouteStep::Failed {
+                provider, status, ..
+            } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(*status, 0);
+            }
+            other => panic!("expected RouteStep::Failed, got {other:?}"),
+        }
+        assert!(router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
+    async fn deterministic_422_aborts_without_cooldown_or_fallback() {
+        // A FastAPI-style 422 whose `loc` names "model" is a client
+        // fault: every provider would reject it the same way. It must
+        // surface immediately -- no cooldown, no failed-over attempt.
+        let body = r#"{"detail":[{"loc":["body","model"],"msg":"field required","type":"value_error"}]}"#;
+        let router = router_with_failing_primary(TestError::Upstream {
+            status: 422,
+            body: body.into(),
+        });
+        let model = router.find_model("m").unwrap();
+        let err = match router.complete(model, &dummy_request()).await {
+            Err(e) => e,
+            Ok(_) => panic!("a 422 must surface"),
+        };
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 422);
+        });
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+        assert!(!router.cooldown().is_cooling_down("backup").await);
+    }
+
+    #[tokio::test]
+    async fn deterministic_422_aborts_on_the_stream_path() {
+        let router = router_with_failing_primary(TestError::Upstream {
+            status: 415,
+            body: "unsupported media type".into(),
+        });
+        let model = router.find_model("m").unwrap();
+        let err = match router.stream(model, &dummy_request()).await {
+            Err(e) => e,
+            Ok(_) => panic!("a 415 must surface"),
+        };
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 415);
+        });
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    /// Fails with the given errors in order, then succeeds. Used to
+    /// pin the "later failure must not shorten an earlier bench" rule.
+    struct FailSequenceProvider {
+        name: String,
+        errors: std::sync::Mutex<std::collections::VecDeque<ProxyError>>,
+        call_count: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for FailSequenceProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            match self.errors.lock().unwrap().pop_front() {
+                Some(e) => Err(e),
+                None => Ok(ProviderOutput::Json(serde_json::json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": "m",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))),
+            }
+        }
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("unused in this test".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_short_failure_does_not_shorten_an_earlier_long_bench() {
+        // Attempt 1: 429 (long TTL). Attempt 2: 503 (short TTL). The
+        // provider is still rate-limited, so the 60 s bench must win.
+        let base = build_test_router();
+        let mut providers = HashMap::new();
+        providers.insert(
+            "primary".to_string(),
+            Arc::new(FailSequenceProvider {
+                name: "primary".into(),
+                errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                    ProxyError::Upstream {
+                        status: 429,
+                        body: "slow down".into(),
+                    },
+                    ProxyError::Upstream {
+                        status: 503,
+                        body: "blip".into(),
+                    },
+                ])),
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        providers.insert(
+            "backup".to_string(),
+            Arc::new(MockProvider {
+                name: "backup".into(),
+                fail_status: 0,
+                fail_count: 0,
+                call_count: AtomicU32::new(0),
+            }) as SharedProvider,
+        );
+        let mut cfg = base.config().clone();
+        cfg.models[0].max_retries_per_provider = 2;
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap();
+        let (_out, attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(attempts.len(), 2);
+
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("primary must be cooling down");
+        assert_eq!(*status, 429, "the longer 429 bench must win");
+        assert!(
+            *remaining > Duration::from_secs(30),
+            "expected the 60 s bench, got {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_not_supported_surfaces_without_cooldown() {
+        // The friendly cross-model thinking error is proxy-authored
+        // guidance ("reconfigure the fallback chain"), not an upstream
+        // outage. Routing it as a 400 previously matched
+        // is_model_unsupported, cooled the provider for 60 s and failed
+        // over -- so the client never saw the guidance.
+        let router = router_with_failing_primary(TestError::ThinkingNotSupported);
+        let model = router.find_model("m").unwrap();
+        let err = match router.complete(model, &dummy_request()).await {
+            Err(e) => e,
+            Ok(_) => panic!("the guidance must reach the caller"),
+        };
+        expect_variant!(err, ProxyError::ThinkingNotSupported { .. } => {});
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
     fn router_clone_with(base: &Router) -> Router {
         Router::new(
             Arc::new(base.config().clone()),
@@ -3734,50 +4157,91 @@ mod tests {
 
     #[test]
     fn is_model_unsupported_recognises_common_shapes() {
-        // Cover the body patterns the runtime helper is supposed to catch.
+        // (status, body, expected). The signal is the *pairing* of the
+        // model with a failure phrase, not a bare substring: the old
+        // matcher accepted any 4xx body containing `"model"` or
+        // `not_supported`, which cooled the whole provider down for a
+        // client-side request-shape fault (and for the proxy's own
+        // thinking_not_supported envelope).
         let cases = [
             (
+                400,
                 r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#,
                 true,
             ),
             (
+                400,
                 r#"{"error":{"message":"Model Not Exist","type":"invalid_request_error","code":"model_not_found"}}"#,
                 true,
             ),
+            (404, r#"{"error":{"message":"model not found"}}"#, true),
             (
+                400,
                 r#"{"error":{"message":"The supported API model names are deepseek-v4-pro or deepseek-v4-flash, but you passed claude-sonnet-4.5.","param":null,"code":"invalid_request_error"}}"#,
                 true,
             ),
             // Plain 400 with no model signal must NOT be treated as
             // model-unsupported — that would mask real request errors.
-            (r#"{"error":{"message":"missing field `messages`"}}"#, false),
-            (r#"rate limited"#, false),
-            // Bare "model" without a "not supported" cue is also not
-            // enough — covers "missing field `model`" false positives.
-            (r#"{"error":"invalid value for field `model`"}"#, false),
+            (400, r#"{"error":{"message":"missing field `messages`"}}"#, false),
+            (400, r#"rate limited"#, false),
+            // Bare "model" without a failure cue is also not enough.
+            (400, r#"{"error":"invalid value for field `model`"}"#, false),
+            // FastAPI-style body validation: echoes the request fields,
+            // including "model" in `loc`, but names no model failure.
+            (
+                422,
+                r#"{"detail":[{"loc":["body","model"],"msg":"field required","type":"value_error"}]}"#,
+                false,
+            ),
+            // The proxy's own thinking envelope carries
+            // `thinking_not_supported` and the word "model"; it is
+            // proxy-authored guidance and must surface, not cool down.
+            (
+                400,
+                r#"{"type":"error","error":{"type":"thinking_not_supported","message":"Provider 'x' does not support thinking/reasoning mode for model 'm'"}}"#,
+                false,
+            ),
             // Copilot endpoint rejection (responses-only model sent to
             // the chat endpoint): must be treated as model-unsupported so
             // the router falls back instead of leaking a 400.
             (
+                400,
                 r#"{"error":{"message":"model \"grok-4.5\" is not accessible via the /chat/completions endpoint"}}"#,
                 true,
             ),
             // Generic routing error must NOT match: the pattern is gated
             // on "the /" so this stays a surfaced failure.
             (
+                400,
                 r#"{"error":{"message":"file is not accessible via fallback proxy"}}"#,
                 false,
             ),
+            // The model name sits between "model" and the failure phrase
+            // (OpenAI's own shape; some compat backends omit the
+            // `model_not_*` code).
+            (
+                400,
+                r#"{"error":{"code":"invalid_request_error","message":"The model `gpt-5.1` does not exist or you do not have access to it."}}"#,
+                true,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"The model 'x' is not a valid model ID"}}"#,
+                true,
+            ),
+            // Only 400/404 assert "no such model"; 429 takes the
+            // cooldownable branch instead.
+            (429, r#"{"error":"model_not_supported"}"#, false),
         ];
-        for (body, expected) in cases {
+        for (status, body, expected) in cases {
             let err = ProxyError::Upstream {
-                status: 400,
+                status,
                 body: body.into(),
             };
             assert_eq!(
                 is_model_unsupported(&err),
                 expected,
-                "body={body} expected={expected}"
+                "status={status} body={body} expected={expected}"
             );
         }
     }
@@ -5380,6 +5844,18 @@ mod tests {
         assert_eq!(Router::chat_text_estimate(&with_max_tokens), input + 10);
         assert_eq!(Router::chat_text_estimate(&null_completion), input + 10);
         assert_eq!(Router::chat_text_estimate(&no_reserve), input);
+
+        // An absurd reserve is clamped so the estimate (and the tpm
+        // window arithmetic) never sees u64::MAX.
+        let absurd = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": u64::MAX,
+        });
+        assert_eq!(
+            Router::chat_text_estimate(&absurd),
+            input + Router::MAX_OUTPUT_RESERVE
+        );
     }
 
     #[test]

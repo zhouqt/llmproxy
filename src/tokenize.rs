@@ -133,7 +133,7 @@ fn block_tokens(b: &ContentBlock) -> u64 {
             u64::from(estimate_request_tokens(content))
         }
         // Media / unrecognized blocks: no text tokens we can estimate.
-        ContentBlock::Image { .. } | ContentBlock::ContainerUpload { .. } | ContentBlock::Unknown => 0,
+        ContentBlock::Image { .. } | ContentBlock::ContainerUpload { .. } | ContentBlock::Unknown(_) => 0,
     }
 }
 
@@ -409,7 +409,7 @@ mod tests {
         };
         for b in blocks {
             assert!(
-                !matches!(b, ContentBlock::Unknown),
+                !matches!(b, ContentBlock::Unknown(_)),
                 "block {b:?} fell into the Unknown catch-all"
             );
         }
