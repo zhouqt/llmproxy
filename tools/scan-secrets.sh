@@ -3,7 +3,8 @@
 #
 # Checks two surfaces:
 #   1. Working tree — every tracked text file (excluding .git, target,
-#      .claude session data, build artifacts, and this script itself).
+#      .claude / .agent session data, build artifacts, and this script
+#      itself).
 #   2. Git history — every commit's diff, so a secret that was added
 #      and later removed is still caught.
 #
@@ -30,6 +31,11 @@ EXCLUDE_DIRS=(
   '.git'
   'target'
   '.claude'
+  # OMP session transcripts: per-machine agent state, gitignored like
+  # .claude, and it quotes scan output (and every fake test key) into
+  # its own JSONL records -- scanning it turns one real finding into a
+  # dozen duplicated ones.
+  '.agent'
   'coverage'
 )
 EXCLUDE_FILES=(

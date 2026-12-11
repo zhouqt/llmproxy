@@ -208,6 +208,16 @@ impl Provider for OpenaiResponsesProvider {
             });
         }
 
+        // A 200 carrying an error envelope is an upstream failure, not a
+        // Response. Without this check the typed parse fails and the
+        // envelope becomes a 500 (`ProxyError::Json`) instead of an
+        // upstream error the chain can fall back from.
+        if serde_json::from_str::<serde_json::Value>(&body)
+            .is_ok_and(|v| crate::openai::looks_like_error_envelope(&v))
+        {
+            return Err(ProxyError::Upstream { status: 400, body });
+        }
+
         let parsed: ResponsesResponse = serde_json::from_str(&body)?;
         let msg_id = make_message_id();
         let anthropic_resp = responses_to_anthropic_response(&parsed, &req.model, &msg_id)?;
@@ -245,6 +255,10 @@ impl Provider for OpenaiResponsesProvider {
             });
         }
 
+        // A 200 `application/json` body is not a stream; forwarding it
+        // as SSE would hand the client a zero-byte/malformed stream
+        // while the router records a success and never falls back.
+        let resp = crate::providers::reject_json_stream(resp).await?;
         let byte_stream = resp.bytes_stream();
         let sse = ResponsesSseToAnthropic::new(byte_stream, &req.model)
             .with_expose_upstream_details(self.expose_upstream_details);
@@ -709,6 +723,73 @@ mod tests {
             error,
             ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_200_json_error_envelope() {
+        // The Responses endpoint can answer stream:true with 200 plus
+        // application/json; forwarding it as SSE would hand the client a
+        // zero-byte stream and the chain would never fall back.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(json!({"error": {"message": "model not found"}})),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenaiResponsesProvider::new(
+            "test".to_string(),
+            server.uri(),
+            secret_string("key"),
+            HashMap::new(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let error = provider
+            .stream(&request(true), &HashMap::new())
+            .await
+            .err()
+            .expect("a JSON 200 must not become an SSE stream");
+        expect_variant!(error, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
+    }
+
+    #[tokio::test]
+    async fn complete_rejects_a_200_error_envelope() {
+        // Before this check the envelope failed the typed Response parse
+        // and surfaced as a 500 (`ProxyError::Json`), which the router
+        // treats as a proxy bug instead of falling back.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"error": {"message": "model not found"}})),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenaiResponsesProvider::new(
+            "test".to_string(),
+            server.uri(),
+            secret_string("key"),
+            HashMap::new(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let error = provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .err()
+            .expect("an error envelope is not a Response");
+        expect_variant!(error, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 400);
+        });
     }
 
     #[tokio::test]

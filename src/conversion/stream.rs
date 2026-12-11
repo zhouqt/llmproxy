@@ -38,6 +38,11 @@ pub struct StreamTranslator {
     finalized: bool,
     final_stop_reason: Option<String>,
     final_usage: Option<ChatUsage>,
+    /// Whether any tool call was emitted. A backend that reports
+    /// `finish_reason: "stop"` (or nothing) while streaming tool calls
+    /// must still finish with `stop_reason: "tool_use"`: Claude Code
+    /// drops a `tool_use` block when the turn ends with `end_turn`.
+    saw_tool_call: bool,
 }
 
 impl StreamTranslator {
@@ -54,6 +59,7 @@ impl StreamTranslator {
             finalized: false,
             final_stop_reason: None,
             final_usage: None,
+            saw_tool_call: false,
         }
     }
 
@@ -112,6 +118,9 @@ impl StreamTranslator {
                 }
             }
             if let Some(tool_calls) = &choice.delta.tool_calls {
+                if !tool_calls.is_empty() {
+                    self.saw_tool_call = true;
+                }
                 for tc in tool_calls {
                     out.extend(self.push_tool_delta(tc.index as u32, tc));
                 }
@@ -150,11 +159,22 @@ impl StreamTranslator {
         }
         out.extend(self.close_open_blocks());
 
-        let stop_reason = self
+        // Tool calls win over a *completed* turn's reason (same rule as
+        // the non-streaming converter and the Responses translator's T1
+        // fix): a `tool_use` block with stop_reason `end_turn` is
+        // ignored by Claude Code. A truncated (`max_tokens`) or filtered
+        // (`refusal`) turn keeps its reason -- the tool call is partial
+        // and must not be executed.
+        let reported = self
             .final_stop_reason
             .as_deref()
-            .and_then(|r| map_stop_reason(r).ok().flatten())
-            .unwrap_or_else(|| "end_turn".to_string());
+            .and_then(|r| map_stop_reason(r).ok().flatten());
+        let keep_reported = matches!(reported.as_deref(), Some("max_tokens") | Some("refusal"));
+        let stop_reason = if self.saw_tool_call && !keep_reported {
+            "tool_use".to_string()
+        } else {
+            reported.unwrap_or_else(|| "end_turn".to_string())
+        };
 
         let usage = self.final_usage.as_ref().map(|u| {
             // PR-11: build_usage consolidates cached + reasoning
@@ -437,6 +457,76 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn tool_delta_forces_tool_use_over_a_stop_finish_reason() {
+        // A backend that streams tool calls but reports
+        // finish_reason "stop" must still finish with stop_reason
+        // "tool_use"; Claude Code drops the call under end_turn.
+        let chunk_tool: ChatChunk = serde_json::from_value(serde_json::json!({
+            "id": "c",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "t1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{}"}
+                }]},
+                "finish_reason": null
+            }]
+        }))
+        .unwrap();
+        let mut t = StreamTranslator::new("msg_1", "m");
+        let mut events = t.push_chunk(&chunk_tool);
+        events.extend(t.push_chunk(&chunk_final("stop")));
+        events.extend(t.finalize());
+
+        let delta = events.iter().find_map(|e| match e {
+            StreamEvent::MessageDelta { delta, .. } => Some(delta),
+            _ => None,
+        });
+        assert_eq!(delta.and_then(|d| d.stop_reason.as_deref()), Some("tool_use"));
+    }
+
+    #[test]
+    fn truncated_stream_keeps_max_tokens_over_tool_calls() {
+        // finish_reason "length" with tool deltas: the call is partial,
+        // so the client must see max_tokens, not tool_use.
+        let chunk_tool: ChatChunk = serde_json::from_value(serde_json::json!({
+            "id": "c",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "t1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{\"a\":"}
+                }]},
+                "finish_reason": null
+            }]
+        }))
+        .unwrap();
+        let mut t = StreamTranslator::new("msg_1", "m");
+        let mut events = t.push_chunk(&chunk_tool);
+        events.extend(t.push_chunk(&chunk_final("length")));
+        events.extend(t.finalize());
+
+        let delta = events.iter().find_map(|e| match e {
+            StreamEvent::MessageDelta { delta, .. } => Some(delta),
+            _ => None,
+        });
+        assert_eq!(
+            delta.and_then(|d| d.stop_reason.as_deref()),
+            Some("max_tokens")
+        );
     }
 
     #[test]

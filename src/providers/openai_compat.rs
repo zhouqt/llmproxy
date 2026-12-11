@@ -569,6 +569,13 @@ impl Provider for OpenAiCompatProvider {
 
             let status = resp.status();
             if status.is_success() {
+                // A 200 `application/json` body is not a stream: some
+                // backends report an unknown model or a quota problem
+                // that way. Laundering it through the SSE translator
+                // would fabricate an empty successful response; make it
+                // an upstream error so the chain falls back, exactly as
+                // the non-streaming twin does for a 200 error envelope.
+                let resp = crate::providers::reject_json_stream(resp).await?;
                 let byte_stream = resp.bytes_stream();
                 let sse = OpenAiSseToAnthropic::new(byte_stream, &req.model)
                     .with_expose_upstream_details(self.expose_upstream_details);
@@ -992,16 +999,18 @@ where
                     continue;
                 }
             };
-            if looks_like_error_envelope(&parsed) {
-                let message = parsed
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream error");
+            // `chat_stream_error` recognises every in-stream error
+            // shape: a nested object, a bare string (`{"error":"..."}`),
+            // a top-level `{"type":"error",...}` and vLLM's
+            // `{"object":"error",...}`. The old `looks_like_error_envelope`
+            // check required an object-valued `error`, so the other
+            // shapes fell through to the ChatChunk parse (every field
+            // defaults) and finished as a successful empty response.
+            if let Some((message, _code)) = chat_stream_error(&parsed) {
                 // `expose_upstream_details=false` keeps upstream text from the client
                 // (this frame is Ok(bytes), invisible to the server-level handling).
                 let message = if self.expose_upstream_details {
-                    message.to_string()
+                    message
                 } else {
                     crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
                 };
@@ -1130,6 +1139,13 @@ fn chat_stream_error(v: &Value) -> Option<(String, Option<String>)> {
             .and_then(|e| text(e, "code"))
             .or_else(|| text(v, "code"));
         return Some((message, code));
+    }
+    // vLLM-style error frame: `{"object":"error","message":…}`.
+    if v.get("object").and_then(Value::as_str) == Some("error") {
+        return Some((
+            text(v, "message").unwrap_or_else(|| "upstream error".to_string()),
+            text(v, "code"),
+        ));
     }
     match v.get("error") {
         Some(Value::Object(err)) => Some((
@@ -1738,6 +1754,77 @@ mod tests {
             error,
             ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_a_200_json_error_envelope() {
+        // A backend that answers stream:true with 200 + application/json
+        // must surface as an upstream error, not be translated into an
+        // empty successful stream.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(json!({
+                        "error": {"message": "model not found", "type": "invalid_request_error"}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatProvider::new(
+            "test".to_string(),
+            server.uri(),
+            secret_string("key"),
+            HashMap::new(),
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let error = provider
+            .stream(&request(true), &HashMap::new())
+            .await
+            .err()
+            .expect("a JSON 200 must not become an SSE stream");
+        expect_variant!(error, ProxyError::Upstream { status, body } => {
+            assert_eq!(status, 400);
+            assert!(body.contains("model not found"));
+        });
+    }
+
+    #[tokio::test]
+    async fn adapter_treats_every_in_stream_error_shape_as_terminal() {
+        // A nested object, a bare string, a top-level type:"error" and
+        // vLLM's object:"error" are all failures. The old object-only
+        // check let the others fall through to ChatChunk (every field
+        // defaults) and finish as a successful empty response.
+        for payload in [
+            r#"{"error":{"message":"boom","type":"invalid_request_error"}}"#,
+            r#"{"error":"quota exceeded"}"#,
+            r#"{"type":"error","error":{"message":"boom"}}"#,
+            r#"{"object":"error","message":"boom","code":503}"#,
+        ] {
+            let chunks: Vec<reqwest::Result<Bytes>> = vec![
+                Ok(Bytes::from(format!("data: {payload}\n\n"))),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ];
+            let mut adapter = OpenAiSseToAnthropic::new(stream::iter(chunks), "model");
+            let mut encoded = String::new();
+            while let Some(item) = adapter.next().await {
+                encoded.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
+            }
+            assert!(
+                encoded.contains("event: error"),
+                "payload {payload} produced {encoded}"
+            );
+            assert!(
+                !encoded.contains("event: message_stop"),
+                "payload {payload} must not finish as a success: {encoded}"
+            );
+        }
     }
 
     #[tokio::test]

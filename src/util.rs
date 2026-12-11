@@ -472,3 +472,15 @@ mod truncate_for_log_tests {
         assert_eq!(truncate_for_log("anything", 0), "");
     }
 }
+
+/// Upper bound on a client-supplied model name, in bytes.
+///
+/// The model string is client-controlled and is copied into the usage
+/// ring (100 000 rows by default) and every request log line. The body
+/// limit alone would let one request park a 32 MiB name in each row.
+pub const MAX_MODEL_NAME_LEN: usize = 256;
+
+/// Whether a model name is within [`MAX_MODEL_NAME_LEN`].
+pub fn model_name_in_bounds(model: &str) -> bool {
+    model.len() <= MAX_MODEL_NAME_LEN
+}
