@@ -2,6 +2,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+// Anonymous import: the `Error` name is taken by `thiserror::Error`, but
+// the trait is needed for `reqwest::Error::source()` in
+// `transport_failure_message`.
+use std::error::Error as _;
 use thiserror::Error;
 
 use crate::conversion::util::SchemaError;
@@ -214,7 +218,18 @@ pub enum ProxyError {
     #[error("internal error: {0}")]
     Internal(String),
 
-    #[error(transparent)]
+    /// A transport failure: the upstream never answered (DNS, refused
+    /// connection, TLS, timeout). The `Display` walks reqwest's source
+    /// chain down to the real fault (`upstream transport failure to
+    /// api.example.com: Connection refused (os error 111)`) instead of
+    /// reqwest's own reason-free "error sending request for url (…)" —
+    /// see [`transport_failure_message`]. The endpoint host IS part of
+    /// the message (the operator reads the domain from the log and the
+    /// client's error), but the path, query and userinfo are not; the
+    /// log path redacts URLs down to `scheme://host` for the same
+    /// reason. `without_upstream_details()` genericises the variant as
+    /// before.
+    #[error("{}", transport_failure_message(.0))]
     Http(#[from] reqwest::Error),
 
     #[error(transparent)]
@@ -234,6 +249,39 @@ pub enum ProxyError {
     /// is purely client-side / proxy-side text (local file-path errors, ...).
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+/// reqwest's `Display` for a failed send prints only "error sending
+/// request for url (…)" — the actual fault (DNS failure, refused
+/// connection, TLS, timeout) lives in the error's `source()` chain,
+/// which `Display` never shows. Walk to the innermost source so the
+/// cooldown warn, the attempt log and the client's 502 name the fault
+/// instead of a reason-free sentence, and name the endpoint host so the
+/// line says WHERE the request died. The path, the query string and any
+/// userinfo are deliberately left out — `summarize_for_log` applies the
+/// same rule to URLs that do appear in logged bodies.
+pub(crate) fn transport_failure_message(e: &reqwest::Error) -> String {
+    let mut cause = e.to_string();
+    let mut source = e.source();
+    while let Some(err) = source {
+        cause = err.to_string();
+        source = err.source();
+    }
+    match e.url().and_then(url_host_hint) {
+        Some(host) => format!("upstream transport failure to {host}: {cause}"),
+        None => format!("upstream transport failure: {cause}"),
+    }
+}
+
+/// `host[:port]` for a URL, with the port only when it is explicit (a
+/// default `:443` adds noise, not information). `None` for URLs without
+/// a host, which callers render host-less.
+fn url_host_hint(u: &reqwest::Url) -> Option<String> {
+    let host = u.host_str()?;
+    Some(match u.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
 }
 
 impl ProxyError {
@@ -323,8 +371,8 @@ impl ProxyError {
     /// failing backends) disappears with it.
     ///
     /// `UpstreamText` is the marker for "this really does carry upstream text"
-    /// (see its definition); `Http` (whose Display holds the upstream URL) and
-    /// `Internal` (which may hold upstream response parsing details) are
+    /// (see its definition); `Http` (whose Display names the transport fault)
+    /// and `Internal` (which may hold upstream response parsing details) are
     /// genericised too. A client-side `Other` (e.g. "copilot bootstrap already
     /// in progress") stays as it is: it is about the client/proxy, not the upstream.
     pub fn without_upstream_details(self) -> Self {
@@ -358,7 +406,8 @@ impl ProxyError {
             ProxyError::UpstreamText { .. } => ProxyError::UpstreamText {
                 message: Self::GENERIC_UPSTREAM_MESSAGE.to_string(),
             },
-            // A reqwest error's Display holds the upstream URL.
+            // Carries transport detail (the walked root cause); the
+            // generic wording replaces it wholesale.
             ProxyError::Http(_) => ProxyError::UpstreamText {
                 message: Self::GENERIC_UPSTREAM_MESSAGE.to_string(),
             },
@@ -1015,8 +1064,9 @@ mod tests {
     }
 
     /// A2: an error carrying upstream text (`UpstreamText`) becomes the generic
-    /// wording when the switch is off; `Http` (Display holds the upstream URL)
-    /// and `Internal` are genericised as well; a client-side `Other` stays readable.
+    /// wording when the switch is off; `Http` (Display names the transport
+    /// fault) and `Internal` are genericised as well; a client-side `Other`
+    /// stays readable.
     #[test]
     fn client_message_hides_upstream_carrying_variants() {
         let text = ProxyError::UpstreamText {
@@ -1078,6 +1128,64 @@ mod tests {
             .without_upstream_details()
             .to_string()
             .contains("bootstrap already in progress"));
+    }
+
+    /// The transport cause is walked out of reqwest's source chain: a
+    /// refused connection renders with the real io fault and the endpoint
+    /// host, while reqwest's reason-free sentence and the URL's path do
+    /// not survive.
+    #[tokio::test]
+    async fn http_display_names_the_transport_cause() {
+        let http_err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/models")
+            .timeout(std::time::Duration::from_millis(50))
+            .send()
+            .await
+            .expect_err("connecting to a closed port must fail");
+        let rendered = ProxyError::Http(http_err).to_string();
+        assert!(
+            rendered.starts_with("upstream transport failure"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Connection refused"), "{rendered}");
+        assert!(
+            rendered.contains("127.0.0.1:1"),
+            "endpoint host in the message: {rendered}"
+        );
+        assert!(!rendered.contains("/models"), "no path: {rendered}");
+        assert!(
+            !rendered.contains("error sending request"),
+            "no reason-free reqwest sentence: {rendered}"
+        );
+    }
+
+    /// A connect timeout — the shape the SOCKS-proxy outage produces —
+    /// renders with the timed-out root cause and the endpoint host
+    /// instead of an empty reason.
+    #[tokio::test]
+    async fn http_display_names_the_timeout_cause() {
+        // 192.0.2.1 is TEST-NET-1 (RFC 5737): never routed, so the
+        // connect phase hangs until the timeout fires.
+        let http_err = reqwest::Client::new()
+            .get("http://192.0.2.1:9/models")
+            .timeout(std::time::Duration::from_millis(200))
+            .send()
+            .await
+            .expect_err("TEST-NET-1 must be unreachable");
+        let rendered = ProxyError::Http(http_err).to_string();
+        assert!(
+            rendered.contains("upstream transport failure"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("timed out") || rendered.contains("timeout"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("192.0.2.1:9"),
+            "endpoint host in the message: {rendered}"
+        );
+        assert!(!rendered.contains("/models"), "no path: {rendered}");
     }
 
     /// Non-`AllProvidersFailed` errors must not produce the failed-providers
