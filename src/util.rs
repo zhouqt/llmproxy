@@ -119,8 +119,14 @@ pub fn redact_secrets(input: &str) -> String {
 ///
 /// The SSE and error-body debug logs used to dump the full payload, which
 /// for a Copilot 502 HTML error page meant dumping a full HTML document
-/// with stylesheets, image refs, and links. Strip tags, URLs, image refs,
+/// with stylesheets, image refs, and links. Strip tags, image refs,
 /// scripts, and styles, then take the first ~200 chars of substantive text.
+///
+/// A scheme-carrying URL keeps its authority — `https://host[:port]` — so a
+/// bare URL in an error body still names its domain in the log; its path,
+/// query string and `user:pass@` userinfo are dropped (a query can carry a
+/// credential parameter). URLs inside `src=` / `href=` / `url(...)` (HTML
+/// attribute noise) are still stripped whole.
 ///
 /// Credential-shaped substrings (`sk-…`, `ghp_…`, `Bearer …`, … — see
 /// [`redact_secrets`]) are replaced **before** the whitespace collapse and
@@ -154,14 +160,32 @@ pub fn summarize_for_log(input: &str, empty_placeholder: &str) -> String {
         };
         s.replace_range(start..start + end_rel + 3, " ");
     }
-    // Strip URLs (http/https/ftp), image refs, and CSS url(...) calls.
+    // Strip image refs and CSS url(...) calls; scheme-carrying URLs keep
+    // their authority (`https://host`) and lose path, query and userinfo —
+    // a bare URL in an error body still names its domain in the log, while
+    // everything after the authority (which can carry credentials) goes.
     let url_chars = |c: char| {
         c.is_ascii_alphanumeric()
             || matches!(
                 c,
-                ':' | '/' | '.' | '-' | '_' | '?' | '&' | '=' | '%' | '#' | '+' | '~'
+                ':' | '/' | '.' | '-' | '_' | '?' | '&' | '=' | '%' | '#' | '+' | '~' | '@'
             )
     };
+    // From a consumed scheme run (`https://host[:port][/path?query#frag]`),
+    // keep `scheme://host[:port]` — the authority minus any `user:pass@`
+    // prefix. `None` (which keeps the whole-run strip behaviour) when the
+    // run has no authority, e.g. a bare `https://` followed by whitespace.
+    fn url_authority_hint(run: &str) -> Option<String> {
+        let scheme_end = run.find("://")? + "://".len();
+        let authority = &run[scheme_end..];
+        let authority_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+        let host = authority[..authority_end].rsplit('@').next()?;
+        if host.is_empty() {
+            None
+        } else {
+            Some(format!("{}{}", &run[..scheme_end], host))
+        }
+    }
     let strip_token = |s: &mut String, token: &str| {
         let mut idx = 0;
         while let Some(rel) = s[idx..].find(token) {
@@ -171,7 +195,17 @@ pub fn summarize_for_log(input: &str, empty_placeholder: &str) -> String {
             while end < s.len() && url_chars(s.as_bytes()[end] as char) {
                 end += 1;
             }
-            s.replace_range(start..end, " ");
+            let replacement = if token.ends_with("://") {
+                url_authority_hint(&s[start..end])
+            } else {
+                None
+            };
+            match replacement {
+                // The kept authority contains no `://` (a host cannot hold
+                // one), so rescanning from `start + 1` cannot re-match it.
+                Some(kept) => s.replace_range(start..end, &kept),
+                None => s.replace_range(start..end, " "),
+            }
             idx = start + 1;
         }
     };
@@ -285,6 +319,40 @@ mod tests {
         // Multibyte characters are preserved.
         let mb = "模型限流 请稍后重试";
         assert_eq!(summarize_for_log(mb, "<empty payload>"), mb);
+    }
+
+    #[test]
+    fn summarize_for_log_keeps_url_authority_and_strips_the_rest() {
+        // A bare URL keeps scheme://host so the log still names the
+        // endpoint; path and query (the credential-carrying part) go.
+        let out = summarize_for_log(
+            "send to https://api.example.com/v1/messages?key=SECRET-VALUE failed",
+            "<empty body>",
+        );
+        assert!(out.contains("https://api.example.com"), "{out}");
+        assert!(!out.contains("/v1/messages"), "{out}");
+        assert!(!out.contains("SECRET-VALUE"), "{out}");
+
+        // Userinfo (user:pass@) is dropped together with the path;
+        // an explicit port is kept.
+        let out = summarize_for_log(
+            "refused https://user:pass@internal.example.com:8443/x",
+            "<empty body>",
+        );
+        assert!(out.contains("https://internal.example.com:8443"), "{out}");
+        assert!(!out.contains("user:pass"), "{out}");
+
+        // A scheme run with no authority is still stripped whole.
+        let out = summarize_for_log("broken https:// link", "<empty body>");
+        assert!(!out.contains("https"), "{out}");
+
+        // HTML attribute URLs are still stripped whole — the kept
+        // authority must not resurrect src=/href=/url( noise.
+        let out = summarize_for_log(
+            r#"<a href="https://example.test/page">x</a>"#,
+            "<empty body>",
+        );
+        assert!(!out.contains("example.test"), "{out}");
     }
 
     // ---- redact_secrets (audit L6) ----
