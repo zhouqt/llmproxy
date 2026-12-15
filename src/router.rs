@@ -1112,6 +1112,243 @@ impl Router {
         })
     }
 
+    /// Dispatch one auto-mode classifier stage across the model's chain.
+    ///
+    /// The review layer (`crate::auto_mode`) builds the request (the
+    /// client's own two-stage classifier template); this method only
+    /// decides **who serves it**. It walks `model_cfg.chain()` — the
+    /// parent model's chain, so the classifier rides the same operator
+    /// configured fallback order — with three deliberate differences
+    /// from the client-facing walk:
+    ///
+    /// - A provider without `auto_mode_model` never classifies; the
+    ///   entry is skipped locally (no cooldown, no retry budget).
+    /// - The classifier id is exempt from `can_serve_model`: a
+    ///   provider's non-empty `model_rewrite` table is the allow-list
+    ///   for *client-facing* names, and the classifier id is the
+    ///   provider's own upstream catalog name, not a client alias.
+    /// - The outbound id is pinned through the runtime rewrite map
+    ///   (`{id: id}`), which wins every provider's own table in
+    ///   `merged_rewrite` — a provider's `model_rewrite` must never
+    ///   redirect a classifier call to a client-facing alias.
+    ///
+    /// A provider cooling down for the parent request is skipped as
+    /// well: same account, same budget. Cooldowns earned here are keyed
+    /// by provider name and therefore also bench the parent traffic —
+    /// deliberate: an upstream that rejects its own configured
+    /// classifier id is misconfigured and should not be hammered, but
+    /// the WARN below tells the operator exactly what to fix.
+    ///
+    /// `deadline` is the review's total budget. A dispatch whose wait
+    /// or execution would cross it is dropped and the walk ends
+    /// immediately (`None`): the caller answers `unavailable` for
+    /// everything still pending, which is the fail-closed direction.
+    ///
+    /// `Err`-shaped provider outcomes never surface to the client —
+    /// this call has no client-facing error path. Every failure either
+    /// advances the chain or ends the walk with `None`.
+    pub(crate) async fn auto_mode_classify(
+        &self,
+        model_cfg: &ModelConfig,
+        template: &MessagesRequest,
+        deadline: std::time::Instant,
+    ) -> Option<crate::auto_mode::ClassifiedCall> {
+        let chain: Vec<String> = model_cfg.chain().map(String::from).collect();
+        let token_estimate = self.chain_token_estimate(&chain, template);
+        let max_total = (model_cfg.max_retries_total as usize) * chain.len().max(1);
+        // Attempt log for `record_attempt_error`'s bookkeeping. The
+        // steps never reach a client response on this path; they only
+        // feed the WARN below.
+        let mut attempts: Vec<RouteStep> = Vec::new();
+        let mut tried: Vec<String> = Vec::new();
+
+        'outer: for name in &chain {
+            // Same dedupe as the client-facing walks: a provider
+            // listed twice must not be dispatched (and billed a rate
+            // ticket) twice in one review.
+            if tried.contains(name) {
+                continue;
+            }
+            tried.push(name.clone());
+            if self.cooldown.is_cooling_down(name).await {
+                tracing::debug!(
+                    provider = name.as_str(),
+                    "auto mode classifier: provider cooling down; skipping"
+                );
+                continue;
+            }
+            let Some(provider) = self.providers.get(name).cloned() else {
+                continue;
+            };
+            let Some(classifier_model) = self
+                .cfg
+                .find_provider(name)
+                .and_then(|p| p.auto_mode_model())
+                .map(String::from)
+            else {
+                tracing::debug!(
+                    provider = name.as_str(),
+                    "auto mode classifier: provider has no auto_mode_model; skipping"
+                );
+                continue;
+            };
+            // Pin the outbound id: the runtime map wins every provider's
+            // own table in `merged_rewrite` (table.extend(runtime)).
+            let rewrite = HashMap::from([(classifier_model.clone(), classifier_model.clone())]);
+            let mut outbound = template.clone();
+            outbound.model = classifier_model.clone();
+
+            let mut pending_cooldown: Option<PendingCooldown> = None;
+            let mut deadline_expired = false;
+            for _ in 0..model_cfg.max_retries_per_provider {
+                if std::time::Instant::now() >= deadline {
+                    deadline_expired = true;
+                    break;
+                }
+                // The rate-limit wait is part of the review's budget: a
+                // semaphore queue can outlast `timeout_ms` many times
+                // over (`max_wait_ms` ceiling is 600 s), and a parked
+                // stream must not hang past its deadline.
+                let acquired = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.acquire_rate_ticket(name, &outbound, token_estimate),
+                )
+                .await;
+                let ticket = match acquired {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(_)) => {
+                        // Local pacing exhaustion: a transient skip,
+                        // never a cooldown (same policy as the
+                        // client-facing routes).
+                        tracing::debug!(
+                            provider = name.as_str(),
+                            "auto mode classifier: provider locally throttled; skipping"
+                        );
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            provider = name.as_str(),
+                            "auto mode classifier: review budget expired while waiting for the rate limiter"
+                        );
+                        deadline_expired = true;
+                        break;
+                    }
+                };
+                let started_at = crate::timestamp::Timestamp::now();
+                let wall = std::time::Instant::now();
+                let dispatch = provider.complete(&outbound, &rewrite);
+                let outcome = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    dispatch,
+                )
+                .await;
+                let elapsed_ms = wall.elapsed().as_millis() as u64;
+                match outcome {
+                    // The review's whole budget expired mid-call: stop
+                    // classifying everything (fail closed).
+                    Err(_elapsed) => {
+                        deadline_expired = true;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        match self
+                            .record_attempt_error(name, model_cfg, &e, &mut attempts)
+                            .await
+                        {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                pending_cooldown =
+                                    merge_pending_cooldown(pending_cooldown, cooldown);
+                                // Retry in place (the inner loop's next
+                                // iteration), bounded by the deadline.
+                                // The total-retry budget is derived from
+                                // the attempt log below, so Advance
+                                // failures count too.
+                            }
+                            // Advance and Abort both move to the next
+                            // chain entry here. Abort normally means "the
+                            // client's request shape is wrong", but on
+                            // this path the request is our own template:
+                            // a backend that 4xxs it may simply not
+                            // accept the template, so trying the next
+                            // provider is the fail-closed-safe move.
+                            AttemptOutcome::Advance | AttemptOutcome::Abort => break,
+                        }
+                    }
+                    Ok(Ok(ProviderOutput::Json(value))) => {
+                        let usage = crate::auto_mode::stream_usage_from_value(&value);
+                        if let Some(t) = ticket {
+                            t.settle(crate::usage::UsageRecord::compute_total_tokens(
+                                usage.as_ref(),
+                            ));
+                        }
+                        let Some(text) = crate::auto_mode::completion_text(&value) else {
+                            // A 200 without extractable text: unusable
+                            // as a verdict source; treat like an error
+                            // and advance (no cooldown — the provider
+                            // answered).
+                            tracing::warn!(
+                                provider = name.as_str(),
+                                classifier_model = %classifier_model,
+                                elapsed_ms = elapsed_ms,
+                                "auto mode classifier: upstream returned no text content; trying the next provider"
+                            );
+                            break;
+                        };
+                        if attempts.iter().any(|s| s.is_upstream_failure()) {
+                            // The steps carry upstream bodies: log them
+                            // so the operator sees what the earlier
+                            // entries failed with (server log only).
+                            for step in &attempts {
+                                tracing::debug!(step = %step.render(), "auto mode classifier: earlier chain attempt");
+                            }
+                        }
+                        return Some(crate::auto_mode::ClassifiedCall {
+                            provider: name.clone(),
+                            model: classifier_model,
+                            text,
+                            usage,
+                            started_at,
+                            elapsed_ms,
+                        });
+                    }
+                    Ok(Ok(ProviderOutput::Stream(_))) => {
+                        // Contract violation: the classifier always
+                        // requests a complete response (stream: false).
+                        // No cooldown — treat like an advance.
+                        tracing::warn!(
+                            provider = name.as_str(),
+                            "auto mode classifier: provider returned a stream for a non-streaming call; skipping"
+                        );
+                        break;
+                    }
+                }
+            }
+            // Retries exhausted, skipped, or the deadline expired:
+            // write this provider's bench, then stop the walk if the
+            // budget is gone.
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
+            if deadline_expired {
+                break 'outer;
+            }
+            // Count every upstream failure the log recorded (Recorded
+            // *and* Advance alike), matching the client-facing walks:
+            // an Advance-only chain must still stop at the total cap.
+            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
+            if failed_count >= max_total {
+                break;
+            }
+        }
+
+        tracing::warn!(
+            model = %model_cfg.name,
+            attempts = attempts.iter().filter(|s| s.is_upstream_failure()).count(),
+            "auto mode classifier: no eligible provider produced a verdict; all pending actions will be unavailable"
+        );
+        None
+    }
+
     /// Execute a streaming request. Returns the first provider's stream; if
     /// the request fails before streaming starts, falls back. Once bytes
     /// start flowing, the caller sees the entire stream.
@@ -2508,6 +2745,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -2522,6 +2760,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -2606,6 +2845,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -2620,6 +2860,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -2942,6 +3183,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -2961,6 +3203,7 @@ mod tests {
                     }),
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3046,6 +3289,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3060,6 +3304,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3145,6 +3390,7 @@ mod tests {
             proxy: Default::default(),
             user_agent: crate::config::default_user_agent(),
             providers: vec![ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".into(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -3365,6 +3611,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3379,6 +3626,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3427,6 +3675,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_mode_classify_skips_provider_already_tried() {
+        // The chain lists "p" twice: the classifier walk must not
+        // dispatch it a second time (same dedupe as the client walks),
+        // even though the total budget still has room.
+        let p = Arc::new(MockProvider {
+            name: "p".into(),
+            fail_status: 400,
+            fail_count: u32::MAX,
+            call_count: AtomicU32::new(0),
+        });
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![ProviderConfig::OpenaiCompat {
+                auto_mode_model: Some("judge".into()),
+                name: "p".into(),
+                api_key: secret_string("k"),
+                api_base: "http://x".into(),
+                model_rewrite: Default::default(),
+                use_proxy: false,
+                provider_routing: None,
+                reasoning_echo: false,
+
+                user_agent: None,
+                referer: None,
+                headers: std::collections::BTreeMap::new(),
+                rate_limit: None,
+            }],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "p".into(),
+                fallback_chain: vec!["p".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 5,
+            }],
+            ..Config::default()
+        };
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap();
+
+        let result = router
+            .auto_mode_classify(
+                model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// Always fails with the OpenRouter provider-error variant: the
+    /// router records a Failed step and advances (no cooldown).
+    struct OpenRouterProviderErrorProvider {
+        name: String,
+        call_count: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl Provider for OpenRouterProviderErrorProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::OpenRouterProviderError {
+                status: 400,
+                body: "Provider returned error".into(),
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::OpenRouterProviderError {
+                status: 400,
+                body: "Provider returned error".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_total_budget_counts_advance_failures() {
+        // max_total = max_retries_total (1) * chain len (3) = 3. The
+        // OpenRouter provider-error from "adv" records a Failed step
+        // and advances; the total budget derives from the attempt log,
+        // so 1 (advance) + 2 (recorded 500s from "rec") exhausts it
+        // before "third" is dispatched. A plain 400 Abort records no
+        // step and is not what this exercises.
+        let adv = Arc::new(OpenRouterProviderErrorProvider {
+            name: "adv".into(),
+            call_count: Arc::new(AtomicU32::new(0)),
+        });
+        let rec = Arc::new(MockProvider {
+            name: "rec".into(),
+            fail_status: 500,
+            fail_count: u32::MAX,
+            call_count: AtomicU32::new(0),
+        });
+        let third = Arc::new(MockProvider {
+            name: "third".into(),
+            fail_status: 500,
+            fail_count: 0,
+            call_count: AtomicU32::new(0),
+        });
+        let mut providers = HashMap::new();
+        providers.insert("adv".to_string(), adv.clone() as SharedProvider);
+        providers.insert("rec".to_string(), rec.clone() as SharedProvider);
+        providers.insert("third".to_string(), third.clone() as SharedProvider);
+        let judge = |name: &str| ProviderConfig::OpenaiCompat {
+            auto_mode_model: Some("judge".into()),
+            name: name.into(),
+            api_key: secret_string("k"),
+            api_base: "http://x".into(),
+            model_rewrite: Default::default(),
+            use_proxy: false,
+            provider_routing: None,
+            reasoning_echo: false,
+
+            user_agent: None,
+            referer: None,
+            headers: std::collections::BTreeMap::new(),
+            rate_limit: None,
+        };
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![judge("adv"), judge("rec"), judge("third")],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "adv".into(),
+                fallback_chain: vec!["rec".into(), "third".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 2,
+                max_retries_total: 1,
+            }],
+            ..Config::default()
+        };
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap();
+
+        let result = router
+            .auto_mode_classify(
+                model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(adv.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(rec.call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(third.call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn stream_skips_provider_already_tried() {
         let mut providers = HashMap::new();
         for name in ["primary", "backup"] {
@@ -3446,6 +3862,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3460,6 +3877,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3555,6 +3973,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3569,6 +3988,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3968,6 +4388,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -3982,6 +4403,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4159,6 +4581,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4173,6 +4596,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4432,6 +4856,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4446,6 +4871,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4528,6 +4954,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4542,6 +4969,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4619,6 +5047,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4633,6 +5062,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -4844,6 +5274,7 @@ mod tests {
             proxy: Default::default(),
             user_agent: crate::config::default_user_agent(),
             providers: vec![ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".into(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -5049,6 +5480,7 @@ mod tests {
             }) as SharedProvider,
         );
         let compat = |name: &str, routing| ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: name.into(),
             api_key: secret_string("k"),
             api_base: "https://openrouter.ai/api/v1".into(),
@@ -5267,6 +5699,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -5285,6 +5718,7 @@ mod tests {
                     }),
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -5982,6 +6416,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -6000,6 +6435,7 @@ mod tests {
                     }),
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -6578,6 +7014,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "primary".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
@@ -6591,6 +7028,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "backup".into(),
                     api_key: secret_string("k"),
                     api_base: "http://x".into(),
