@@ -3932,12 +3932,15 @@ async fn upstream_stream_error_is_sanitized_in_log() {
         captured.contains("rate limited by upstream"),
         "sanitized text must survive summarization: {captured:?}"
     );
-    // The raw HTML chrome must never reach the log.
+    // The raw HTML chrome and the URL's path must never reach the log.
+    // The bare URL's HOST is allowed (and asserted below): a URL in a
+    // logged body keeps its `scheme://host` so the operator can still
+    // name the endpoint; only path/query/userinfo go.
     for needle in [
         "<html>",
         "<script>",
         "cf-wrapper",
-        "dash.cloudflare.com",
+        "5cb1c20fb4810562d01b7d",
         "window.alert",
     ] {
         assert!(
@@ -3945,6 +3948,10 @@ async fn upstream_stream_error_is_sanitized_in_log() {
             "raw `{needle}` leaked into the error log: {captured:?}"
         );
     }
+    assert!(
+        captured.contains("https://dash.cloudflare.com"),
+        "URL host kept for the operator: {captured:?}"
+    );
 }
 
 /// F2: a provider on cooldown is a `LocalSkip` — it belongs in the

@@ -794,7 +794,7 @@ impl Router {
                 provider: name.to_string(),
                 status: 0,
                 body: crate::util::truncate_for_log(
-                    &http_err.to_string(),
+                    &crate::error::transport_failure_message(http_err),
                     FAILED_BODY_LOG_CAP_BYTES,
                 )
                 .to_string(),
@@ -803,7 +803,7 @@ impl Router {
                 cooldown: Some(PendingCooldown {
                     ttl: Duration::from_secs(5),
                     status: 0,
-                    reason: http_err.to_string(),
+                    reason: crate::error::transport_failure_message(http_err),
                 }),
             };
         }
