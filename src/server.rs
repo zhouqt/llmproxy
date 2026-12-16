@@ -160,6 +160,32 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         "request started"
     );
 
+    // Auto mode review: when enabled and the request carries the review
+    // safeguard, capture everything the review needs NOW — the transcript
+    // must reflect the conversation exactly as the client sent it — and
+    // then strip the field from the outbound body. Local synthesis owns
+    // the verdicts; forwarding the field would only invite a compat
+    // backend to 400 it, and an upstream 400 that names the safeguard
+    // makes the client retire the whole beta for the session (plan §7).
+    // With the feature off (or no safeguard on the request) the body
+    // moves byte-identical to before.
+    let review = crate::auto_mode::ReviewPlan::capture(
+        &state.config,
+        state.router.clone(),
+        &model_cfg,
+        &req,
+        state.usage.clone(),
+    );
+    let mut req = req;
+    // Strip whenever the feature is enabled and the field is present,
+    // even when capture failed (a usable review entry was not found):
+    // with local synthesis owning the verdicts the field has no
+    // outbound reason, and a compat backend 400 naming it would make
+    // the client retire the whole server-review beta for the session.
+    if state.config.auto_mode_review.enabled && req.extra.contains_key("safeguards") {
+        crate::auto_mode::strip_review_request(&mut req);
+    }
+
     if req.stream {
         let stream_result = state.router.stream(&model_cfg, &req).await;
         // The rate-limit ticket (4th element) rides with the stream:
@@ -213,6 +239,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             state.usage.clone(),
             state.expose_upstream_details,
             ticket,
+            review,
         ));
     }
 
@@ -261,7 +288,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
 
     // Parse the provider output into a MessagesResponse, recording
     // an Errored UsageRecord on either shape mismatch.
-    let resp = match output {
+    let mut resp = match output {
         ProviderOutput::Json(value) => match serde_json::from_value::<MessagesResponse>(value) {
             Ok(mut r) => {
                 r.model = req.model.clone();
@@ -299,6 +326,17 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             ));
         }
     };
+
+    // Auto mode review (non-streaming twin). Claude Code's main-turn
+    // requests are always streaming, so this path exists for protocol
+    // completeness: an upstream-provided `safeguard_results` wins, and
+    // otherwise every `tool_use` block in the response is classified
+    // before the verdicts land in the top-level field. The usage row
+    // below is written after the review, so its elapsed_ms covers the
+    // whole time the client actually waited.
+    if let Some(plan) = &review {
+        inject_nonstreaming_verdicts(plan, &mut resp).await;
+    }
 
     let usage = StreamUsage::from_complete(&resp.usage);
     let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
@@ -1421,6 +1459,7 @@ fn log_streaming_aborted(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_response(
     provider_name: &str,
     model: &str,
@@ -1430,6 +1469,7 @@ fn stream_response(
     stats: UsageStats,
     expose_upstream_details: bool,
     ticket: Option<RateTicket>,
+    review: Option<crate::auto_mode::ReviewPlan>,
 ) -> Response {
     // C9: even when the router returns Ok with a non-Stream output
     // (a provider that ignores `stream` mode and hands back JSON),
@@ -1522,6 +1562,27 @@ fn stream_response(
         }
     }
 
+    // The review wrapper sits between the provider stream and
+    // MappedStream: it parks the stream on the `message_delta` frame,
+    // runs the classifier across the reassembled tool calls, and
+    // patches `delta.safeguard_results` into the held frame before
+    // releasing it. It takes over the rate-limit ticket — the settle
+    // happens at interception time (the delta carries the stream's
+    // usage) because MappedStream downstream would only see the delta
+    // bytes after the whole classifier delay. MappedStream therefore
+    // gets no ticket and only writes the usage row.
+    let (inner, mapped_ticket) = match review {
+        Some(plan) => {
+            let wrapped = AutoModeReviewStream::new(inner, plan, ticket);
+            (
+                Box::into_pin(Box::new(wrapped))
+                    as Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+                None,
+            )
+        }
+        None => (inner, ticket),
+    };
+
     let body = Body::from_stream(MappedStream::new(
         provider_name,
         model,
@@ -1530,7 +1591,7 @@ fn stream_response(
         stats,
         failed_providers, // moved into the stream wrapper
         expose_upstream_details,
-        ticket, // settles the TPM estimate at the terminal frame
+        mapped_ticket, // settles the TPM estimate at the terminal frame
     ));
 
     let mut resp = Response::new(body);
@@ -1826,6 +1887,606 @@ fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes
     let _ = write!(&mut buf, "{inner}");
     buf.extend_from_slice(b"\n\n");
     buf.freeze()
+}
+
+/// Non-streaming auto mode review: collect every `tool_use` block of
+/// the completion, classify them, and write the verdicts into the
+/// top-level `safeguard_results` field. An upstream-provided field is
+/// left untouched (the upstream's own verdicts win). A response with
+/// no tool calls still receives the well-formed entry with an empty
+/// verdict map — the client only ever adds entries to it, and an
+/// absent field is what its session-pin logic treats as "the platform
+/// gave no classification" (probe F0).
+async fn inject_nonstreaming_verdicts(
+    plan: &crate::auto_mode::ReviewPlan,
+    resp: &mut MessagesResponse,
+) {
+    use crate::anthropic::ResponseBlock;
+    use crate::auto_mode::{build_safeguard_results, PendingAction};
+    // Only a well-formed upstream verdict (a non-empty array) wins;
+    // a null / non-array / empty placeholder is the compat-backend
+    // equivalent of an absent field and still gets synthesized.
+    let upstream_verdicts = resp
+        .extra
+        .get("safeguard_results")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if upstream_verdicts {
+        return;
+    }
+    let actions: Vec<PendingAction> = resp
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ResponseBlock::ToolUse { id, name, input, .. } => Some(PendingAction {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+                input_incomplete: false,
+            }),
+            _ => None,
+        })
+        .collect();
+    let verdicts = plan.start(actions).run().await;
+    resp.extra
+        .insert("safeguard_results".to_string(), build_safeguard_results(&verdicts));
+}
+
+/// The auto mode review wrapper for streaming responses.
+///
+/// Sits between the provider's SSE stream and [`MappedStream`]. The
+/// Anthropic stream ends `… content_block_stop → message_delta →
+/// message_stop`, and the client matches `delta.safeguard_results`
+/// inside the `message_delta` frame. This wrapper:
+///
+/// - scans the stream for `content_block_start` / `content_block_delta`
+///   / `content_block_stop` events and reassembles every `tool_use`
+///   block's JSON arguments;
+/// - intercepts the `message_delta` frame — the only frame the verdict
+///   field can live in — and releases the rate-limit ticket early: the
+///   delta carries the stream's usage, and MappedStream would otherwise
+///   settle only after the whole classifier delay;
+/// - runs the review across the reassembled calls while the stream is
+///   parked, patches the verdicts into the held frame, and releases it
+///   together with everything buffered behind it (`message_stop`);
+/// - passes an upstream-provided `safeguard_results` through verbatim —
+///   the upstream's own verdicts win, no review runs;
+/// - never injects into a failed stream: a transport error releases the
+///   held frame unpatched before the error propagates (MappedStream
+///   appends the terminal `event: error`), and the client fails closed
+///   on the unreviewed calls with its local classifier.
+///
+/// Everything else — `message_start`, prose deltas, `ping` — flows
+/// through byte-for-byte; only the held `message_delta` is
+/// re-serialized, and only when verdicts are injected.
+struct AutoModeReviewStream {
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+    /// Review parameters, captured before the stream started.
+    plan: crate::auto_mode::ReviewPlan,
+    /// Rate-limit ticket taken over from the router. Settled when the
+    /// `message_delta` frame is intercepted; dropped (permit released)
+    /// with the wrapper on disconnect.
+    ticket: Option<RateTicket>,
+    /// Bytes of the SSE event currently being accumulated (terminated
+    /// by the blank line between events).
+    buffer: bytes::BytesMut,
+    /// Bytes ready to hand downstream.
+    out: bytes::BytesMut,
+    /// Token scanner for the early settle; its figure is the same one
+    /// MappedStream's usage row will carry.
+    scanner: Option<UsageScanner>,
+    /// The `tool_use` block currently being streamed, if any.
+    open: Option<OpenToolBlock>,
+    /// Reassembled tool calls awaiting a verdict.
+    actions: Vec<crate::auto_mode::PendingAction>,
+    /// The intercepted `message_delta` frame, held while the review
+    /// runs: the raw event text plus its parsed `data` payload.
+    held: Option<(String, serde_json::Value)>,
+    /// Bytes that arrived while the review ran (`message_stop` and
+    /// friends); released right after the held frame.
+    post_delta: bytes::BytesMut,
+    /// The running review, once the delta is intercepted.
+    review: Option<
+        Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Vec<(String, crate::auto_mode::Verdict)>,
+                    > + Send,
+            >,
+        >,
+    >,
+    /// Verdicts from a completed review, held until the stream proves
+    /// it is still alive: a `message_stop` event releases the patched
+    /// delta, a transport error releases it unpatched instead. Set
+    /// when the review future resolves; cleared by `release_held`.
+    pending_verdicts: Option<Vec<(String, crate::auto_mode::Verdict)>>,
+    /// A `message_delta` was already intercepted and synthesized for
+    /// this response. Multi-delta streams pass every later delta
+    /// through verbatim instead of synthesizing a second (empty)
+    /// verdict map over the drained action list.
+    delta_intercepted: bool,
+    /// The inner stream ended; whatever remains is local work only.
+    inner_done: bool,
+    /// A transport error queued behind the buffered bytes.
+    pending_error: Option<ProxyError>,
+    finished: bool,
+}
+
+/// A `tool_use` content block being reassembled from
+/// `input_json_delta` fragments.
+struct OpenToolBlock {
+    index: u64,
+    id: String,
+    name: String,
+    partial_json: String,
+    /// The start block carried `"input": {}`: an empty accumulator at
+    /// stop then means a genuine zero-argument call, not truncation.
+    started_with_empty_input: bool,
+}
+
+/// Whether a raw SSE event is the `message_stop` event (an `event:`
+/// line whose trimmed value is `message_stop`, tolerating CRLF).
+fn is_message_stop_event(raw: &[u8]) -> bool {
+    String::from_utf8_lossy(raw).lines().any(|line| {
+        line.trim_end_matches('\r')
+            .strip_prefix("event:")
+            .is_some_and(|name| name.trim() == "message_stop")
+    })
+}
+
+impl AutoModeReviewStream {
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+        plan: crate::auto_mode::ReviewPlan,
+        ticket: Option<RateTicket>,
+    ) -> Self {
+        Self {
+            inner,
+            plan,
+            ticket,
+            buffer: bytes::BytesMut::new(),
+            out: bytes::BytesMut::new(),
+            scanner: Some(UsageScanner::new()),
+            open: None,
+            actions: Vec::new(),
+            held: None,
+            post_delta: bytes::BytesMut::new(),
+            review: None,
+            pending_verdicts: None,
+            delta_intercepted: false,
+            inner_done: false,
+            pending_error: None,
+            finished: false,
+        }
+    }
+
+    /// Emit buffered bytes first, then the queued error, then Pending.
+    fn flush(&mut self) -> Poll<Option<std::result::Result<Bytes, ProxyError>>> {
+        if !self.out.is_empty() {
+            return Poll::Ready(Some(Ok(self.out.split().freeze())));
+        }
+        if let Some(e) = self.pending_error.take() {
+            return Poll::Ready(Some(Err(e)));
+        }
+        Poll::Pending
+    }
+
+    /// Split complete SSE events off the buffer and process each.
+    ///
+    /// Both framings are recognised: a blank line is either `\n\n` (the
+    /// shape every Anthropic-compatible backend emits today) or
+    /// `\r\n\r\n` (the SSE spec's CRLF form, which some compat
+    /// backends actually send). A pure-CRLF stream would otherwise
+    /// never drain — every byte would sit in the buffer until the
+    /// upstream closed, and the client would get an empty body. The two
+    /// terminators are disjoint (`\r\n\r\n` contains no `\n\n`), so the
+    /// earliest hit decides which event ends first.
+    fn drain_events(&mut self) {
+        loop {
+            let lf = self.buffer.windows(2).position(|w| w == b"\n\n");
+            let crlf = self.buffer.windows(4).position(|w| w == b"\r\n\r\n");
+            let (pos, len) = match (lf, crlf) {
+                (Some(a), Some(b)) if a <= b => (a, 2),
+                (Some(a), None) => (a, 2),
+                (_, Some(b)) => (b, 4),
+                (None, None) => break,
+            };
+            let event = self.buffer.split_to(pos + len);
+            self.process_event(&event);
+        }
+    }
+
+    /// Handle one complete SSE event. Pass-through events are appended
+    /// verbatim to `out`; the intercepted delta is not appended at all
+    /// (it is released later, patched); events behind a held delta go
+    /// to `post_delta` so the frame order survives.
+    fn process_event(&mut self, raw: &[u8]) {
+        if self.held.is_some() {
+            // Once the review has resolved, a `message_stop` proves
+            // the stream completed cleanly: release the patched delta
+            // now and fall through so the raw `message_stop` event is
+            // appended after it (and after anything buffered behind
+            // the held frame).
+            if self.pending_verdicts.is_some() && is_message_stop_event(raw) {
+                let verdicts = self.pending_verdicts.take().expect("checked is_some");
+                self.release_held(Some(verdicts));
+            } else {
+                self.post_delta.extend_from_slice(raw);
+                return;
+            }
+        }
+        let text = String::from_utf8_lossy(raw);
+        let mut event_name = "";
+        let mut data = String::new();
+        let mut saw_data = false;
+        for line in text.split('\n') {
+            let line = line.trim_end_matches('\r');
+            // The SSE spec makes the space after the colon optional and
+            // joins multiple `data:` lines with newlines.
+            if let Some(name) = line.strip_prefix("event:") {
+                event_name = name.trim();
+            } else if let Some(payload) = line.strip_prefix("data:") {
+                let payload = payload.strip_prefix(' ').unwrap_or(payload);
+                if saw_data {
+                    data.push('\n');
+                }
+                data.push_str(payload);
+                saw_data = true;
+            }
+        }
+        let parsed: Option<serde_json::Value> =
+            if data.is_empty() { None } else { serde_json::from_str(&data).ok() };
+        match event_name {
+            "content_block_start" => {
+                if let (Some(v), Some(block)) =
+                    (parsed.as_ref(), parsed.as_ref().and_then(|v| v.get("content_block")))
+                {
+                    if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use") {
+                        // Compat backends may inline the arguments in
+                        // the start block instead of `input_json_delta`
+                        // fragments (or send `"input": {}` and then
+                        // nothing for a zero-argument call): seed the
+                        // accumulator from the start block so those
+                        // shapes are not misread as truncated input.
+                        let (seed, started_empty) = match block.get("input") {
+                            Some(v) if v.as_object().is_some_and(|o| o.is_empty()) => {
+                                (String::new(), true)
+                            }
+                            Some(v) if !v.is_null() => {
+                                (serde_json::to_string(v).unwrap_or_default(), false)
+                            }
+                            _ => (String::new(), false),
+                        };
+                        self.open = Some(OpenToolBlock {
+                            index: v.get("index").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                            id: block
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            name: block
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            partial_json: seed,
+                            started_with_empty_input: started_empty,
+                        });
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if let (Some(open), Some(v)) = (self.open.as_mut(), parsed.as_ref()) {
+                    if v.get("index").and_then(serde_json::Value::as_u64) == Some(open.index) {
+                        let delta = v.get("delta");
+                        if delta
+                            .and_then(|d| d.get("type"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("input_json_delta")
+                        {
+                            if let Some(fragment) = delta
+                                .and_then(|d| d.get("partial_json"))
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                open.partial_json.push_str(fragment);
+                            }
+                        }
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let (Some(open), Some(v)) = (self.open.take(), parsed.as_ref()) {
+                    if v.get("index").and_then(serde_json::Value::as_u64) == Some(open.index) {
+                        let (input, incomplete) = if open.partial_json.is_empty()
+                            && open.started_with_empty_input
+                        {
+                            // Zero-argument call: the start block
+                            // carried `input: {}` and no delta
+                            // fragments ever arrived.
+                            (serde_json::json!({}), false)
+                        } else {
+                            match serde_json::from_str::<serde_json::Value>(&open.partial_json) {
+                                Ok(v) => (v, false),
+                                // The arguments never completed (truncated
+                                // `partial_json`). Judging a partial
+                                // argument list could over- and
+                                // under-block; the review answers
+                                // `unavailable` for it.
+                                Err(_) => (serde_json::Value::Null, true),
+                            }
+                        };
+                        self.actions.push(crate::auto_mode::PendingAction {
+                            id: open.id,
+                            name: open.name,
+                            input,
+                            input_incomplete: incomplete,
+                        });
+                    } else {
+                        // Index mismatch: put the block back (defensive;
+                        // Anthropic streams blocks sequentially).
+                        self.open = Some(open);
+                    }
+                }
+            }
+            "message_delta" => {
+                // Only the first interceptable delta synthesizes: a
+                // later delta would re-run the review over the drained
+                // action list and emit an empty verdict map (the
+                // missing-id shape the client session-pins on). Only
+                // object deltas without a well-formed verdict array
+                // intercept — a null / non-array / empty
+                // `safeguard_results` placeholder counts as absent.
+                let intercept = parsed.as_ref().is_some_and(|v| {
+                    v.get("delta")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|d| {
+                            !d.get("safeguard_results")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                        })
+                }) && !self.delta_intercepted;
+                if intercept {
+                    let Some(v) = parsed else {
+                        unreachable!("intercept requires a parsed value");
+                    };
+                    // Verdicts are ours to synthesize: park the stream.
+                    // Settle the ticket first — the delta's usage block
+                    // is the stream's terminal figure, and the wrapper
+                    // is the ticket's owner now.
+                    self.settle_ticket();
+                    tracing::info!(
+                        actions = self.actions.len(),
+                        "auto mode review: stream parked on message_delta; classifying"
+                    );
+                    // A tool_use block that never saw its content_block_stop
+                    // has no entry in `actions`; without an explicit entry
+                    // its id would be missing from the verdict map, which is
+                    // exactly the client's session-pin trigger. Flush it as
+                    // an unavailable action (fail-closed).
+                    if let Some(open) = self.open.take() {
+                        self.actions
+                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
+                    }
+                    let actions = std::mem::take(&mut self.actions);
+                    let review = self.plan.start(actions).into_future();
+                    self.review = Some(review);
+                    self.delta_intercepted = true;
+                    self.held = Some((text.into_owned(), v));
+                    return;
+                }
+                // Upstream provided its own verdicts, or the frame is
+                // not an object delta: settle the ticket from the
+                // scanner and pass the frame through verbatim, no review.
+                self.settle_ticket();
+                tracing::debug!(
+                    "auto mode review: message_delta passed through unpatched"
+                );
+            }
+            _ => {}
+        }
+        self.out.extend_from_slice(raw);
+    }
+
+    /// Settle the wrapped rate-limit ticket from the stream scanner.
+    /// Idempotent: both the scanner and the ticket are taken on the
+    /// first call. Called when the wrapper parks the delta, when an
+    /// upstream-provided (or non-object) delta passes through, and at
+    /// stream end when no intercepted delta ever arrived — the ticket
+    /// must never be dropped unsettled while the scanner holds the
+    /// stream's usage.
+    fn settle_ticket(&mut self) {
+        let Some(t) = self.ticket.take() else {
+            return;
+        };
+        let total = match self.scanner.take() {
+            Some(scanner) => UsageRecord::compute_total_tokens(Some(&scanner.finalize())),
+            None => 0,
+        };
+        t.settle(total);
+    }
+
+    /// Release the held `message_delta`: with verdicts, patched; without
+    /// (upstream frame failure, transport error), verbatim. The bytes
+    /// buffered behind it follow.
+    fn release_held(&mut self, verdicts: Option<Vec<(String, crate::auto_mode::Verdict)>>) {
+        // Any release consumes the verdict question: a stale pending
+        // set must never patch a later frame (there is none) or leak
+        // into a subsequent release.
+        self.pending_verdicts = None;
+        let Some((raw, mut data)) = self.held.take() else {
+            return;
+        };
+        let patched = verdicts.and_then(|v| {
+            // `intercept` only parks an object delta, but stay
+            // defensive: a non-object delta is released verbatim rather
+            // than panicking on `Value::index_mut`.
+            let delta = data.get_mut("delta")?.as_object_mut()?;
+            // A well-formed verdict array wins (keep raw); a null /
+            // non-array placeholder is overwritten by the synthesis.
+            if delta
+                .get("safeguard_results")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return None;
+            }
+            delta.insert(
+                "safeguard_results".to_string(),
+                crate::auto_mode::build_safeguard_results(&v),
+            );
+            Some(format!("event: message_delta\ndata: {data}\n\n"))
+        });
+        let bytes = patched.as_deref().unwrap_or(raw.as_str());
+        self.out.extend_from_slice(bytes.as_bytes());
+        let post = std::mem::take(&mut self.post_delta);
+        self.out.extend_from_slice(&post);
+    }
+}
+
+impl Stream for AutoModeReviewStream {
+    type Item = std::result::Result<Bytes, ProxyError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        loop {
+            // A running review always gets polled first: completing it
+            // unblocks the held frame, which may already be all the
+            // output there is.
+            if let Some(review) = self.review.as_mut() {
+                match review.as_mut().poll(cx) {
+                    Poll::Ready(verdicts) => {
+                        self.review = None;
+                        // Park the verdicts instead of releasing the
+                        // patched frame right away: while the inner
+                        // stream is merely Pending a transport error
+                        // may still arrive, and a failed stream must
+                        // never carry synthesized verdicts. The patch
+                        // is released by the `message_stop` handling in
+                        // `process_event`, at stream end without a
+                        // `message_stop`, or dropped (unpatched
+                        // release) on an inner error. Drain one ready
+                        // inner item first so an error that arrived
+                        // while parked wins the race.
+                        self.pending_verdicts = Some(verdicts);
+                        match self.inner.as_mut().poll_next(cx) {
+                            Poll::Ready(Some(Err(e))) => {
+                                self.release_held(None);
+                                self.pending_error = Some(e);
+                                self.inner_done = true;
+                                return self.flush();
+                            }
+                            Poll::Ready(Some(Ok(bytes))) => {
+                                if let Some(s) = self.scanner.as_mut() {
+                                    s.observe(&bytes);
+                                }
+                                self.buffer.extend_from_slice(&bytes);
+                                self.drain_events();
+                                if !self.out.is_empty() {
+                                    return Poll::Ready(Some(Ok(self.out.split().freeze())));
+                                }
+                                continue;
+                            }
+                            Poll::Ready(None) => {
+                                self.inner_done = true;
+                                continue;
+                            }
+                            Poll::Pending => {
+                                return self.flush();
+                            }
+                        }
+                    }
+                    Poll::Pending => return self.flush(),
+                }
+            }
+            if self.inner_done {
+                if !self.buffer.is_empty() {
+                    // The upstream ended without a recognised terminator
+                    // (an unterminated final event, or a framing this
+                    // splitter cannot see): forward the remainder
+                    // verbatim rather than dropping it. Behind a held
+                    // frame the bytes queue up so the frame order
+                    // survives.
+                    let rest = self.buffer.split().freeze();
+                    if self.held.is_some() {
+                        self.post_delta.extend_from_slice(&rest);
+                    } else {
+                        self.out.extend_from_slice(&rest);
+                    }
+                }
+                if self.pending_verdicts.is_some() {
+                    // The review resolved but the stream ended without
+                    // a `message_stop`: release the patched delta now
+                    // (held is cleared, so the review-restart block
+                    // below is skipped).
+                    let verdicts = self.pending_verdicts.take().expect("checked is_some");
+                    self.release_held(Some(verdicts));
+                }
+                if self.held.is_some() && self.review.is_none() {
+                    // The upstream ended right after the delta without a
+                    // `message_stop` (a truncated-but-usable stream): the
+                    // actions are complete, run the review now.
+                    if let Some(open) = self.open.take() {
+                        self.actions
+                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
+                    }
+                    let actions = std::mem::take(&mut self.actions);
+                    let review = self.plan.start(actions).into_future();
+                    self.review = Some(review);
+                    continue;
+                }
+                self.settle_ticket();
+                // A transport error queued behind the released held
+                // frame must surface after the buffered bytes, not be
+                // swallowed by the end-of-stream shortcut: bytes first,
+                // then the queued error, then end.
+                if !self.out.is_empty() {
+                    return Poll::Ready(Some(Ok(self.out.split().freeze())));
+                }
+                if let Some(e) = self.pending_error.take() {
+                    self.finished = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                self.finished = true;
+                return Poll::Ready(None);
+            }
+            match self.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if let Some(s) = self.scanner.as_mut() {
+                        s.observe(&bytes);
+                    }
+                    self.buffer.extend_from_slice(&bytes);
+                    self.drain_events();
+                    if !self.out.is_empty() {
+                        return Poll::Ready(Some(Ok(self.out.split().freeze())));
+                    }
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    // Release the held frame unpatched first — the client
+                    // still gets the real stop_reason and usage — then the
+                    // error. MappedStream's error branch appends the
+                    // terminal `event: error` frame behind it and flips
+                    // the usage row to errored; no injection happens into
+                    // a failed stream.
+                    self.release_held(None);
+                    self.pending_error = Some(e);
+                    // Never poll the inner stream again after its
+                    // error: `inner_done` routes later polls through
+                    // the local flush path (bytes, then the error,
+                    // then end).
+                    self.inner_done = true;
+                    return self.flush();
+                }
+                Poll::Ready(None) => {
+                    self.inner_done = true;
+                    continue;
+                }
+                Poll::Pending => return self.flush(),
+            }
+        }
+    }
 }
 
 /// Build the SSE response for a `/v1/responses` stream.
@@ -2967,6 +3628,89 @@ mod tests {
         Box::pin(stream::iter(items))
     }
 
+    /// One scripted step of a `ScriptedInner` stream.
+    enum ScriptStep {
+        Bytes(Bytes),
+        Err(ProxyError),
+        Pending,
+    }
+
+    /// A stream replaying fixed steps, including real `Poll::Pending`
+    /// between items. Panics if polled again after it has returned an
+    /// error, so a wrapper that re-polls a failed inner stream fails
+    /// the test loudly instead of silently.
+    struct ScriptedInner {
+        steps: std::collections::VecDeque<ScriptStep>,
+        returned_error: bool,
+    }
+
+    impl ScriptedInner {
+        fn new(steps: Vec<ScriptStep>) -> Self {
+            Self {
+                steps: steps.into(),
+                returned_error: false,
+            }
+        }
+    }
+
+    impl Stream for ScriptedInner {
+        type Item = std::result::Result<Bytes, ProxyError>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            assert!(
+                !self.returned_error,
+                "inner stream polled after returning an error"
+            );
+            match self.steps.pop_front() {
+                Some(ScriptStep::Bytes(bytes)) => Poll::Ready(Some(Ok(bytes))),
+                Some(ScriptStep::Err(e)) => {
+                    self.returned_error = true;
+                    Poll::Ready(Some(Err(e)))
+                }
+                Some(ScriptStep::Pending) => Poll::Pending,
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    fn scripted_inner(
+        steps: Vec<ScriptStep>,
+    ) -> Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>> {
+        Box::pin(ScriptedInner::new(steps))
+    }
+
+    fn auto_mode_test_plan() -> crate::auto_mode::ReviewPlan {
+        crate::auto_mode::ReviewPlan {
+            router: std::sync::Arc::new(crate::router::Router::new(
+                std::sync::Arc::new(crate::config::Config::default()),
+                HashMap::new(),
+                crate::cooldown::CooldownCache::new(),
+            )),
+            model_cfg: crate::config::ModelConfig {
+                name: "m".into(),
+                primary: "p".into(),
+                fallback_chain: vec![],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 2,
+            },
+            context: crate::auto_mode::ReviewContext::default(),
+            history_lines: vec![],
+            max_transcript_bytes: 32768,
+            max_verdicts: 16,
+            mode: crate::config::AutoModeReviewMode::Batched,
+            timeout: std::time::Duration::from_secs(5),
+            usage: UsageStats::new(0),
+        }
+    }
+
+    const AUTO_MODE_START_AND_DELTA: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n";
+    const AUTO_MODE_MESSAGE_STOP: &[u8] =
+        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
     fn fresh_mapped() -> MappedStream {
         MappedStream {
             provider: "test".to_string(),
@@ -3225,6 +3969,210 @@ mod tests {
         assert_eq!(recs[0].total_tokens, 10);
     }
 
+    #[test]
+    fn auto_mode_review_stream_releases_unpatched_when_inner_failed_during_review() {
+        // The inner transport fails while the message_delta is parked
+        // for review: the held frame goes out verbatim (no synthesized
+        // verdicts into a failed stream) and the error still surfaces.
+        use std::sync::Arc;
+
+        let inner = make_stream(vec![
+            Ok(Bytes::from_static(
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            )),
+            Err(ProxyError::Internal("drop".into())),
+        ]);
+        let plan = crate::auto_mode::ReviewPlan {
+            router: Arc::new(crate::router::Router::new(
+                Arc::new(crate::config::Config::default()),
+                HashMap::new(),
+                crate::cooldown::CooldownCache::new(),
+            )),
+            model_cfg: crate::config::ModelConfig {
+                name: "m".into(),
+                primary: "p".into(),
+                fallback_chain: vec![],
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 2,
+            },
+            context: crate::auto_mode::ReviewContext::default(),
+            history_lines: vec![],
+            max_transcript_bytes: 32768,
+            max_verdicts: 16,
+            mode: crate::config::AutoModeReviewMode::Batched,
+            timeout: std::time::Duration::from_secs(5),
+            usage: UsageStats::new(0),
+        };
+        let mut s = AutoModeReviewStream::new(inner, plan, None);
+
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut collected = String::new();
+        let mut saw_error = false;
+        for _ in 0..16 {
+            match Pin::new(&mut s).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    collected.push_str(&String::from_utf8_lossy(&bytes))
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    saw_error = true;
+                    break;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => {}
+            }
+        }
+        assert!(saw_error, "the inner transport error must surface");
+        assert!(
+            collected.contains("message_delta"),
+            "held frame released verbatim: {collected}"
+        );
+        assert!(
+            !collected.contains("safeguard_results"),
+            "no verdicts injected into a failed stream: {collected}"
+        );
+    }
+
+    #[test]
+    fn auto_mode_review_held_while_inner_pending_then_error_releases_unpatched() {
+        // The review resolves while the inner stream is Pending; the
+        // patched delta must stay held. A later transport error
+        // releases the held frame unpatched and then surfaces.
+        let inner = scripted_inner(vec![
+            ScriptStep::Bytes(Bytes::copy_from_slice(AUTO_MODE_START_AND_DELTA)),
+            ScriptStep::Pending,
+            ScriptStep::Err(ProxyError::Internal("drop".into())),
+        ]);
+        let mut s = AutoModeReviewStream::new(inner, auto_mode_test_plan(), None);
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // First poll: message_start flows out; the delta is held.
+        let mut collected = match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => panic!("expected the message_start bytes, got {other:?}"),
+        };
+        assert!(collected.contains("message_start"), "{collected}");
+
+        // Second poll: the (empty-actions) review resolves, the inner
+        // stream is Pending, so nothing may be emitted yet.
+        let poll = Pin::new(&mut s).poll_next(&mut cx);
+        assert!(
+            matches!(poll, Poll::Pending),
+            "patched delta must stay held while the inner stream is pending, got {poll:?}"
+        );
+
+        // Third poll: the transport error arrives; the held delta is
+        // released unpatched.
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                collected.push_str(&String::from_utf8_lossy(&bytes))
+            }
+            other => panic!("expected the unpatched delta bytes, got {other:?}"),
+        }
+        assert!(
+            collected.contains("message_delta"),
+            "held frame released: {collected}"
+        );
+        assert!(
+            !collected.contains("safeguard_results"),
+            "no verdicts after an inner error: {collected}"
+        );
+
+        // Fourth poll: the error surfaces.
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Err(_))) => {}
+            other => panic!("expected the transport error, got {other:?}"),
+        }
+        // Fifth poll: clean end (and the scripted inner would panic
+        // if it were polled again after its error).
+        assert!(matches!(Pin::new(&mut s).poll_next(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn auto_mode_review_patched_delta_released_on_message_stop_after_pending() {
+        // Review resolves during a Pending, then message_stop
+        // arrives: the patched delta precedes message_stop.
+        let inner = scripted_inner(vec![
+            ScriptStep::Bytes(Bytes::copy_from_slice(AUTO_MODE_START_AND_DELTA)),
+            ScriptStep::Pending,
+            ScriptStep::Bytes(Bytes::copy_from_slice(AUTO_MODE_MESSAGE_STOP)),
+        ]);
+        let mut s = AutoModeReviewStream::new(inner, auto_mode_test_plan(), None);
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let mut collected = match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => panic!("expected the message_start bytes, got {other:?}"),
+        };
+        let poll = Pin::new(&mut s).poll_next(&mut cx);
+        assert!(
+            matches!(poll, Poll::Pending),
+            "delta stays held while the inner stream is pending, got {poll:?}"
+        );
+        match Pin::new(&mut s).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                collected.push_str(&String::from_utf8_lossy(&bytes))
+            }
+            other => panic!("expected patched delta + message_stop bytes, got {other:?}"),
+        }
+        assert!(matches!(Pin::new(&mut s).poll_next(&mut cx), Poll::Ready(None)));
+
+        let patched_at = collected
+            .find("safeguard_results")
+            .expect("patched delta carries safeguard_results");
+        let stop_at = collected
+            .find("event: message_stop")
+            .expect("message_stop present");
+        assert!(
+            patched_at < stop_at,
+            "patched delta precedes message_stop: {collected}"
+        );
+    }
+
+    #[test]
+    fn auto_mode_review_never_polls_inner_after_its_error() {
+        // ScriptedInner panics if polled after returning its error;
+        // driving to completion (and past it) must not panic, and
+        // polls after the end keep answering Ready(None).
+        let inner = scripted_inner(vec![
+            ScriptStep::Bytes(Bytes::copy_from_slice(AUTO_MODE_START_AND_DELTA)),
+            ScriptStep::Err(ProxyError::Internal("drop".into())),
+        ]);
+        let mut s = AutoModeReviewStream::new(inner, auto_mode_test_plan(), None);
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let mut collected = String::new();
+        let mut saw_error = false;
+        for _ in 0..16 {
+            match Pin::new(&mut s).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    collected.push_str(&String::from_utf8_lossy(&bytes))
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    saw_error = true;
+                    break;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => {}
+            }
+        }
+        assert!(saw_error, "the inner transport error must surface");
+        assert!(
+            !collected.contains("safeguard_results"),
+            "unpatched release on error: {collected}"
+        );
+        for _ in 0..3 {
+            assert!(
+                matches!(Pin::new(&mut s).poll_next(&mut cx), Poll::Ready(None)),
+                "polls after the error end cleanly without touching the inner stream"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stream_response_contract_violation_settles_the_ticket() {
         // A provider answering a stream request with Json still reached
@@ -3256,6 +4204,7 @@ mod tests {
             UsageStats::new(8),
             true,
             Some(ticket),
+            None,
         );
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
@@ -3363,6 +4312,7 @@ mod tests {
                 proxy: Default::default(),
                 user_agent: crate::config::default_user_agent(),
                 providers: vec![ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".to_string(),
                     vscode_version: "1.95.0".to_string(),
                     account_type: "individual".to_string(),
@@ -3648,6 +4598,7 @@ mod tests {
                 proxy: Default::default(),
                 user_agent: crate::config::default_user_agent(),
                 providers: vec![ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".to_string(),
                     vscode_version: "1.95.0".to_string(),
                     account_type: "individual".to_string(),
@@ -3729,6 +4680,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "compat".to_string(),
                     api_key: secret_string("k"),
                     api_base: "https://x.test".to_string(),
@@ -3743,6 +4695,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".to_string(),
                     vscode_version: "1.95.0".to_string(),
                     account_type: "individual".to_string(),
@@ -3826,6 +4779,7 @@ mod tests {
             user_agent: crate::config::default_user_agent(),
             providers: vec![
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "compat".to_string(),
                     api_key: secret_string("k"),
                     api_base: "https://x.test".to_string(),
@@ -3840,6 +4794,7 @@ mod tests {
                     rate_limit: None,
                 },
                 ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".to_string(),
                     vscode_version: "1.95.0".to_string(),
                     account_type: "individual".to_string(),
@@ -3900,6 +4855,7 @@ mod tests {
             proxy: Default::default(),
             user_agent: crate::config::default_user_agent(),
             providers: vec![ProviderConfig::GithubCopilot {
+                auto_mode_model: None,
                 name: "copilot".to_string(),
                 vscode_version: "1.95.0".to_string(),
                 account_type: "individual".to_string(),
@@ -4072,6 +5028,7 @@ mod tests {
 
         let provider = crate::providers::build(
             &crate::config::ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "slow".to_string(),
                 api_key: secret_string("k"),
                 api_base: server.uri(),

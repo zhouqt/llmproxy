@@ -242,6 +242,86 @@ server:
 # usage_capacity: 100000
 
 # ───────────────────────────────────────────────────────────────────────
+# auto_mode_review: server-side verdicts for Claude Code auto mode
+# ───────────────────────────────────────────────────────────────────────
+# Claude Code's auto mode does not decide locally whether a tool call is
+# dangerous: it sends the review request inline (`safeguards` on
+# /v1/messages) and expects the verdict back in the same turn. Backends
+# that do not implement that protocol stay silent, and the client then
+# pins the session to its own local classifier for good. With this block
+# the proxy takes the reviewer role: it runs the pending tool calls
+# through its safety classifier (batched by default, see `mode:` below)
+# and answers in exactly the shape the upstream would have produced.
+#
+# The review is STRICTLY fail-safe: every failure (classifier error,
+# timeout, unparseable answer, per-request budget spent) answers
+# `unavailable{reason:"error"}` — the client falls back to its own local
+# classifier, a call is never silently approved. A verdict the upstream
+# produced itself is always preferred when one is present.
+#
+#   enabled              — false (default): requests are forwarded
+#                          exactly as received (the `safeguards` field
+#                          rides along untouched) and nothing is
+#                          injected. true: the proxy strips `safeguards`
+#                          from the outbound main request, classifies the
+#                          pending tool call itself, and injects
+#                          `safeguard_results` into the final
+#                          message_delta (streaming) or the top-level
+#                          response body (non-streaming).
+#   mode                 — how the pending tool calls are classified.
+#                          `batched` (default): one classifier request
+#                          lists every proposed call under a local id
+#                          (t0, t1, ...) and the reply carries one JSON
+#                          verdict per id — one round trip per response.
+#                          `per_action`: the client's two-stage protocol,
+#                          one classifier run per tool call (stage 1
+#                          pre-filter, stage 2 on a "yes"). Both modes
+#                          fail safe identically (see above).
+#   timeout_ms           — total budget for the whole review of one
+#                          response. In batched mode that is the single
+#                          classifier call; in per_action mode the calls
+#                          run sequentially against this one deadline
+#                          (stage 1 "does a rule apply?" must finish before
+#                          stage 2 "which rule, how bad?" starts). Calls
+#                          left after the budget is spent answer
+#                          `unavailable`. Must be 1..=600000 (a larger
+#                          value overflows the deadline arithmetic).
+#                          Default: 8000.
+#   max_verdicts         — at most this many tool calls of one request
+#                          are reviewed (in per_action mode each verdict
+#                          costs one classifier round trip, so the count
+#                          is bounded). Calls beyond the limit are
+#                          answered `unavailable`, never silently
+#                          approved. Default: 16.
+#   transcript_max_bytes — the classifier sees the recent tail of the
+#                          conversation, truncated oldest-first to this
+#                          many bytes. Default: 32768 (32 KiB). The
+#                          request's classifier_context (permissions,
+#                          trusted directories, configured rules,
+#                          auto-mode rules, git state) is rendered into
+#                          the classifier's system/user prompt as well.
+#
+# The classifier model is configured PER PROVIDER (`auto_mode_model:` on
+# anthropic / openai_compat / openai_responses / github_copilot /
+# gateway — see the provider Fields lists below): the cheap model that
+# judges tool calls is not necessarily the model the operator trusts for
+# the conversation, and a multi-provider deployment wants a different
+# judge per backend. A provider without the key is skipped by the review
+# chain.
+#
+# Privacy note: reviewing a tool call sends the truncated conversation
+# tail to the provider's classifier model — when that model is served by
+# a different upstream than the main model, session content flows to an
+# additional provider. Decide this deliberately per provider entry.
+#
+# auto_mode_review:
+#   enabled: true
+#   # mode: batched
+#   # timeout_ms: 8000
+#   # max_verdicts: 16
+#   # transcript_max_bytes: 32768
+
+# ───────────────────────────────────────────────────────────────────────
 # providers: backend LLM services the proxy can route to
 # ───────────────────────────────────────────────────────────────────────
 # Each provider is keyed by `name`; the `models:` section below refers
@@ -313,6 +393,15 @@ providers:
   #                    `max_concurrency` / `max_wait_ms`); see the `minimax`
   #                    provider below for the full explanation and worked
   #                    examples. Absent (default) = no pacing.
+  #   auto_mode_model — upstream model id that reviews auto-mode tool
+  #                   calls when the top-level `auto_mode_review`
+  #                   block is enabled (see that section above). Sent
+  #                   verbatim — NOT rewritten by `model_rewrite` — so it
+  #                   must be an id the upstream advertises (check
+  #                   /admin/models). Unset (default): this provider never
+  #                   serves the review; the chain moves on and the verdict
+  #                   degrades to `unavailable` (the client falls back to
+  #                   its local classifier — never a silent approval).
   - name: copilot
     type: github_copilot
     vscode_version: "1.95.0"
@@ -352,7 +441,15 @@ providers:
   #                   `max_concurrency` / `max_wait_ms`); see the `minimax`
   #                   provider below for the full explanation and worked
   #                   examples. Absent (default) = no pacing.
-
+  #   auto_mode_model — upstream model id that reviews auto-mode tool
+  #                   calls when the top-level `auto_mode_review`
+  #                   block is enabled (see that section above). Sent
+  #                   verbatim — NOT rewritten by `model_rewrite` — so it
+  #                   must be an id the upstream advertises (check
+  #                   /admin/models). Unset (default): this provider never
+  #                   serves the review; the chain moves on and the verdict
+  #                   degrades to `unavailable` (the client falls back to
+  #                   its local classifier — never a silent approval).
   - name: openrouter_anthropic
     type: anthropic
     api_key: "${OPENROUTER_API_KEY}"
@@ -590,7 +687,15 @@ providers:
   #                  `max_concurrency` / `max_wait_ms`); see the `minimax`
   #                  provider below for the full explanation and worked
   #                  examples. Absent (default) = no pacing.
-
+  #   auto_mode_model — upstream model id that reviews auto-mode tool
+  #                   calls when the top-level `auto_mode_review`
+  #                   block is enabled (see that section above). Sent
+  #                   verbatim — NOT rewritten by `model_rewrite` — so it
+  #                   must be an id the upstream advertises (check
+  #                   /admin/models). Unset (default): this provider never
+  #                   serves the review; the chain moves on and the verdict
+  #                   degrades to `unavailable` (the client falls back to
+  #                   its local classifier — never a silent approval).
   - name: deepseek
     type: openai_compat
     api_key: "${DEEPSEEK_API_KEY}"
@@ -676,6 +781,15 @@ providers:
   # section above. Under that policy responses is the default and chat is
   # chosen only for chat-only models or the EnterWorktree whitelist. No
   # configuration flag needed here.
+  #   auto_mode_model — upstream model id that reviews auto-mode tool
+  #                   calls when the top-level `auto_mode_review`
+  #                   block is enabled (see that section above). Sent
+  #                   verbatim — NOT rewritten by `model_rewrite` — so it
+  #                   must be an id the upstream advertises (check
+  #                   /admin/models). Unset (default): this provider never
+  #                   serves the review; the chain moves on and the verdict
+  #                   degrades to `unavailable` (the client falls back to
+  #                   its local classifier — never a silent approval).
   - name: openai_direct
     type: openai_responses
     api_key: "${OPENAI_API_KEY}"
@@ -740,6 +854,15 @@ providers:
   #                   inject the block).
   #   use_proxy / user_agent / referer / headers / rate_limit — shared by
   #                   both endpoints (one identity, one pacing budget).
+  #   auto_mode_model — upstream model id that reviews auto-mode tool
+  #                   calls when the top-level `auto_mode_review`
+  #                   block is enabled (see that section above). Sent
+  #                   verbatim — NOT rewritten by `model_rewrite` — so it
+  #                   must be an id the upstream advertises (check
+  #                   /admin/models). Unset (default): this provider never
+  #                   serves the review; the chain moves on and the verdict
+  #                   degrades to `unavailable` (the client falls back to
+  #                   its local classifier — never a silent approval).
   #
   # Pick `api` per upstream: OpenRouter and OpenAI speak `/responses`
   # (`api: responses`, native passthrough); DeepSeek, MiniMax and Zhipu
