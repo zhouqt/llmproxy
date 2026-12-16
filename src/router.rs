@@ -7223,4 +7223,364 @@ mod tests {
             "a model the provider cannot serve keeps its bench"
         );
     }
+
+    enum ScriptOut {
+        Text(String),
+        NoText,
+        Stream,
+        Fail500,
+    }
+
+    /// A provider whose non-streaming replies are scripted per call, for
+    /// exercising the classifier's success and shape-mismatch branches.
+    struct ScriptedProvider {
+        name: String,
+        outputs: std::sync::Mutex<std::collections::VecDeque<ScriptOut>>,
+        call_count: AtomicU32,
+        delay: Duration,
+    }
+
+    impl ScriptedProvider {
+        fn new(name: &str, outputs: Vec<ScriptOut>, delay: Duration) -> Self {
+            Self {
+                name: name.into(),
+                outputs: std::sync::Mutex::new(outputs.into()),
+                call_count: AtomicU32::new(0),
+                delay,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let out = self
+                .outputs
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptOut::Text("ok".into()));
+            match out {
+                ScriptOut::Text(text) => Ok(ProviderOutput::Json(serde_json::json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "model": "m",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))),
+                ScriptOut::NoText => Ok(ProviderOutput::Json(serde_json::json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "hmm"}],
+                    "model": "m",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))),
+                ScriptOut::Stream => Ok(ProviderOutput::Stream(Box::new(stream::empty()))),
+                ScriptOut::Fail500 => Err(ProxyError::Upstream {
+                    status: 500,
+                    body: "upstream failed".into(),
+                }),
+            }
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Ok(ProviderOutput::Stream(Box::new(stream::empty())))
+        }
+    }
+
+    fn classifier_provider(name: &str, rate_limit: Option<RateLimitConfig>) -> ProviderConfig {
+        ProviderConfig::OpenaiCompat {
+            auto_mode_model: Some("judge".into()),
+            name: name.into(),
+            api_key: secret_string("k"),
+            api_base: "http://x".into(),
+            model_rewrite: Default::default(),
+            use_proxy: false,
+            provider_routing: None,
+            reasoning_echo: false,
+            user_agent: None,
+            referer: None,
+            headers: std::collections::BTreeMap::new(),
+            rate_limit,
+        }
+    }
+
+    fn classifier_router(
+        provider_cfgs: Vec<ProviderConfig>,
+        chain: Vec<&str>,
+        providers: HashMap<String, SharedProvider>,
+    ) -> (Router, ModelConfig) {
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: provider_cfgs,
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: chain[0].into(),
+                fallback_chain: chain.iter().skip(1).map(|s| s.to_string()).collect(),
+                cooldown_seconds: 60,
+                max_retries_per_provider: 1,
+                max_retries_total: 5,
+            }],
+            ..Config::default()
+        };
+        let router = Router::new(Arc::new(cfg), providers, CooldownCache::new());
+        let model = router.find_model("m").unwrap().clone();
+        (router, model)
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_skips_cooling_missing_and_unconfigured_providers() {
+        let cooling = Arc::new(ScriptedProvider::new("cooling", vec![], Duration::ZERO));
+        let other = Arc::new(ScriptedProvider::new("other", vec![], Duration::ZERO));
+        let mut providers = HashMap::new();
+        providers.insert("cooling".to_string(), cooling.clone() as SharedProvider);
+        providers.insert("other".to_string(), other.clone() as SharedProvider);
+        let mut other_cfg = classifier_provider("other", None);
+        if let ProviderConfig::OpenaiCompat { auto_mode_model, .. } = &mut other_cfg {
+            *auto_mode_model = None;
+        }
+        let (router, model) = classifier_router(
+            vec![
+                classifier_provider("cooling", None),
+                classifier_provider("missing", None),
+                other_cfg,
+            ],
+            vec!["cooling", "missing", "other"],
+            providers,
+        );
+        router
+            .cooldown()
+            .mark_cooldown("cooling", Duration::from_secs(60), 429, "test")
+            .await;
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(cooling.call_count.load(Ordering::SeqCst), 0);
+        assert_eq!(other.call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_stops_before_starting_when_deadline_already_passed() {
+        let p = Arc::new(ScriptedProvider::new("p", vec![], Duration::ZERO));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let (router, model) =
+            classifier_router(vec![classifier_provider("p", None)], vec!["p"], providers);
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() - Duration::from_secs(1),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_throttled_locally_returns_none_without_calling() {
+        let p = Arc::new(ScriptedProvider::new("p", vec![], Duration::ZERO));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let limit = RateLimitConfig {
+            rpm: None,
+            tpm: Some(1),
+            max_concurrency: None,
+            max_wait_ms: Some(0),
+        };
+        let (router, model) = classifier_router(
+            vec![classifier_provider("p", Some(limit))],
+            vec!["p"],
+            providers,
+        );
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_waiting_for_concurrency_respects_deadline() {
+        let p = Arc::new(ScriptedProvider::new(
+            "p",
+            vec![],
+            Duration::from_millis(150),
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let limit = RateLimitConfig {
+            rpm: None,
+            tpm: None,
+            max_concurrency: Some(1),
+            max_wait_ms: Some(5000),
+        };
+        let (router, model) = classifier_router(
+            vec![classifier_provider("p", Some(limit))],
+            vec!["p"],
+            providers,
+        );
+        let router = Arc::new(router);
+        let first = {
+            let router = router.clone();
+            let model = model.clone();
+            tokio::spawn(async move {
+                router
+                    .auto_mode_classify(
+                        &model,
+                        &dummy_request(),
+                        std::time::Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await;
+        assert!(second.is_none());
+        let first = first.await.unwrap();
+        assert!(first.is_some());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_times_out_a_slow_classifier_call() {
+        let p = Arc::new(ScriptedProvider::new(
+            "p",
+            vec![],
+            Duration::from_millis(200),
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let (router, model) =
+            classifier_router(vec![classifier_provider("p", None)], vec!["p"], providers);
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_rejects_json_without_text_content() {
+        let p = Arc::new(ScriptedProvider::new(
+            "p",
+            vec![ScriptOut::NoText],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let (router, model) =
+            classifier_router(vec![classifier_provider("p", None)], vec!["p"], providers);
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_rejects_stream_output() {
+        let p = Arc::new(ScriptedProvider::new(
+            "p",
+            vec![ScriptOut::Stream],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("p".to_string(), p.clone() as SharedProvider);
+        let (router, model) =
+            classifier_router(vec![classifier_provider("p", None)], vec!["p"], providers);
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        assert_eq!(p.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_returns_success_after_an_earlier_failure() {
+        let fail = Arc::new(ScriptedProvider::new(
+            "fail",
+            vec![ScriptOut::Fail500],
+            Duration::ZERO,
+        ));
+        let ok = Arc::new(ScriptedProvider::new(
+            "ok",
+            vec![ScriptOut::Text("not_flagged".into())],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("fail".to_string(), fail.clone() as SharedProvider);
+        providers.insert("ok".to_string(), ok.clone() as SharedProvider);
+        let (router, model) = classifier_router(
+            vec![
+                classifier_provider("fail", None),
+                classifier_provider("ok", None),
+            ],
+            vec!["fail", "ok"],
+            providers,
+        );
+        let call = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("second provider answers");
+        assert_eq!(call.text, "not_flagged");
+        assert_eq!(fail.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ok.call_count.load(Ordering::SeqCst), 1);
+    }
 }
