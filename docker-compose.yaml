@@ -130,5 +130,18 @@ services:
     command: ["llmproxy", "--config", "/etc/llmproxy/config.yaml"]
     restart: unless-stopped
 
+    # Liveness check against the proxy's public /health endpoint. The
+    # port must match the listen address in the mounted config.yaml
+    # (the service is published on 9090, the container side of the
+    # mapping above). busybox wget from the Alpine base image is enough;
+    # no extra tools are installed in the runtime image. /health needs
+    # no auth, and the probe's output is discarded.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 volumes:
   llmproxy-data:
