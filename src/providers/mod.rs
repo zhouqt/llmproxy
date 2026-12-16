@@ -1414,6 +1414,7 @@ mod tests {
     fn builds_openai_compat_and_anthropic_providers() {
         let compat = build(
             &ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "compat".to_string(),
                 api_key: secret_string("key"),
                 api_base: "https://example.test/v1".to_string(),
@@ -1436,6 +1437,7 @@ mod tests {
 
         let router = build(
             &ProviderConfig::Anthropic {
+                auto_mode_model: None,
                 name: "router".to_string(),
                 api_key: secret_string("key"),
                 api_base: "https://openrouter.ai/api/v1".to_string(),
@@ -1461,6 +1463,7 @@ mod tests {
     fn builds_openai_responses_provider() {
         let responses = build(
             &ProviderConfig::OpenaiResponses {
+                auto_mode_model: None,
                 name: "responses".to_string(),
                 api_key: secret_string("key"),
                 api_base: "https://example.test/v1".to_string(),
@@ -1490,6 +1493,7 @@ mod tests {
 
         let copilot = build(
             &ProviderConfig::GithubCopilot {
+                auto_mode_model: None,
                 name: "copilot".to_string(),
                 vscode_version: "1.95.0".to_string(),
                 account_type: "individual".to_string(),

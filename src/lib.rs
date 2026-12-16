@@ -1,6 +1,7 @@
 //! llmproxy library — re-exports modules for integration tests.
 
 pub mod anthropic;
+pub mod auto_mode;
 pub mod auth;
 pub mod chat;
 pub mod config;

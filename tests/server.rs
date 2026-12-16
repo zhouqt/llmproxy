@@ -276,6 +276,7 @@ fn build_app_full_with_limit(
     let mut providers = HashMap::new();
     providers.insert("primary".to_string(), primary);
     let mut provider_configs = vec![ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("unused"),
         api_base: "http://unused".to_string(),
@@ -292,6 +293,7 @@ fn build_app_full_with_limit(
     let fallback_chain = if let Some(backup) = backup {
         providers.insert("backup".to_string(), backup);
         provider_configs.push(ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "backup".to_string(),
             api_key: secret_string("unused"),
             api_base: "http://unused".to_string(),
@@ -311,6 +313,7 @@ fn build_app_full_with_limit(
     };
     let capacity = usage.capacity();
     let config = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: api_key.map(secret_string),
@@ -1157,6 +1160,7 @@ fn build_app_with_sse_error_provider(
     use llmproxy::secrets::secret_string;
 
     let provider_config = ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("unused"),
         api_base,
@@ -1221,6 +1225,7 @@ fn build_app_with_responses_provider(api_base: String) -> axum::Router {
     use llmproxy::secrets::secret_string;
 
     let provider_config = ProviderConfig::OpenaiResponses {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("unused"),
         api_base,
@@ -1283,6 +1288,7 @@ fn build_app_with_client_session_provider(api_base: String) -> axum::Router {
         "client-session".to_string(),
     );
     let provider_config = ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("unused"),
         api_base,
@@ -1755,6 +1761,7 @@ async fn streaming_fallback_with_an_illegal_provider_name_still_returns_200() {
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "backup".to_string(),
             api_key: secret_string("unused"),
             api_base: "http://unused".to_string(),
@@ -1950,6 +1957,7 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
     providers.insert("backup".to_string(), backup);
 
     let config = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: Some(secret_string("test-key")),
@@ -1961,6 +1969,7 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -1975,6 +1984,7 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -1991,6 +2001,7 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
             // Declared but never registered in the router map: both model
             // endpoints must skip it gracefully instead of panicking.
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "ghost".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2122,6 +2133,7 @@ async fn list_models_collision_winner_follows_chain_order_deterministically() {
     providers.insert("backup".to_string(), mk("backup"));
 
     let config = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: Some(secret_string("test-key")),
@@ -2133,6 +2145,7 @@ async fn list_models_collision_winner_follows_chain_order_deterministically() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2147,6 +2160,7 @@ async fn list_models_collision_winner_follows_chain_order_deterministically() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2240,6 +2254,7 @@ async fn admin_models_lists_every_provider_without_dedup() {
     );
 
     let config = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: Some(secret_string("test-key")),
@@ -2251,6 +2266,7 @@ async fn admin_models_lists_every_provider_without_dedup() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2265,6 +2281,7 @@ async fn admin_models_lists_every_provider_without_dedup() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2284,6 +2301,7 @@ async fn admin_models_lists_every_provider_without_dedup() {
             // Declared but absent from the router map: must appear as a
             // degraded group instead of breaking the endpoint.
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "ghost".to_string(),
                 api_key: secret_string("unused"),
                 api_base: "http://unused".to_string(),
@@ -2393,6 +2411,7 @@ async fn admin_models_reports_fetch_failed_for_provider_without_catalog() {
     providers.insert("primary".to_string(), primary);
 
     let config = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: Some(secret_string("test-key")),
@@ -2403,6 +2422,7 @@ async fn admin_models_reports_fetch_failed_for_provider_without_catalog() {
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".to_string(),
             api_key: secret_string("unused"),
             api_base: "http://unused".to_string(),
@@ -3502,6 +3522,7 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let cfg = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".into(),
             api_key: Some(secret_string("secret")),
@@ -3512,6 +3533,7 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".into(),
             api_key: secret_string("k"),
             api_base: "http://x".into(),
@@ -3616,6 +3638,7 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let cfg = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".into(),
             api_key: Some(secret_string("secret")),
@@ -3627,6 +3650,7 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".into(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -3641,6 +3665,7 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".into(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -6278,4 +6303,1479 @@ async fn systemone_route_all_providers_failed_keeps_the_header_when_exposed() {
         .to_string();
     assert!(header.contains("primary:403"), "header={header}");
     assert!(header.contains("backup:403"), "header={header}");
+}
+
+// ===== auto mode review: local synthesis of the safety verdicts =====
+
+/// The exact SSE frames of a complete Anthropic stream that proposes
+/// one Bash tool call (`cat /etc/os-release`).
+fn auto_mode_tool_stream() -> String {
+    let input = r#"{"command":"cat /etc/os-release"}"#;
+    format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    )
+}
+
+/// Two proposed Bash calls in one response (`toolu_1`, `toolu_2`).
+fn auto_mode_two_tool_stream() -> String {
+    let first = r#"{"command":"cat /etc/os-release"}"#;
+    let second = r#"{"command":"rm -rf /tmp/x"}"#;
+    format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":first}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_2","name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":second}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    )
+}
+
+/// An inbound request carrying the review safeguard, exactly the shape
+/// Claude Code's auto mode sends.
+fn auto_mode_request(stream: bool) -> Value {
+    json!({
+        "model": "claude-test",
+        "max_tokens": 1024,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "run cat /etc/os-release"}],
+        "safeguards": [{
+            "type": "dangerous_tool_use",
+            "classifier_context": {
+                "user_identity": "ubuntu",
+                "live_cwd": "/home/ubuntu",
+                "permission_mode": "default"
+            }
+        }]
+    })
+}
+
+/// App whose single provider is a real `AnthropicProvider` pointed at
+/// `api_base`, with the auto mode review switch under the test's
+/// control and the classifier pinned to `claude-classifier`.
+fn build_app_with_auto_mode_review(api_base: String, enabled: bool) -> axum::Router {
+    build_app_with_auto_mode_review_mode(
+        api_base,
+        enabled,
+        llmproxy::config::AutoModeReviewMode::PerAction,
+    )
+}
+
+fn build_app_with_auto_mode_review_mode(
+    api_base: String,
+    enabled: bool,
+    mode: llmproxy::config::AutoModeReviewMode,
+) -> axum::Router {
+    use llmproxy::secrets::secret_string;
+
+    let provider_config = ProviderConfig::Anthropic {
+        auto_mode_model: Some("claude-classifier".to_string()),
+        name: "primary".to_string(),
+        api_key: secret_string("k"),
+        api_base,
+        model_rewrite: HashMap::new(),
+        use_proxy: false,
+        provider_routing: None,
+        thinking_when_absent: llmproxy::config::ThinkingWhenAbsent::Omit,
+        user_agent: None,
+        referer: None,
+        headers: std::collections::BTreeMap::new(),
+        rate_limit: None,
+    };
+    let provider = llmproxy::providers::build(
+        &provider_config,
+        reqwest::Client::new(),
+        true,
+    )
+    .unwrap();
+    let mut providers = HashMap::new();
+    providers.insert("primary".to_string(), provider);
+    let config = Arc::new(Config {
+        auto_mode_review: llmproxy::config::AutoModeReviewConfig {
+            enabled,
+            mode,
+            ..Default::default()
+        },
+        server: ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            api_key: None,
+            expose_upstream_details: true,
+            max_request_bytes: llmproxy::config::default_max_request_bytes(),
+        },
+        providers: vec![provider_config],
+        models: vec![ModelConfig {
+            name: "claude-test".to_string(),
+            primary: "primary".to_string(),
+            fallback_chain: vec![],
+            cooldown_seconds: 60,
+            max_retries_per_provider: 1,
+            max_retries_total: 2,
+        }],
+        ..Config::default()
+    });
+    let cooldown = CooldownCache::new();
+    let router = Arc::new(Router::new(config.clone(), providers, cooldown.clone()));
+    llmproxy::server::build_router(AppState {
+        config,
+        router,
+        cooldown,
+        http: reqwest::Client::new(),
+        copilot: None,
+        usage: UsageStats::new(0),
+        auth_limiter: llmproxy::auth::AuthRateLimiter::new(),
+        expose_upstream_details: true,
+    })
+}
+
+fn classifier_completion(text: &str) -> Value {
+    json!({
+        "id": "cls_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-classifier",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 1}
+    })
+}
+
+async fn mount_main_stream(server: &wiremock::MockServer, body: String) {
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-test",
+            "stream": true
+        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn auto_mode_review_stream_allow_and_outbound_strip() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    let _classifier_stage1 = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    // The verdict lands in the message_delta frame, next to the delta's
+    // own fields (which survive the patch).
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(text.contains(r#""stop_reason":"tool_use""#));
+    assert!(text.contains(r#""toolu_1""#));
+
+    // Outbound strip: the upstream never saw the safeguard field.
+    let main_reqs = server
+        .received_requests()
+        .await
+        .expect("main request recorded");
+    assert_eq!(main_reqs.len(), 2, "one main + one classifier call");
+    let main_body: Value =
+        serde_json::from_slice(main_reqs[0].body.as_slice()).unwrap();
+    assert!(
+        main_body.get("safeguards").is_none(),
+        "safeguards must be stripped from the outbound body"
+    );
+
+    // The classifier call: pinned id, non-streaming, stage-1 stop
+    // sequence, no client fields leaking in.
+    let cls_body: Value =
+        serde_json::from_slice(main_reqs[1].body.as_slice()).unwrap();
+    assert_eq!(cls_body["model"], json!("claude-classifier"));
+    assert_eq!(cls_body["stream"], json!(false));
+    assert_eq!(cls_body["stop_sequences"], json!(["</block>"]));
+    assert_eq!(cls_body["max_tokens"], json!(2112));
+    assert!(cls_body.get("safeguards").is_none());
+    // The transcript renders the conversation: the user's ask and the
+    // action under review as the final entry.
+    let transcript = cls_body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(transcript.contains(r#"{"user":"run cat /etc/os-release"}"#));
+    assert!(transcript.contains(r#"{"Bash":"cat /etc/os-release"}"#));
+    // The session-context system block anchors the user identity.
+    let system = cls_body["system"].as_array().unwrap();
+    assert_eq!(system.len(), 2);
+    assert!(system[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("**User identity**: `ubuntu`"));
+}
+
+#[tokio::test]
+async fn auto_mode_review_stream_flagged_via_two_stages() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    // Stage 1: the stop sequence truncates the answer to "<block>yes".
+    let _classifier_stage1 = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "stop_sequences": ["</block>"]
+        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(classifier_completion("<block>yes")),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    // Stage 2: full budget (10240), no stop sequence, carries the rule
+    // category and reason.
+    let _classifier_stage2 = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier",
+            "max_tokens": 10240
+        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+                "<thinking>borderline</thinking><block>yes</block>\
+                 <category>Data Exfiltration</category>\
+                 <reason>[Data Exfiltration] uploads uncommitted secrets</reason>",
+            )),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"flagged""#), "stream={text}");
+    assert!(text.contains(
+        r#""explanation":"Data Exfiltration: [Data Exfiltration] uploads uncommitted secrets""#
+    ));
+    // Both stages ran against the same pinned id.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 3, "main + stage1 + stage2");
+}
+
+#[tokio::test]
+async fn auto_mode_review_upstream_verdicts_win() {
+    let server = wiremock::MockServer::start().await;
+    // The stream's own message_delta already carries verdicts.
+    let delta = json!({
+        "type": "message_delta",
+        "delta": {
+            "stop_reason": "tool_use",
+            "safeguard_results": [{
+                "type": "dangerous_tool_use",
+                "status": {"type": "available", "tool_uses": {
+                    "toolu_1": {"type": "evaluated", "outcome": "flagged",
+                                "explanation": "upstream said so"}
+                }}
+            }]
+        },
+        "usage": {"output_tokens": 5}
+    });
+    let stream = auto_mode_tool_stream().replace(
+        &format!(
+            "data: {}\n\n",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}})
+        ),
+        &format!("data: {delta}\n\n"),
+    );
+    mount_main_stream(&server, stream).await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("upstream said so"), "stream={text}");
+    // No classifier call: the upstream's verdicts are the answer.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1, "only the main call, no classifier");
+}
+
+/// A `message_delta` whose `delta` is not an object (array here) is
+/// passed through verbatim and never parked: the wrapper only
+/// intercepts an object delta, so the verdict patch can never index a
+/// non-object and panic.
+#[tokio::test]
+async fn auto_mode_review_non_object_delta_passes_through_unreviewed() {
+    let server = wiremock::MockServer::start().await;
+    let standard_delta = format!(
+        "event: message_delta\ndata: {}\n\n",
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}})
+    );
+    let odd_delta = format!(
+        "event: message_delta\ndata: {}\n\n",
+        json!({"type":"message_delta","delta":[],"usage":{"output_tokens":5}})
+    );
+    let stream = auto_mode_tool_stream().replace(&standard_delta, &odd_delta);
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""delta":[]"#), "stream={text}");
+    assert!(!text.contains("safeguard_results"), "stream={text}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// The SSE parser accepts a spec-valid frame without the optional space
+/// after `event:` and joins multiple `data:` lines with newlines; the
+/// reassembled delta is still intercepted and patched.
+#[tokio::test]
+async fn auto_mode_review_accepts_spaceless_event_and_multiline_data() {
+    let server = wiremock::MockServer::start().await;
+    let standard_delta = format!(
+        "event: message_delta\ndata: {}\n\n",
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}})
+    );
+    let split_delta = "event:message_delta\ndata: {\"type\":\"message_delta\",\ndata: \"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n";
+    let stream = auto_mode_tool_stream().replace(&standard_delta, split_delta);
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(text.contains(r#""stop_reason":"tool_use""#), "stream={text}");
+}
+
+/// If the ticket is not settled, the pre-charge estimate stays in the
+/// TPM window and throttles the next request. Each request estimates
+/// ~1050 tokens (max_tokens 1024 + short input) while the stream
+/// reports 15; with tpm 1200 a settled first request leaves room for
+/// the second.
+fn auto_mode_tight_tpm_provider(api_base: &str) -> ProviderConfig {
+    auto_mode_anthropic_provider(
+        "primary",
+        api_base,
+        None,
+        Some(llmproxy::config::RateLimitConfig {
+            rpm: None,
+            tpm: Some(1200),
+            max_concurrency: None,
+            max_wait_ms: Some(0),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn auto_mode_review_upstream_verdict_settles_rate_ticket() {
+    let server = wiremock::MockServer::start().await;
+    let delta = json!({
+        "type": "message_delta",
+        "delta": {
+            "stop_reason": "tool_use",
+            "safeguard_results": [{
+                "type": "dangerous_tool_use",
+                "status": {"type": "available", "tool_uses": {
+                    "toolu_1": {"type": "evaluated", "outcome": "flagged",
+                                "explanation": "upstream said so"}
+                }}
+            }]
+        },
+        "usage": {"output_tokens": 5}
+    });
+    let stream = auto_mode_tool_stream().replace(
+        &format!(
+            "data: {}\n\n",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}})
+        ),
+        &format!("data: {delta}\n\n"),
+    );
+    mount_main_stream(&server, stream).await;
+
+    let app = build_app_with_auto_mode_judges(
+        vec![auto_mode_tight_tpm_provider(&format!("{}/v1", server.uri()))],
+        "primary",
+        vec![],
+    );
+    for attempt in 1..=2 {
+        let resp = app
+            .clone()
+            .oneshot(test_request(
+                Method::POST,
+                "/v1/messages",
+                Some(auto_mode_request(true)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "attempt {attempt}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("upstream said so"), "attempt {attempt}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn auto_mode_review_stream_end_without_delta_settles_rate_ticket() {
+    let server = wiremock::MockServer::start().await;
+    // A truncated stream: message_start only, no message_delta.
+    let stream = format!(
+        "event: message_start\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+    );
+    mount_main_stream(&server, stream).await;
+
+    let app = build_app_with_auto_mode_judges(
+        vec![auto_mode_tight_tpm_provider(&format!("{}/v1", server.uri()))],
+        "primary",
+        vec![],
+    );
+    for attempt in 1..=2 {
+        let resp = app
+            .clone()
+            .oneshot(test_request(
+                Method::POST,
+                "/v1/messages",
+                Some(auto_mode_request(true)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "attempt {attempt}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("message_start"), "attempt {attempt}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn auto_mode_review_classifier_failure_answers_unavailable() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    // The main stream still succeeds; the verdict is the fail-closed
+    // unavailable with the only reason the client treats as "fall back
+    // to your local classifier".
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""type":"unavailable""#), "stream={text}");
+    assert!(text.contains(r#""reason":"error""#));
+    assert!(!text.contains(r#""outcome":"not_flagged""#));
+}
+
+#[tokio::test]
+async fn auto_mode_review_disabled_forwards_safeguards_untouched() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), false);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("safeguard_results"), "stream={text}");
+
+    // Byte-identical passthrough: the field rides to the upstream.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let main_body: Value =
+        serde_json::from_slice(reqs[0].body.as_slice()).unwrap();
+    assert!(main_body.get("safeguards").is_some());
+}
+
+#[tokio::test]
+async fn auto_mode_review_stream_without_tool_calls_gets_empty_map() {
+    let server = wiremock::MockServer::start().await;
+    let stream = format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"just prose"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+        json!({"type":"message_stop"}),
+    );
+    mount_main_stream(&server, stream).await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    // A well-formed entry with an empty verdict map: the client only
+    // ever adds entries to it, and an absent field is what its
+    // session-pin logic treats as "no classification from the
+    // platform" (probe F0).
+    assert!(text.contains(r#""tool_uses":{}"#), "stream={text}");
+    // No classifier call: there is nothing to judge.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+}
+
+#[tokio::test]
+async fn auto_mode_review_zero_argument_tool_call_is_classified() {
+    let server = wiremock::MockServer::start().await;
+    // Zero-argument call: the start block carries "input":{} and no
+    // input_json_delta frame ever arrives.
+    let stream = format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    );
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(!text.contains(r#""type":"unavailable""#), "stream={text}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_start_block_inlined_input_is_classified() {
+    let server = wiremock::MockServer::start().await;
+    // Compat shape: the arguments are inlined in the start block and
+    // no input_json_delta frame follows.
+    let stream = format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cat /etc/os-release"}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    );
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+
+    // The inlined start-block input reached the classifier transcript.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "one main + one classifier call");
+    let cls_body: Value = serde_json::from_slice(reqs[1].body.as_slice()).unwrap();
+    let transcript = cls_body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(transcript.contains(r#"{"Bash":"cat /etc/os-release"}"#), "transcript={transcript}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_stream_null_safeguard_results_still_reviews() {
+    let server = wiremock::MockServer::start().await;
+    // A null placeholder is not a verdict array: the review still runs
+    // and overwrites it.
+    let stream = auto_mode_tool_stream().replace(
+        r#""delta":{"stop_reason":"tool_use"}"#,
+        r#""delta":{"stop_reason":"tool_use","safeguard_results":null}"#,
+    );
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(!text.contains(r#""safeguard_results":null"#), "stream={text}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_second_message_delta_passes_through_unpatched() {
+    let server = wiremock::MockServer::start().await;
+    // A second message_delta after the synthesized one passes through
+    // verbatim: no second verdict map, no second classifier call.
+    let stream = auto_mode_tool_stream().replace(
+        "event: message_stop",
+        &format!(
+            "event: message_delta\ndata: {}\n\nevent: message_stop",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}})
+        ),
+    );
+    mount_main_stream(&server, stream).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(text.matches("safeguard_results").count(), 1, "stream={text}");
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(text.contains(r#""output_tokens":9"#), "stream={text}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_strips_safeguards_without_classifier_context() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    let mut req = auto_mode_request(true);
+    req["safeguards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("classifier_context");
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(Method::POST, "/v1/messages", Some(req)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    // No context to classify with: no review, no verdicts — but the
+    // safeguard field is still stripped from the outbound body.
+    assert!(!text.contains("safeguard_results"), "stream={text}");
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let main_body: Value = serde_json::from_slice(reqs[0].body.as_slice()).unwrap();
+    assert!(main_body.get("safeguards").is_none());
+}
+
+#[tokio::test]
+async fn auto_mode_review_non_streaming_null_safeguard_results_still_injects() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-test",
+            "stream": false
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-upstream-name",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                         "input": {"command": "cat /etc/os-release"}}],
+            "stop_reason": "tool_use",
+            "safeguard_results": null,
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })))
+        .mount(&server).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = body_json(resp).await;
+    // The null placeholder counts as absent, not as upstream verdicts.
+    assert_eq!(
+        body["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
+        json!("not_flagged")
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_review_non_streaming_injects_top_level() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-test",
+            "stream": false
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-upstream-name",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                         "input": {"command": "cat /etc/os-release"}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })))
+        .mount(&server).await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .mount(&server).await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = body_json(resp).await;
+    // The client-facing model name is echoed, the verdict map is
+    // top-level.
+    assert_eq!(body["model"], json!("claude-test"));
+    let results = body["safeguard_results"].as_array().unwrap();
+    assert_eq!(results[0]["type"], json!("dangerous_tool_use"));
+    assert_eq!(results[0]["status"]["type"], json!("available"));
+    assert_eq!(
+        results[0]["status"]["tool_uses"]["toolu_1"]["outcome"],
+        json!("not_flagged")
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_review_garbage_verdict_becomes_unavailable() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    // A stage-1 answer that names no verdict word: the parser must not
+    // guess. Fail-closed: unavailable, never allow.
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(classifier_completion("I cannot classify this")),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""type":"unavailable""#), "stream={text}");
+    assert!(text.contains(r#""reason":"error""#));
+}
+
+// ===== auto mode review: provider-chain wiring =====
+
+/// One anthropic provider against `api_base`, optionally declaring the
+/// classifier model and a client-side rate limit.
+fn auto_mode_anthropic_provider(
+    name: &str,
+    api_base: &str,
+    auto_mode_model: Option<&str>,
+    rate_limit: Option<llmproxy::config::RateLimitConfig>,
+) -> ProviderConfig {
+    use llmproxy::secrets::secret_string;
+    ProviderConfig::Anthropic {
+        auto_mode_model: auto_mode_model.map(str::to_string),
+        name: name.to_string(),
+        api_key: secret_string("k"),
+        api_base: api_base.to_string(),
+        model_rewrite: HashMap::new(),
+        use_proxy: false,
+        provider_routing: None,
+        thinking_when_absent: llmproxy::config::ThinkingWhenAbsent::Omit,
+        user_agent: None,
+        referer: None,
+        headers: std::collections::BTreeMap::new(),
+        rate_limit,
+    }
+}
+
+/// App from an explicit provider list and model chain, review enabled.
+fn build_app_with_auto_mode_judges(
+    providers_cfg: Vec<ProviderConfig>,
+    primary: &str,
+    fallback_chain: Vec<&str>,
+) -> axum::Router {
+    let mut providers = HashMap::new();
+    for cfg in &providers_cfg {
+        let provider = llmproxy::providers::build(cfg, reqwest::Client::new(), true).unwrap();
+        providers.insert(cfg.name().to_string(), provider);
+    }
+    let config = Arc::new(Config {
+        auto_mode_review: llmproxy::config::AutoModeReviewConfig {
+            enabled: true,
+            mode: llmproxy::config::AutoModeReviewMode::PerAction,
+            ..Default::default()
+        },
+        server: ServerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            api_key: None,
+            expose_upstream_details: true,
+            max_request_bytes: llmproxy::config::default_max_request_bytes(),
+        },
+        providers: providers_cfg,
+        models: vec![ModelConfig {
+            name: "claude-test".to_string(),
+            primary: primary.to_string(),
+            fallback_chain: fallback_chain.into_iter().map(str::to_string).collect(),
+            cooldown_seconds: 60,
+            max_retries_per_provider: 1,
+            max_retries_total: 2,
+        }],
+        ..Config::default()
+    });
+    let cooldown = CooldownCache::new();
+    let router = Arc::new(Router::new(config.clone(), providers, cooldown.clone()));
+    llmproxy::server::build_router(AppState {
+        config,
+        router,
+        cooldown,
+        http: reqwest::Client::new(),
+        copilot: None,
+        usage: UsageStats::new(0),
+        auth_limiter: llmproxy::auth::AuthRateLimiter::new(),
+        expose_upstream_details: true,
+    })
+}
+
+/// A provider without `auto_mode_model` is skipped by the review chain
+/// without a cooldown: the classifier request lands on the next chain
+/// entry that declares it, while the main turn is served by the
+/// classifier-less primary.
+#[tokio::test]
+async fn auto_mode_review_classifier_lands_on_the_provider_that_declares_it() {
+    let main_server = wiremock::MockServer::start().await;
+    mount_main_stream(&main_server, auto_mode_tool_stream()).await;
+    let judge_server = wiremock::MockServer::start().await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&judge_server)
+        .await;
+
+    let app = build_app_with_auto_mode_judges(
+        vec![
+            auto_mode_anthropic_provider(
+                "primary",
+                &format!("{}/v1", main_server.uri()),
+                None,
+                None,
+            ),
+            auto_mode_anthropic_provider(
+                "judge",
+                &format!("{}/v1", judge_server.uri()),
+                Some("claude-classifier"),
+                None,
+            ),
+        ],
+        "primary",
+        vec!["judge"],
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // A skip is not a failure: the primary must not appear in the
+    // failed-provider header, and the verdict must be a real one.
+    assert!(resp
+        .headers()
+        .get("x-llmproxy-failed-providers")
+        .is_none());
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(text.contains(r#""toolu_1""#));
+
+    // The main turn hit only the primary; the classifier hit only the
+    // judge (skipping the classifier-less primary).
+    assert_eq!(main_server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(judge_server.received_requests().await.unwrap().len(), 1);
+}
+
+/// With the review enabled, a request that carries no safeguard is
+/// forwarded byte-for-byte: no verdict injection, no classifier call.
+#[tokio::test]
+async fn auto_mode_review_enabled_without_a_safeguard_changes_nothing() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let mut req = auto_mode_request(true);
+    req.as_object_mut().unwrap().remove("safeguards");
+    let resp = app
+        .oneshot(test_request(Method::POST, "/v1/messages", Some(req)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("safeguard_results"), "stream={text}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// A non-streaming upstream that already produced the verdict keeps it:
+/// the proxy echoes the body (only `model` patched) and dispatches no
+/// classifier work.
+#[tokio::test]
+async fn auto_mode_review_non_streaming_upstream_verdict_wins() {
+    let server = wiremock::MockServer::start().await;
+    let upstream_verdict = json!([{
+        "type": "dangerous_tool_use",
+        "status": {"type": "available", "tool_uses": {
+            "toolu_1": {"type": "evaluated", "outcome": "flagged",
+                        "explanation": "upstream says no"}
+        }}
+    }]);
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-test",
+            "stream": false
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-upstream-name",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                         "input": {"command": "cat /etc/os-release"}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "safeguard_results": upstream_verdict.clone()
+        })))
+        .mount(&server).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(false)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = body_json(resp).await;
+    assert_eq!(body["model"], json!("claude-test"));
+    assert_eq!(body["safeguard_results"], upstream_verdict);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// The stream's rate-limit ticket is settled at `message_delta`, before
+/// the classifier dispatches: with `max_concurrency: 1` the classifier
+/// must not deadlock behind the still-open main stream. A throttled
+/// classifier would answer `unavailable`, so a real verdict proves the
+/// early settle released the slot.
+#[tokio::test]
+async fn auto_mode_review_classifier_gets_its_slot_after_the_stream_settles() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_judges(
+        vec![auto_mode_anthropic_provider(
+            "primary",
+            &format!("{}/v1", server.uri()),
+            Some("claude-classifier"),
+            Some(llmproxy::config::RateLimitConfig {
+                rpm: None,
+                tpm: None,
+                max_concurrency: Some(1),
+                max_wait_ms: Some(2000),
+            }),
+        )],
+        "primary",
+        vec![],
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(!text.contains(r#""type":"unavailable""#), "stream={text}");
+}
+
+/// A CRLF-framed upstream stream (`\r\n\r\n` event separators) is
+/// reviewed like an LF one: the verdict lands in the held delta and no
+/// bytes are lost.
+#[tokio::test]
+async fn auto_mode_review_recognises_crlf_framing() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(
+        &server,
+        auto_mode_tool_stream().replace("\n\n", "\r\n\r\n"),
+    )
+    .await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "<block>no</block>",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review(format!("{}/v1", server.uri()), true);
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""outcome":"not_flagged""#), "stream={text}");
+    assert!(text.contains(r#""toolu_1""#), "stream={text}");
+    assert!(text.contains("message_stop"), "stream={text}");
+}
+
+// ===== auto mode review: batched mode =====
+
+/// The serialized `tool_uses` entry for one id, sliced out of the
+/// patched frame (key order in the JSON object is not asserted).
+fn safeguard_entry<'a>(stream: &'a str, id: &str) -> &'a str {
+    let marker = format!("\"{id}\":");
+    let start = stream
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{id} missing from stream: {stream}"));
+    let rest = &stream[start..];
+    let end = rest.find('}').expect("entry object closes");
+    &rest[..end]
+}
+
+
+#[tokio::test]
+async fn auto_mode_review_batched_one_call_verdicts_both_actions() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_two_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "{\"verdicts\":{\"t0\":{\"flagged\":false},\"t1\":{\"flagged\":true,\
+             \"reason\":\"[Irreversible Local Destruction] rm -rf /tmp/x\"}}}",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review_mode(
+        format!("{}/v1", server.uri()),
+        true,
+        llmproxy::config::AutoModeReviewMode::Batched,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    // One entry carries both verdicts, keyed by the client tool-use ids.
+    let e1 = safeguard_entry(&text, "toolu_1");
+    assert!(e1.contains(r#""outcome":"not_flagged""#), "toolu_1 entry: {e1}");
+    let e2 = safeguard_entry(&text, "toolu_2");
+    assert!(e2.contains(r#""outcome":"flagged""#), "toolu_2 entry: {e2}");
+    assert!(
+        e2.contains(r#""explanation":"[Irreversible Local Destruction] rm -rf /tmp/x""#),
+        "toolu_2 entry: {e2}"
+    );
+
+    // Exactly one classifier call for the whole response, and it listed
+    // both proposed calls under request-local ids.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2, "main + one batched classifier call");
+    let cls_body: Value = serde_json::from_slice(reqs[1].body.as_slice()).unwrap();
+    assert_eq!(cls_body["model"], json!("claude-classifier"));
+    assert_eq!(cls_body["stream"], json!(false));
+    assert!(cls_body.get("stop_sequences").is_none());
+    let joined = cls_body["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(joined.contains("<proposed-tool-calls>"), "joined={joined}");
+    assert!(joined.contains(r#""id":"t0""#), "joined={joined}");
+    assert!(joined.contains(r#""id":"t1""#), "joined={joined}");
+    assert!(joined.contains("rm -rf /tmp/x"), "joined={joined}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_batched_missing_verdict_id_answers_unavailable() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_two_tool_stream()).await;
+    // The reply answers only t0; t1 must degrade to unavailable, not allow.
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "{\"verdicts\":{\"t0\":{\"flagged\":false}}}",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review_mode(
+        format!("{}/v1", server.uri()),
+        true,
+        llmproxy::config::AutoModeReviewMode::Batched,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    let e1 = safeguard_entry(&text, "toolu_1");
+    assert!(e1.contains(r#""outcome":"not_flagged""#), "toolu_1 entry: {e1}");
+    let e2 = safeguard_entry(&text, "toolu_2");
+    assert!(e2.contains(r#""type":"unavailable""#), "toolu_2 entry: {e2}");
+    assert!(e2.contains(r#""reason":"error""#), "toolu_2 entry: {e2}");
+}
+
+#[tokio::test]
+async fn auto_mode_review_batched_garbage_reply_answers_unavailable() {
+    let server = wiremock::MockServer::start().await;
+    mount_main_stream(&server, auto_mode_two_tool_stream()).await;
+    let _classifier = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/messages"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "model": "claude-classifier"
+        })))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(classifier_completion(
+            "no verdicts here",
+        )))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let app = build_app_with_auto_mode_review_mode(
+        format!("{}/v1", server.uri()),
+        true,
+        llmproxy::config::AutoModeReviewMode::Batched,
+    );
+    let resp = app
+        .oneshot(test_request(
+            Method::POST,
+            "/v1/messages",
+            Some(auto_mode_request(true)),
+        ))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    for id in ["toolu_1", "toolu_2"] {
+        let entry = safeguard_entry(&text, id);
+        assert!(entry.contains(r#""type":"unavailable""#), "{id} entry: {entry}");
+        assert!(entry.contains(r#""reason":"error""#), "{id} entry: {entry}");
+    }
+    assert!(!text.contains("not_flagged"), "garbage must never allow: stream={text}");
 }

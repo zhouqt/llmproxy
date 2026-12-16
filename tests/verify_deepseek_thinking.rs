@@ -108,6 +108,7 @@ fn make_anthropic_provider(name: &str, server: &MockServer) -> SharedProvider {
 /// Build a ProviderConfig::Anthropic entry for the given wiremock server.
 fn make_anthropic_config(name: &str, server: &MockServer) -> ProviderConfig {
     ProviderConfig::Anthropic {
+        auto_mode_model: None,
         name: name.to_string(),
         api_key: secret_string("k"),
         api_base: format!("{}/v1", server.uri()),

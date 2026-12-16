@@ -78,6 +78,27 @@ pub struct Config {
     /// `usage::DEFAULT_USAGE_CAPACITY` (100_000).
     #[serde(default = "default_usage_capacity")]
     pub usage_capacity: usize,
+    /// Server-side auto mode review emulation.
+    ///
+    /// Claude Code's auto mode asks the *upstream* to review every tool
+    /// call before it runs (the request carries a `safeguards` array and
+    /// the answer comes back inline as `safeguard_results`). Third-party
+    /// Anthropic-compatible endpoints do not implement that review, so
+    /// the proxy can produce the verdict itself: it runs the tool call
+    /// through a safety classifier and answers the client in the same
+    /// shape the upstream would have.
+    ///
+    /// Off by default. When it is on, the outbound `safeguards` field is
+    /// stripped (the upstream must not see it — a backend that *does*
+    /// implement the review would answer twice) and the proxy answers
+    /// in its place.
+    ///
+    /// Which model does the classifying is a **per-provider** choice
+    /// (`ProviderConfig::auto_mode_model`): a small model per provider
+    /// keeps the review cheap and keeps the main conversation on the
+    /// big model.
+    #[serde(default)]
+    pub auto_mode_review: AutoModeReviewConfig,
     /// Where `${VAR}` placeholders resolve from.
     ///
     /// Absent (the default) means "process environment only" — the
@@ -99,6 +120,7 @@ impl Default for Config {
             providers: Vec::new(),
             models: Vec::new(),
             usage_capacity: default_usage_capacity(),
+            auto_mode_review: AutoModeReviewConfig::default(),
             secrets: SecretsConfig::default(),
         }
     }
@@ -338,6 +360,116 @@ impl RateLimitConfig {
     /// `Config::validate` rejects it.
     fn has_a_limit(&self) -> bool {
         self.rpm.is_some() || self.tpm.is_some() || self.max_concurrency.is_some()
+    }
+}
+
+/// Server-side auto mode review (the `auto_mode_review:` block).
+///
+/// Claude Code's auto mode does not decide locally whether a tool call is
+/// dangerous: it asks the upstream to review the call and reads the
+/// verdict back inline. The proxy can take that role for backends that
+/// do not implement it — it runs the call through a safety classifier
+/// and answers the client in the same shape the upstream would have.
+///
+/// The block holds only the knobs that are genuinely global. Which model
+/// does the classifying is **per provider** (`ProviderConfig::
+/// auto_mode_model`): the cheap model that judges the tool call is not
+/// necessarily the model the operator trusts for the conversation, and a
+/// multi-provider deployment wants a different judge per backend.
+/// How one response's pending tool calls are classified.
+///
+/// `Batched` (default): one classifier call lists every proposed call
+/// under a request-local id and returns one JSON verdict per id.
+/// `PerAction`: the client's own two-stage protocol, one classifier run
+/// per call with the action under review as the transcript's last entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoModeReviewMode {
+    /// One classifier call for the whole response.
+    #[default]
+    Batched,
+    /// One two-stage classifier run per tool call.
+    PerAction,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoModeReviewConfig {
+    /// Whether the proxy produces the review verdict itself.
+    ///
+    /// Off by default. When it is off, the request is forwarded exactly
+    /// as the client sent it (including the `safeguards` field), and the
+    /// upstream's own verdict — or its absence — is what the client sees.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How the pending tool calls of one response are classified.
+    ///
+    /// `batched` (default) sends every proposed call in a single
+    /// classifier request and reads one JSON verdict per request-local
+    /// id back; `per_action` keeps the client's two-stage protocol (one
+    /// run per call, stage 1 pre-filter then stage 2). Both modes are
+    /// fail-safe identically: any failure is `unavailable`, never a
+    /// synthesized allow.
+    #[serde(default)]
+    pub mode: AutoModeReviewMode,
+    /// Budget for the whole review of one response, in milliseconds.
+    ///
+    /// The whole review runs against this one deadline. In `batched`
+    /// mode that is a single classifier call; in `per_action` mode the
+    /// calls run sequentially (each call's stage 1 must finish before
+    /// its stage 2 starts) and calls left when the budget is spent are
+    /// abandoned. A spent
+    /// budget is a **fail-safe**: the verdicts come back `unavailable`,
+    /// and the client falls back to its own local classifier. The value
+    /// must be positive and at most 600000 (10 minutes).
+    #[serde(default = "default_auto_mode_timeout_ms")]
+    pub timeout_ms: u64,
+    /// How many tool calls of one request are reviewed at most.
+    ///
+    /// In `batched` mode the count bounds the proposed-call list of the
+    /// single classifier request; in `per_action` mode every reviewed
+    /// call costs one classifier round trip. Calls beyond the limit are
+    /// answered `unavailable` (the client
+    /// falls back to its local classifier), never silently approved.
+    #[serde(default = "default_auto_mode_max_verdicts")]
+    pub max_verdicts: usize,
+    /// Upper bound on the transcript handed to the classifier, in bytes.
+    ///
+    /// The transcript is the conversation so far, and it grows with the
+    /// session. The classifier only needs the recent tail, so the proxy
+    /// truncates it to this many bytes (oldest first) before sending it.
+    /// Default: 32 KiB.
+    #[serde(default = "default_auto_mode_transcript_max_bytes")]
+    pub transcript_max_bytes: usize,
+}
+
+/// Upper bound for `auto_mode_review.timeout_ms`. The review deadline
+/// is computed as `Instant::now() + timeout`, and a value large enough
+/// to overflow that addition would panic the request task; ten minutes
+/// is far beyond any useful review budget.
+pub(crate) const AUTO_MODE_REVIEW_MAX_TIMEOUT_MS: u64 = 600_000;
+
+fn default_auto_mode_timeout_ms() -> u64 {
+    8_000
+}
+
+fn default_auto_mode_max_verdicts() -> usize {
+    16
+}
+
+fn default_auto_mode_transcript_max_bytes() -> usize {
+    32_768
+}
+
+impl Default for AutoModeReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: AutoModeReviewMode::default(),
+            timeout_ms: default_auto_mode_timeout_ms(),
+            max_verdicts: default_auto_mode_max_verdicts(),
+            transcript_max_bytes: default_auto_mode_transcript_max_bytes(),
+        }
     }
 }
 
@@ -792,6 +924,20 @@ pub enum ProviderConfig {
         /// used when the request is dispatched.
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
+        /// Upstream model id used when this provider serves Claude Code's
+        /// auto mode safety classifier (see `Config::auto_mode_review`).
+        ///
+        /// The value is the **upstream** id and is sent verbatim: it is
+        /// not a client-facing alias and does not go through this
+        /// provider's `model_rewrite` table. A provider without this key
+        /// is skipped locally on the classifier chain (no cooldown, no
+        /// retry budget), so the operator picks the classifying model per
+        /// provider — a Haiku-class model on Copilot, a small open model
+        /// on a MiniMax-compatible backend.
+        ///
+        /// Absent (the default) = this provider never classifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_mode_model: Option<String>,
         /// Whether this provider should route its outbound requests
         /// through the global SOCKS/HTTP proxy. Defaults to `false`
         /// because most providers in the example config work fine
@@ -821,6 +967,20 @@ pub enum ProviderConfig {
         api_base: String,
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
+        /// Upstream model id used when this provider serves Claude Code's
+        /// auto mode safety classifier (see `Config::auto_mode_review`).
+        ///
+        /// The value is the **upstream** id and is sent verbatim: it is
+        /// not a client-facing alias and does not go through this
+        /// provider's `model_rewrite` table. A provider without this key
+        /// is skipped locally on the classifier chain (no cooldown, no
+        /// retry budget), so the operator picks the classifying model per
+        /// provider — a Haiku-class model on Copilot, a small open model
+        /// on a MiniMax-compatible backend.
+        ///
+        /// Absent (the default) = this provider never classifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_mode_model: Option<String>,
         /// Whether this provider should route its outbound requests
         /// through the global SOCKS/HTTP proxy. Defaults to `false`.
         #[serde(default)]
@@ -920,6 +1080,20 @@ pub enum ProviderConfig {
         api_base: String,
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
+        /// Upstream model id used when this provider serves Claude Code's
+        /// auto mode safety classifier (see `Config::auto_mode_review`).
+        ///
+        /// The value is the **upstream** id and is sent verbatim: it is
+        /// not a client-facing alias and does not go through this
+        /// provider's `model_rewrite` table. A provider without this key
+        /// is skipped locally on the classifier chain (no cooldown, no
+        /// retry budget), so the operator picks the classifying model per
+        /// provider — a Haiku-class model on Copilot, a small open model
+        /// on a MiniMax-compatible backend.
+        ///
+        /// Absent (the default) = this provider never classifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_mode_model: Option<String>,
         #[serde(default)]
         use_proxy: bool,
         /// OpenRouter provider routing for this provider: the
@@ -1000,6 +1174,20 @@ pub enum ProviderConfig {
         api_base: String,
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
+        /// Upstream model id used when this provider serves Claude Code's
+        /// auto mode safety classifier (see `Config::auto_mode_review`).
+        ///
+        /// The value is the **upstream** id and is sent verbatim: it is
+        /// not a client-facing alias and does not go through this
+        /// provider's `model_rewrite` table. A provider without this key
+        /// is skipped locally on the classifier chain (no cooldown, no
+        /// retry budget), so the operator picks the classifying model per
+        /// provider — a Haiku-class model on Copilot, a small open model
+        /// on a MiniMax-compatible backend.
+        ///
+        /// Absent (the default) = this provider never classifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_mode_model: Option<String>,
         #[serde(default)]
         use_proxy: bool,
         /// Optional User-Agent override for THIS provider.
@@ -1129,6 +1317,20 @@ pub enum ProviderConfig {
         /// Shared by both endpoints; non-empty = explicit allow-list.
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
+        /// Upstream model id used when this provider serves Claude Code's
+        /// auto mode safety classifier (see `Config::auto_mode_review`).
+        ///
+        /// The value is the **upstream** id and is sent verbatim: it is
+        /// not a client-facing alias and does not go through this
+        /// provider's `model_rewrite` table. A provider without this key
+        /// is skipped locally on the classifier chain (no cooldown, no
+        /// retry budget), so the operator picks the classifying model per
+        /// provider — a Haiku-class model on Copilot, a small open model
+        /// on a MiniMax-compatible backend.
+        ///
+        /// Absent (the default) = this provider never classifies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_mode_model: Option<String>,
         /// OpenRouter routing block, applied per endpoint where that
         /// endpoint's `api_base` is OpenRouter. Ignored (with a one-shot
         /// warning) on an endpoint that speaks the Responses API.
@@ -1350,6 +1552,24 @@ impl ProviderConfig {
             ProviderConfig::Gateway {
                 provider_routing, ..
             } => provider_routing.as_ref(),
+        }
+    }
+
+    /// The provider's optional auto mode classifier model
+    /// (`auto_mode_model:`). `None` when absent — the provider then never
+    /// classifies, and the classifier chain skips it locally.
+    ///
+    /// Only the variants that can serve `/v1/messages` have the key: a
+    /// `systemone` provider speaks the System One protocol and can never
+    /// run the classifier.
+    pub fn auto_mode_model(&self) -> Option<&str> {
+        match self {
+            ProviderConfig::GithubCopilot { auto_mode_model, .. }
+            | ProviderConfig::Anthropic { auto_mode_model, .. }
+            | ProviderConfig::OpenaiCompat { auto_mode_model, .. }
+            | ProviderConfig::OpenaiResponses { auto_mode_model, .. } => auto_mode_model.as_deref(),
+            ProviderConfig::SystemOne { .. } => None,
+            ProviderConfig::Gateway { auto_mode_model, .. } => auto_mode_model.as_deref(),
         }
     }
 }
@@ -1586,6 +1806,73 @@ impl Config {
                 continue;
             };
             validate_provider_routing(p.name(), routing)?;
+        }
+
+        // The auto mode classifier model goes out verbatim as the
+        // upstream model id. An empty value would be sent as the model
+        // name — a request that can only fail upstream — so refuse it at
+        // startup rather than at review time.
+        for p in &self.providers {
+            let Some(model) = p.auto_mode_model() else {
+                continue;
+            };
+            if model.trim().is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "provider '{}': auto_mode_model must not be empty; remove the field to \
+                     stop this provider from serving the auto mode classifier",
+                    p.name()
+                )));
+            }
+        }
+
+        // The auto mode budgets only matter while the review is on. A
+        // zero budget is not "off" — it makes every review end
+        // immediately and every verdict `unavailable` (fail-closed, but
+        // not what an operator means). `enabled: false` is how the
+        // review is turned off.
+        if self.auto_mode_review.enabled {
+            if self.auto_mode_review.timeout_ms == 0 {
+                return Err(ProxyError::Config(
+                    "auto_mode_review.timeout_ms must be greater than 0 (a zero budget makes \
+                     every verdict unavailable; use enabled: false to turn the review off)"
+                        .into(),
+                ));
+            }
+            if self.auto_mode_review.timeout_ms > AUTO_MODE_REVIEW_MAX_TIMEOUT_MS {
+                return Err(ProxyError::Config(format!(
+                    "auto_mode_review.timeout_ms must be at most {AUTO_MODE_REVIEW_MAX_TIMEOUT_MS} \
+                     (a larger value overflows the review deadline)"
+                )));
+            }
+            if self.auto_mode_review.max_verdicts == 0 {
+                return Err(ProxyError::Config(
+                    "auto_mode_review.max_verdicts must be greater than 0 (a zero budget makes \
+                     every verdict unavailable; use enabled: false to turn the review off)"
+                        .into(),
+                ));
+            }
+            if self.auto_mode_review.transcript_max_bytes == 0 {
+                return Err(ProxyError::Config(
+                    "auto_mode_review.transcript_max_bytes must be greater than 0 (a zero budget \
+                     sends the classifier an empty transcript; use enabled: false to turn the \
+                     review off)"
+                        .into(),
+                ));
+            }
+            // Enabled, but no provider can classify: every review ends
+            // up `unavailable`, the client falls back to its own local
+            // classifier, and auto mode degrades to asking a human.
+            if !self
+                .providers
+                .iter()
+                .any(|p| p.auto_mode_model().is_some())
+            {
+                tracing::warn!(
+                    "auto_mode_review is enabled but no provider sets auto_mode_model; every \
+                     review will answer 'unavailable' and the client will fall back to its \
+                     local classifier"
+                );
+            }
         }
 
         // A `gateway` block must describe at least one endpoint; every
@@ -2175,6 +2462,274 @@ models:
     }
 
     #[test]
+    fn auto_mode_review_block_parses_with_its_defaults() {
+        // The block is off by default and every knob has a default, so a
+        // config that never mentions auto mode parses exactly as before.
+        let raw = r#"
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let cfg = Config::parse(raw).expect("parses");
+        assert!(!cfg.auto_mode_review.enabled);
+        assert_eq!(cfg.auto_mode_review.mode, AutoModeReviewMode::Batched);
+        assert_eq!(cfg.auto_mode_review.timeout_ms, 8_000);
+        assert_eq!(cfg.auto_mode_review.max_verdicts, 16);
+        assert_eq!(cfg.auto_mode_review.transcript_max_bytes, 32_768);
+    }
+
+    #[test]
+    fn auto_mode_review_block_reads_explicit_values() {
+        let raw = r#"
+auto_mode_review:
+  enabled: true
+  mode: per_action
+  timeout_ms: 3000
+  max_verdicts: 4
+  transcript_max_bytes: 1024
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let cfg = Config::parse(raw).expect("parses");
+        assert!(cfg.auto_mode_review.enabled);
+        assert_eq!(cfg.auto_mode_review.mode, AutoModeReviewMode::PerAction);
+        assert_eq!(cfg.auto_mode_review.timeout_ms, 3_000);
+        assert_eq!(cfg.auto_mode_review.max_verdicts, 4);
+        assert_eq!(cfg.auto_mode_review.transcript_max_bytes, 1_024);
+        assert_eq!(
+            cfg.providers[0].auto_mode_model(),
+            Some("claude-haiku-5-5")
+        );
+    }
+
+    #[test]
+    fn auto_mode_review_mode_batched_parses_and_unknown_value_is_rejected() {
+        let raw = r#"
+auto_mode_review:
+  enabled: true
+  mode: batched
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let cfg = Config::parse(raw).expect("parses");
+        assert_eq!(cfg.auto_mode_review.mode, AutoModeReviewMode::Batched);
+
+        // A typo'd mode must refuse to start rather than silently fall
+        // back to either dispatch shape.
+        let raw = raw.replace("mode: batched", "mode: batch");
+        let err = Config::parse(&raw).unwrap_err();
+        assert!(format!("{err}").contains("batch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_mode_review_unknown_subfield_is_a_parse_error() {
+        // `deny_unknown_fields` must extend into the block: a typo'd
+        // knob must not silently vanish.
+        let raw = r#"
+auto_mode_review:
+  enabled: true
+  timeout: 3000
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(format!("{err}").contains("timeout"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn auto_mode_model_parses_on_every_provider_that_can_classify() {
+        // The knob is declared per variant (the `deny_unknown_fields`
+        // tagged enum repeats the field), so a variant that forgot it
+        // would surface here as a parse error.
+        let blocks = [
+            r#"
+providers:
+  - name: p
+    type: github_copilot
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            r#"
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            r#"
+providers:
+  - name: p
+    type: openai_compat
+    api_key: sk-test
+    api_base: https://x.example/v1
+    auto_mode_model: smol-4-8
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            r#"
+providers:
+  - name: p
+    type: openai_responses
+    api_key: sk-test
+    api_base: https://x.example/v1
+    auto_mode_model: smol-4-8
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            r#"
+providers:
+  - name: p
+    type: gateway
+    api_key: sk-test
+    openai:
+      api_base: https://x.example/v1
+      api: chat
+    auto_mode_model: smol-4-8
+models:
+  - name: gpt-4
+    primary: p
+"#,
+        ];
+        for raw in blocks {
+            let cfg = Config::parse(raw).unwrap_or_else(|e| panic!("parse failed: {e}"));
+            assert!(
+                cfg.providers[0].auto_mode_model().is_some(),
+                "auto_mode_model missing on {}",
+                cfg.providers[0].type_label()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_mode_model_is_absent_by_default() {
+        // A provider without the key never classifies — the classifier
+        // chain skips it locally.
+        let raw = r#"
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let cfg = Config::parse(raw).expect("parses");
+        assert_eq!(cfg.providers[0].auto_mode_model(), None);
+    }
+
+    #[test]
+    fn empty_auto_mode_model_is_rejected() {
+        // The value goes out verbatim as the upstream model id; an empty
+        // one would be sent as the model name.
+        let raw = r#"
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: ""
+models:
+  - name: gpt-4
+    primary: p
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(
+            format!("{err}").contains("auto_mode_model must not be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn auto_mode_timeout_above_the_ceiling_is_rejected() {
+        let raw = format!(
+            r#"
+auto_mode_review:
+  enabled: true
+  timeout_ms: {}
+providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            AUTO_MODE_REVIEW_MAX_TIMEOUT_MS + 1
+        );
+        let err = Config::parse(&raw).unwrap_err();
+        assert!(
+            format!("{err}").contains("timeout_ms must be at most"),
+            "unexpected error: {err}"
+        );
+        let ok = raw.replace(&(AUTO_MODE_REVIEW_MAX_TIMEOUT_MS + 1).to_string(),
+                             &AUTO_MODE_REVIEW_MAX_TIMEOUT_MS.to_string());
+        let cfg = Config::parse(&ok).expect("ceiling is accepted");
+        assert_eq!(cfg.auto_mode_review.timeout_ms, AUTO_MODE_REVIEW_MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn zero_auto_mode_budgets_are_rejected() {
+        // A zero budget is not "off": it makes every verdict
+        // `unavailable`. `enabled: false` is how the review is turned off.
+        for (block, needle) in [
+            ("  timeout_ms: 0\n", "timeout_ms must be greater than 0"),
+            ("  max_verdicts: 0\n", "max_verdicts must be greater than 0"),
+            (
+                "  transcript_max_bytes: 0\n",
+                "transcript_max_bytes must be greater than 0",
+            ),
+        ] {
+            let raw = format!(
+                r#"
+auto_mode_review:
+  enabled: true
+{block}providers:
+  - name: p
+    type: anthropic
+    api_key: sk-test
+    auto_mode_model: claude-haiku-5-5
+models:
+  - name: gpt-4
+    primary: p
+"#
+            );
+            let err = Config::parse(&raw).unwrap_err();
+            assert!(
+                format!("{err}").contains(needle),
+                "unexpected error for {block}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn env_var_expansion() {
         std::env::set_var("LLMPROXY_TEST_VAR", "hello");
         let expanded = expand_env_vars("key=${LLMPROXY_TEST_VAR}-end");
@@ -2514,6 +3069,7 @@ models:
 
         let no_models = Config {
             providers: vec![ProviderConfig::GithubCopilot {
+                auto_mode_model: None,
                 name: "copilot".to_string(),
                 vscode_version: default_vscode_version(),
                 account_type: default_account_type(),
@@ -2577,6 +3133,7 @@ models:
         fn config_with_key(value: &str) -> Config {
             Config {
                 providers: vec![ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".to_string(),
                     vscode_version: default_vscode_version(),
                     account_type: default_account_type(),
@@ -2689,6 +3246,7 @@ models:
     fn validation_rejects_unknown_fallback() {
         let config = Config {
             providers: vec![ProviderConfig::GithubCopilot {
+                auto_mode_model: None,
                 name: "copilot".to_string(),
                 vscode_version: default_vscode_version(),
                 account_type: default_account_type(),
@@ -2771,6 +3329,7 @@ models:
         let cases: Vec<(ProviderConfig, &str)> = vec![
             (
                 ProviderConfig::GithubCopilot {
+                    auto_mode_model: None,
                     name: "copilot".into(),
                     vscode_version: default_vscode_version(),
                     account_type: default_account_type(),
@@ -2783,6 +3342,7 @@ models:
             ),
             (
                 ProviderConfig::Anthropic {
+                    auto_mode_model: None,
                     name: "router".into(),
                     api_key: secret_string("k"),
                     api_base: "https://example.test/v1".into(),
@@ -2800,6 +3360,7 @@ models:
             ),
             (
                 ProviderConfig::OpenaiCompat {
+                    auto_mode_model: None,
                     name: "compat".into(),
                     api_key: secret_string("k"),
                     api_base: "https://example.test/v1".into(),
@@ -2817,6 +3378,7 @@ models:
             ),
             (
                 ProviderConfig::OpenaiResponses {
+                    auto_mode_model: None,
                     name: "responses".into(),
                     api_key: secret_string("k"),
                     api_base: "https://example.test/v1".into(),
@@ -2846,6 +3408,7 @@ models:
             ),
             (
                 ProviderConfig::Gateway {
+                    auto_mode_model: None,
                     name: "gateway".into(),
                     api_key: Some(secret_string("k")),
                     anthropic: Some(AnthropicEndpoint {
@@ -4284,6 +4847,7 @@ models:
     /// A provider config carrying a recognizable credential.
     fn provider_with_secret() -> ProviderConfig {
         ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "compat".to_string(),
             api_key: secret_string("sk-super-secret-value"),
             api_base: "https://example.test/v1".to_string(),

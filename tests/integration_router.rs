@@ -202,6 +202,7 @@ async fn mock_llm_provider_primary_succeeds_returns_anthropic_response() {
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".to_string(),
             api_key: secret_string("k"),
             api_base: server.uri(),
@@ -283,6 +284,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_429() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -297,6 +299,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_429() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -394,6 +397,7 @@ async fn rate_limit_rpm_exhaustion_falls_back_without_cooldown() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -413,6 +417,7 @@ async fn rate_limit_rpm_exhaustion_falls_back_without_cooldown() {
                 headers: std::collections::BTreeMap::new(),
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -505,6 +510,7 @@ async fn rate_limit_generous_window_serves_every_request_from_primary() {
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".to_string(),
             api_key: secret_string("k"),
             api_base: primary.uri(),
@@ -592,6 +598,7 @@ async fn rate_limit_concurrency_slot_sends_the_second_request_to_backup() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -611,6 +618,7 @@ async fn rate_limit_concurrency_slot_sends_the_second_request_to_backup() {
                 headers: std::collections::BTreeMap::new(),
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -711,6 +719,7 @@ async fn copilot_endpoint_rejection_400_triggers_fallback() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -725,6 +734,7 @@ async fn copilot_endpoint_rejection_400_triggers_fallback() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -816,6 +826,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_402_quota() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -830,6 +841,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_402_quota() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -920,6 +932,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_empty_body_402() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -934,6 +947,7 @@ async fn mock_llm_provider_falls_back_when_primary_returns_empty_body_402() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -1022,6 +1036,7 @@ async fn mock_llm_provider_does_not_fall_back_on_403() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -1036,6 +1051,7 @@ async fn mock_llm_provider_does_not_fall_back_on_403() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -1118,6 +1134,7 @@ async fn mock_llm_provider_chain_exhausted_returns_last_upstream_error() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -1132,6 +1149,7 @@ async fn mock_llm_provider_chain_exhausted_returns_last_upstream_error() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -1247,6 +1265,7 @@ async fn mock_llm_provider_per_provider_retry_three_times_before_chain_advance()
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -1261,6 +1280,7 @@ async fn mock_llm_provider_per_provider_retry_three_times_before_chain_advance()
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -1366,6 +1386,7 @@ async fn http_end_to_end_anthropic_provider_strips_and_succeeds() {
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::Anthropic {
+            auto_mode_model: None,
             name: "deepseek".to_string(),
             api_key: secret_string("k"),
             api_base: format!("{}/v1", server.uri()),
@@ -1486,6 +1507,7 @@ async fn http_end_to_end_anthropic_provider_strip_max_attempts_then_passthrough(
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::Anthropic {
+            auto_mode_model: None,
             name: "deepseek".to_string(),
             api_key: secret_string("k"),
             api_base: format!("{}/v1", server.uri()),
@@ -1555,6 +1577,7 @@ fn build_axum_app(
     // already threads correctly; this fixture now matches.
     let usage = UsageStats::new(8);
     let cfg = Config {
+        auto_mode_review: Default::default(),
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
             api_key: None,
@@ -1646,6 +1669,7 @@ async fn http_end_to_end_primary_succeeds_returns_requested_model_name() {
         wiremock_provider("primary", &upstream),
     );
     let configs = vec![ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("k"),
         api_base: upstream.uri(),
@@ -1725,6 +1749,7 @@ async fn http_end_to_end_hosted_web_search_tool_passes_through_extractor() {
     );
 
     let configs = vec![ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("k"),
         api_base: upstream.uri(),
@@ -1788,6 +1813,7 @@ async fn http_end_to_end_429_falls_back_to_backup_with_failed_providers_header()
     providers.insert("backup".to_string(), wiremock_provider("backup", &backup));
     let configs = vec![
         ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".to_string(),
             api_key: secret_string("k"),
             api_base: primary.uri(),
@@ -1802,6 +1828,7 @@ async fn http_end_to_end_429_falls_back_to_backup_with_failed_providers_header()
             rate_limit: None,
         },
         ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "backup".to_string(),
             api_key: secret_string("k"),
             api_base: backup.uri(),
@@ -1861,6 +1888,7 @@ async fn http_end_to_end_chain_exhausted_returns_status_and_failed_providers_hea
     providers.insert("backup".to_string(), wiremock_provider("backup", &backup));
     let configs = vec![
         ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "primary".to_string(),
             api_key: secret_string("k"),
             api_base: primary.uri(),
@@ -1875,6 +1903,7 @@ async fn http_end_to_end_chain_exhausted_returns_status_and_failed_providers_hea
             rate_limit: None,
         },
         ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
             name: "backup".to_string(),
             api_key: secret_string("k"),
             api_base: backup.uri(),
@@ -2072,6 +2101,7 @@ async fn mock_llm_provider_short_cooldown_for_non_429_upstream_error() {
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -2086,6 +2116,7 @@ async fn mock_llm_provider_short_cooldown_for_non_429_upstream_error() {
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: "http://x".into(),
@@ -2191,6 +2222,7 @@ async fn mock_llm_provider_402_uses_configured_cooldown_seconds_and_skips_primar
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -2205,6 +2237,7 @@ async fn mock_llm_provider_402_uses_configured_cooldown_seconds_and_skips_primar
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -2322,6 +2355,7 @@ async fn mock_llm_provider_subsequent_request_skips_cooldown_provider_directly()
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary.uri(),
@@ -2336,6 +2370,7 @@ async fn mock_llm_provider_subsequent_request_skips_cooldown_provider_directly()
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup.uri(),
@@ -2470,6 +2505,7 @@ async fn mock_llm_provider_skips_provider_with_unsupported_model_via_runtime_400
         secrets: Default::default(),
         providers: vec![
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "primary".to_string(),
                 api_key: secret_string("k"),
                 api_base: primary_server.uri(),
@@ -2484,6 +2520,7 @@ async fn mock_llm_provider_skips_provider_with_unsupported_model_via_runtime_400
                 rate_limit: None,
             },
             ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
                 name: "backup".to_string(),
                 api_key: secret_string("k"),
                 api_base: backup_server.uri(),
@@ -2608,6 +2645,7 @@ async fn output_config_propagation_through_router() {
     let mut providers = HashMap::new();
     providers.insert("primary".to_string(), Arc::new(provider) as SharedProvider);
     let configs = vec![ProviderConfig::OpenaiCompat {
+        auto_mode_model: None,
         name: "primary".to_string(),
         api_key: secret_string("k"),
         api_base,
