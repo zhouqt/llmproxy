@@ -2150,7 +2150,7 @@ mod tests {
         assert_eq!(v["outcome"], "success");
         // usage: None ⇒ field absent (skip_serializing_if); the spec
         // allows the field to be null in JSON but our wire shape
-        // follows CLAUDE.md "field-omission is correctness" — pick
+        // follows AGENTS.md "field-omission is correctness" — pick
         // one and stick to it.
         assert!(v.get("usage").is_none() || v["usage"].is_null());
     }
@@ -2262,7 +2262,7 @@ mod tests {
     // The blocks below were missing from earlier unit tests; they
     // exercise low-traffic branches (overflow guards, malformed
     // shapes, completed-response merging) so region coverage stays
-    // above the 97% bar documented in CLAUDE.md.
+    // above the 97% bar documented in AGENTS.md.
 
     #[test]
     fn thinking_tokens_handles_null_and_overflow() {
