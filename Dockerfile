@@ -40,8 +40,8 @@
 # To move it by hand:
 #   tools/check-base-digests.py --resolve && tools/check-base-digests.py --set <image>@<digest>
 #
-#   rust:1-alpine  → sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87
-#   alpine:3       → sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+#   rust:1-alpine  → sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8
+#   alpine:3       → sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # ---- Stage 0: tools (network) ---------------------------------------------
 # cargo-auditable and cargo-cyclonedx are crates.io products too, and they
@@ -49,14 +49,14 @@
 # they audit. There are only two mitigations: a pinned version and a
 # `--locked` install (which verifies the bytes against the crate's own
 # Cargo.lock). Upgrading either version is an **explicit decision**.
-FROM docker.io/library/rust:1-alpine@sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87 AS tools
+FROM docker.io/library/rust:1-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 AS tools
 RUN cargo install --locked --version 0.7.7 cargo-auditable \
  && cargo install --locked --version 0.5.9 cargo-cyclonedx
 
 # ---- Stage 1: fetch the dependencies (network) ------------------------------
 # `cargo fetch` only downloads and verifies the sha256s from Cargo.lock;
 # it **does not compile** -- so no third-party build.rs runs in this stage.
-FROM docker.io/library/rust:1-alpine@sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87 AS fetch
+FROM docker.io/library/rust:1-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 AS fetch
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 # cargo refuses to parse a manifest with no targets, so the fetch stage
@@ -65,7 +65,7 @@ RUN mkdir -p src && echo 'fn main() {}' > src/main.rs
 RUN cargo fetch --locked
 
 # ---- Stage 2: compile (no network while compiling) -------------------------
-FROM docker.io/library/rust:1-alpine@sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87 AS builder
+FROM docker.io/library/rust:1-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 AS builder
 RUN apk add --no-cache pkgconf openssl-dev
 
 WORKDIR /app
@@ -119,7 +119,7 @@ RUN --network=none cargo cyclonedx --format json --override-filename sbom \
     && mv sbom.json /app/sbom.cdx.json
 
 # ---- Stage 3: runtime ------------------------------------------------------
-FROM docker.io/library/alpine:3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+FROM docker.io/library/alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # tpm2-tools provides tpm2_load/tpm2_unseal; tpm2-tss-tcti-device is the
 # device TCTI the tools need to talk to /dev/tpmrm0. The two are
 # separate packages on Alpine -- installing only the first fails at
