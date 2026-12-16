@@ -213,7 +213,7 @@ version = "0.4.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.granit-parser]]
-version = "2.2.0"
+version = "3.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.h2]]
@@ -353,7 +353,7 @@ version = "0.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.memchr]]
-version = "2.8.3"
+version = "2.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.mime]]
@@ -501,7 +501,7 @@ version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde-saphyr]]
-version = "2.2.0"
+version = "3.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
