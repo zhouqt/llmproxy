@@ -47,7 +47,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 # The digest the Dockerfile pins. Kept literal for the same reason the
 # Dockerfile keeps it literal: a tag that moves is an input that moved.
-RUST_IMAGE=${RUST_IMAGE:-docker.io/library/rust:1-alpine@sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87}
+RUST_IMAGE=${RUST_IMAGE:-docker.io/library/rust:1-alpine@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8}
 
 CARGO_HOME_DIR=${CARGO_HOME_DIR:-/var/tmp/llmproxy-cargo}
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/var/tmp/llmproxy-target}
