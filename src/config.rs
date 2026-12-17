@@ -1603,6 +1603,79 @@ impl ModelConfig {
     }
 }
 
+fn validate_gateway_anthropic_endpoint(
+    name: &str,
+    has_provider_key: bool,
+    ep: &AnthropicEndpoint,
+) -> Result<()> {
+    if ep.api_base.trim().is_empty() {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': anthropic.api_base must not be empty"
+        )));
+    }
+    if ep.api_key.is_none() && !has_provider_key {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': anthropic endpoint has no credential; set \
+             anthropic.api_key or the provider-level api_key"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gateway_openai_endpoint(
+    name: &str,
+    has_provider_key: bool,
+    has_provider_routing: bool,
+    ep: &OpenAiEndpoint,
+) -> Result<()> {
+    if ep.api_base.trim().is_empty() {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': openai.api_base must not be empty"
+        )));
+    }
+    if ep.api_key.is_none() && !has_provider_key {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': openai endpoint has no credential; set \
+             openai.api_key or the provider-level api_key"
+        )));
+    }
+    if ep.reasoning_echo && matches!(ep.api, OpenAiApi::Responses) {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': openai.reasoning_echo has no meaning with \
+             api: responses; remove it or use api: chat"
+        )));
+    }
+    if has_provider_routing && matches!(ep.api, OpenAiApi::Responses) {
+        tracing::warn!(
+            provider = %name,
+            "provider_routing is ignored on the gateway's openai endpoint \
+             (api: responses does not inject the OpenRouter provider object); \
+             the block still applies to the anthropic endpoint when its base \
+             is openrouter.ai"
+        );
+    }
+    Ok(())
+}
+
+fn validate_gateway_systemone_endpoint(
+    name: &str,
+    has_provider_key: bool,
+    ep: &SystemOneEndpoint,
+) -> Result<()> {
+    if ep.api_base.trim().is_empty() {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': systemone.api_base must not be empty"
+        )));
+    }
+    if ep.api_key.is_none() && !has_provider_key {
+        return Err(ProxyError::Config(format!(
+            "provider '{name}': systemone endpoint has no credential; set \
+             systemone.api_key or the provider-level api_key"
+        )));
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let raw = std::fs::read_to_string(path.as_ref())
@@ -1632,12 +1705,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        // An api_key that expanded to "" is not "no auth configured" --
-        // it is auth configured with an empty token, which any client
-        // can satisfy with a bare `Authorization: Bearer `. That is
-        // exactly what a `${VAR}` pointing at a missing secret looks
-        // like, so refuse it instead of starting in a weak state.
+        self.validate_server()?;
+        self.validate_copilot_token_store_keys()?;
+        self.validate_copilot_account_types()?;
+        self.validate_provider_names()?;
+        self.validate_rate_limits()?;
+        self.validate_provider_routings()?;
+        self.validate_auto_mode_models()?;
+        self.validate_auto_mode_review()?;
+        self.validate_gateways()?;
+        self.validate_systemone_providers()?;
+        self.validate_models()
+    }
+
+    fn validate_server(&self) -> Result<()> {
         if let Some(key) = &self.server.api_key {
+            // An api_key that expanded to "" is not "no auth configured":
+            // refuse an empty token instead of accepting any bare Bearer.
             if key.expose_secret().is_empty() {
                 return Err(ProxyError::Config(
                     "server.api_key is empty after ${VAR} expansion; remove the field to disable auth, or point the variable at a value"
@@ -1645,29 +1729,15 @@ impl Config {
                 ));
             }
         } else {
-            // No api_key at all → the proxy serves every request without
-            // authentication (see `auth::require_auth`). That is a
-            // deliberate design choice, but it used to be *silent*, so an
-            // operator who dropped the key (or never set one) could
-            // publish the port and expose every configured provider key
-            // without noticing.
-            //
-            // There is deliberately NO listen-address based refusal here:
-            // the proxy runs containerized, where it must bind a
-            // non-loopback address or published ports can never reach it.
-            // The container-side `listen` is not a trust boundary — the
-            // host-side port publication and the api_key are. The proxy
-            // cannot observe the former from inside the container, so the
-            // only thing it can do is make the weak state loud.
+            // No api_key deliberately disables authentication; warn loudly
+            // because the proxy runs containerized and cannot see whether
+            // the host publishes the port.
             tracing::warn!(
                 "authentication is DISABLED (no server.api_key); any client that can reach the port can use every configured provider key"
             );
         }
-        // A zero body limit is not "unlimited" -- axum has no numeric
-        // unlimited mode, and `DefaultBodyLimit::max(0)` wraps the body
-        // in `Limited::new(body, 0)`, which rejects *every* body that
-        // carries data. Wiring 0 through would make the proxy refuse
-        // every non-empty request, so refuse the configuration instead.
+        // A zero body limit rejects every non-empty body rather than
+        // meaning "unlimited".
         if self.server.max_request_bytes == 0 {
             return Err(ProxyError::Config(
                 "server.max_request_bytes must be greater than 0 (0 is not 'unlimited' -- \
@@ -1681,11 +1751,10 @@ impl Config {
         if self.models.is_empty() {
             return Err(ProxyError::Config("at least one model required".into()));
         }
+        Ok(())
+    }
 
-        // The Copilot token store key must be present-and-well-formed or
-        // absent. An empty value is NOT "no key" — it is a
-        // `${VAR}` pointing at a missing secret, and starting with it
-        // would silently downgrade the store to plaintext.
+    fn validate_copilot_token_store_keys(&self) -> Result<()> {
         for p in &self.providers {
             let ProviderConfig::GithubCopilot {
                 name,
@@ -1709,11 +1778,12 @@ impl Config {
             parse_key(raw)
                 .map_err(|msg| ProxyError::Config(format!("provider '{name}': {msg}")))?;
         }
+        Ok(())
+    }
 
-        // `account_type` is interpolated into the token-host URL
-        // (`https://api.{account_type}.githubcopilot.com`). A typo here
-        // would send the GitHub token to an unintended subdomain, so pin
-        // it to the three hostnames GitHub actually operates (audit L4).
+    fn validate_copilot_account_types(&self) -> Result<()> {
+        // `account_type` is interpolated into the token-host URL, so pin it
+        // to the three hostnames GitHub operates.
         for p in &self.providers {
             let ProviderConfig::GithubCopilot {
                 name, account_type, ..
@@ -1731,16 +1801,12 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
 
-        let provider_names: std::collections::HashSet<&str> =
-            self.providers.iter().map(|p| p.name()).collect();
-
-        // Provider names end up in HTTP response headers
-        // (`x-llmproxy-failed-providers`) and in log lines. A name with
-        // a control character or a non-ASCII byte is not a legal HTTP
-        // header value, so writing it used to panic on the request
-        // path. Pin the names to a conservative character set instead
-        // of sanitizing them at every write site.
+    fn validate_provider_names(&self) -> Result<()> {
+        // Names flow into HTTP response headers and log lines, so require a
+        // header-safe ASCII set.
         for p in &self.providers {
             let name = p.name();
             let ok = !name.is_empty()
@@ -1754,11 +1820,12 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // A `rate_limit` block must carry at least one knob, and every
-        // knob present must be positive. `0` is never "unlimited" — a
-        // zero rpm/tpm/concurrency would reject every request to the
-        // provider, which is a configuration mistake, not a throttle.
+    fn validate_rate_limits(&self) -> Result<()> {
+        // A zero rpm/tpm/concurrency would reject every request, so zero is
+        // never "unlimited".
         for p in &self.providers {
             let Some(rl) = p.rate_limit() else {
                 continue;
@@ -1779,13 +1846,11 @@ impl Config {
                     "provider '{name}': rate_limit.max_concurrency must be at least 1 (0 would reject every request)"
                 )));
             }
-            if let Some(wait) = rl.max_wait_ms {
-                if wait > MAX_WAIT_MS_CEILING {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': rate_limit.max_wait_ms must be at most {MAX_WAIT_MS_CEILING} (got {wait}); \
-                         waiting past one window slide can never buy more capacity"
-                    )));
-                }
+            if let Some(wait) = rl.max_wait_ms.filter(|wait| *wait > MAX_WAIT_MS_CEILING) {
+                return Err(ProxyError::Config(format!(
+                    "provider '{name}': rate_limit.max_wait_ms must be at most {MAX_WAIT_MS_CEILING} (got {wait}); \
+                     waiting past one window slide can never buy more capacity"
+                )));
             }
             if !rl.has_a_limit() {
                 return Err(ProxyError::Config(format!(
@@ -1794,24 +1859,24 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // A `provider_routing` block must say something (an empty block
-        // is a mistake, same rule as an empty `rate_limit: {}`), and
-        // every list/price/threshold it does carry must be meaningful.
-        // None of this is a *reachability* check: whether the policy can
-        // be satisfied is OpenRouter-side data we do not have offline —
-        // the router warns on a 503 instead (plan §6.1).
+    fn validate_provider_routings(&self) -> Result<()> {
+        // An empty provider_routing block is rejected like an empty
+        // rate_limit block; reachability stays an OpenRouter-side question.
         for p in &self.providers {
             let Some(routing) = p.provider_routing() else {
                 continue;
             };
             validate_provider_routing(p.name(), routing)?;
         }
+        Ok(())
+    }
 
-        // The auto mode classifier model goes out verbatim as the
-        // upstream model id. An empty value would be sent as the model
-        // name — a request that can only fail upstream — so refuse it at
-        // startup rather than at review time.
+    fn validate_auto_mode_models(&self) -> Result<()> {
+        // The classifier model goes upstream verbatim; an empty value can
+        // only fail at review time.
         for p in &self.providers {
             let Some(model) = p.auto_mode_model() else {
                 continue;
@@ -1824,64 +1889,59 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // The auto mode budgets only matter while the review is on. A
-        // zero budget is not "off" — it makes every review end
-        // immediately and every verdict `unavailable` (fail-closed, but
-        // not what an operator means). `enabled: false` is how the
-        // review is turned off.
-        if self.auto_mode_review.enabled {
-            if self.auto_mode_review.timeout_ms == 0 {
-                return Err(ProxyError::Config(
-                    "auto_mode_review.timeout_ms must be greater than 0 (a zero budget makes \
-                     every verdict unavailable; use enabled: false to turn the review off)"
-                        .into(),
-                ));
-            }
-            if self.auto_mode_review.timeout_ms > AUTO_MODE_REVIEW_MAX_TIMEOUT_MS {
-                return Err(ProxyError::Config(format!(
-                    "auto_mode_review.timeout_ms must be at most {AUTO_MODE_REVIEW_MAX_TIMEOUT_MS} \
-                     (a larger value overflows the review deadline)"
-                )));
-            }
-            if self.auto_mode_review.max_verdicts == 0 {
-                return Err(ProxyError::Config(
-                    "auto_mode_review.max_verdicts must be greater than 0 (a zero budget makes \
-                     every verdict unavailable; use enabled: false to turn the review off)"
-                        .into(),
-                ));
-            }
-            if self.auto_mode_review.transcript_max_bytes == 0 {
-                return Err(ProxyError::Config(
-                    "auto_mode_review.transcript_max_bytes must be greater than 0 (a zero budget \
-                     sends the classifier an empty transcript; use enabled: false to turn the \
-                     review off)"
-                        .into(),
-                ));
-            }
-            // Enabled, but no provider can classify: every review ends
-            // up `unavailable`, the client falls back to its own local
-            // classifier, and auto mode degrades to asking a human.
-            if !self
-                .providers
-                .iter()
-                .any(|p| p.auto_mode_model().is_some())
-            {
-                tracing::warn!(
-                    "auto_mode_review is enabled but no provider sets auto_mode_model; every \
-                     review will answer 'unavailable' and the client will fall back to its \
-                     local classifier"
-                );
-            }
+    fn validate_auto_mode_review(&self) -> Result<()> {
+        // A zero budget is not "off": it makes every review unavailable.
+        if !self.auto_mode_review.enabled {
+            return Ok(());
         }
+        if self.auto_mode_review.timeout_ms == 0 {
+            return Err(ProxyError::Config(
+                "auto_mode_review.timeout_ms must be greater than 0 (a zero budget makes \
+                 every verdict unavailable; use enabled: false to turn the review off)"
+                    .into(),
+            ));
+        }
+        if self.auto_mode_review.timeout_ms > AUTO_MODE_REVIEW_MAX_TIMEOUT_MS {
+            return Err(ProxyError::Config(format!(
+                "auto_mode_review.timeout_ms must be at most {AUTO_MODE_REVIEW_MAX_TIMEOUT_MS} \
+                 (a larger value overflows the review deadline)"
+            )));
+        }
+        if self.auto_mode_review.max_verdicts == 0 {
+            return Err(ProxyError::Config(
+                "auto_mode_review.max_verdicts must be greater than 0 (a zero budget makes \
+                 every verdict unavailable; use enabled: false to turn the review off)"
+                    .into(),
+            ));
+        }
+        if self.auto_mode_review.transcript_max_bytes == 0 {
+            return Err(ProxyError::Config(
+                "auto_mode_review.transcript_max_bytes must be greater than 0 (a zero budget \
+                 sends the classifier an empty transcript; use enabled: false to turn the \
+                 review off)"
+                    .into(),
+            ));
+        }
+        if !self
+            .providers
+            .iter()
+            .any(|p| p.auto_mode_model().is_some())
+        {
+            tracing::warn!(
+                "auto_mode_review is enabled but no provider sets auto_mode_model; every \
+                 review will answer 'unavailable' and the client will fall back to its \
+                 local classifier"
+            );
+        }
+        Ok(())
+    }
 
-        // A `gateway` block must describe at least one endpoint; every
-        // configured endpoint must carry a non-empty api_base and resolve
-        // to a credential (its own override, else the provider-level
-        // key); and the Chat-only knob must not be paired with the
-        // Responses API. An **empty** `${VAR}` expansion is deliberately
-        // accepted, matching the existing provider types (only
-        // `server.api_key` rejects an empty value).
+    fn validate_gateways(&self) -> Result<()> {
+        // A gateway needs at least one endpoint; each endpoint needs a base
+        // URL and a credential. Empty ${VAR} expansions stay accepted here.
         for p in &self.providers {
             let ProviderConfig::Gateway {
                 name,
@@ -1900,71 +1960,28 @@ impl Config {
                     "provider '{name}': gateway requires at least one of 'anthropic:' or 'openai:'"
                 )));
             }
+            let has_provider_key = api_key.is_some();
             if let Some(ep) = anthropic {
-                if ep.api_base.trim().is_empty() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': anthropic.api_base must not be empty"
-                    )));
-                }
-                if ep.api_key.is_none() && api_key.is_none() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': anthropic endpoint has no credential; set \
-                         anthropic.api_key or the provider-level api_key"
-                    )));
-                }
+                validate_gateway_anthropic_endpoint(name, api_key.is_some(), ep)?;
             }
             if let Some(ep) = openai {
-                if ep.api_base.trim().is_empty() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': openai.api_base must not be empty"
-                    )));
-                }
-                if ep.api_key.is_none() && api_key.is_none() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': openai endpoint has no credential; set \
-                         openai.api_key or the provider-level api_key"
-                    )));
-                }
-                if ep.reasoning_echo && matches!(ep.api, OpenAiApi::Responses) {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': openai.reasoning_echo has no meaning with \
-                         api: responses; remove it or use api: chat"
-                    )));
-                }
-                // D6: the Responses passthrough never injects the
-                // OpenRouter `provider` object (the old `openai_responses`
-                // type rejects the key outright). A gateway accepts the
-                // shared block for its Anthropic side but must say that
-                // this endpoint ignores it — warning, not silence.
-                if provider_routing.is_some() && matches!(ep.api, OpenAiApi::Responses) {
-                    tracing::warn!(
-                        provider = %name,
-                        "provider_routing is ignored on the gateway's openai endpoint \
-                         (api: responses does not inject the OpenRouter provider object); \
-                         the block still applies to the anthropic endpoint when its base \
-                         is openrouter.ai"
-                    );
-                }
+                validate_gateway_openai_endpoint(
+                    name,
+                    has_provider_key,
+                    provider_routing.is_some(),
+                    ep,
+                )?;
             }
             if let Some(ep) = systemone {
-                if ep.api_base.trim().is_empty() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': systemone.api_base must not be empty"
-                    )));
-                }
-                if ep.api_key.is_none() && api_key.is_none() {
-                    return Err(ProxyError::Config(format!(
-                        "provider '{name}': systemone endpoint has no credential; set \
-                         systemone.api_key or the provider-level api_key"
-                    )));
-                }
+                validate_gateway_systemone_endpoint(name, has_provider_key, ep)?;
             }
         }
+        Ok(())
+    }
 
-        // A standalone `systemone` provider derives its whole endpoint URL
-        // from `api_base`, so an explicitly empty value can never work.
-        // (The default is the official API.) An empty `api_key` stays
-        // accepted, matching every other provider type.
+    fn validate_systemone_providers(&self) -> Result<()> {
+        // A standalone systemone provider derives its URL from api_base; an
+        // explicitly empty value can never work.
         for p in &self.providers {
             let ProviderConfig::SystemOne { name, api_base, .. } = p else {
                 continue;
@@ -1976,7 +1993,12 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
 
+    fn validate_models(&self) -> Result<()> {
+        let provider_names: std::collections::HashSet<&str> =
+            self.providers.iter().map(|p| p.name()).collect();
         for m in &self.models {
             if !provider_names.contains(m.primary.as_str()) {
                 return Err(ProxyError::Config(format!(
