@@ -51,7 +51,7 @@ The proxy classifies the pending `tool_use` blocks on a provider's
   eligible actions run concurrently; each action finishes stage 1 before
   deciding whether to run stage 2, and all share one absolute `timeout_ms`
   deadline. Verdicts fill indexed slots, so output order stays the original
-  action order regardless of completion order, while usage rows and INFO logs
+  action order regardless of completion order, while usage rows and DEBUG logs
   can interleave in completion order.
 
 Real-log replay (155 actions, 56 responses) measured batched recognition on par
@@ -119,3 +119,24 @@ provider for the parent request too (cooldown is keyed by provider name).
 The classifier request is our own template, so an upstream `Advance`/`Abort`
 outcome just ends the attempt — there is no client-facing error path and never a
 fabricated verdict.
+
+Its reasoning posture is pinned and never inherited: the client's `thinking` /
+`output_config` belong to the main model and are absent from the classifier
+template, and the backend's default reasoning level must not apply either.
+Providers on the Anthropic dialect (`type: anthropic`, or a gateway with an
+`anthropic:` side) keep their own `thinking_when_absent` policy: `disabled`
+switches thinking off, `effort_low` pins the cheapest effort the backend
+accepts (MiniMax forces thinking on and rejects
+`thinking:{"type":"disabled"}`), `omit` sends neither field. Providers that
+speak only the OpenAI dialect (`github_copilot`, `openai_compat`,
+`openai_responses`, a gateway with no `anthropic:` side) have no such policy,
+so the proxy pins `output_config.effort = "low"` → `reasoning_effort: "low"` —
+never `none`, which o-series / gpt-5 / Kimi K3 reject. A 400 that names the
+pinned effort strips exactly that field and retries once, mirroring the
+provider's injected-parameter fallback.
+
+The review deadline is reported by where it bit: the WARN's `skipped` entries
+read `name:deadline` (budget already spent when the provider was reached —
+nothing dispatched), `name:deadline_wait` (budget spent while waiting for a
+rate-limit ticket — the upstream was never called) or `name:deadline_call`
+(the upstream call was in flight and got cut off).

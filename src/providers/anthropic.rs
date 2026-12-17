@@ -968,7 +968,10 @@ fn has_thinking_param_error(body: &str) -> bool {
 /// it must NOT arm this fallback, and it cannot: `effort_low` never
 /// sends `thinking`, so such an error can only be triggered by a
 /// client-sent field, for which no rollback is armed.
-fn has_effort_param_error(body: &str) -> bool {
+///
+/// Shared with the auto mode classifier, which pins the effort on its
+/// own outbound body and strips it on a matching 400.
+pub(crate) fn has_effort_param_error(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     (lower.contains("effort") || lower.contains("output_config")) && has_rejection_verb(&lower)
 }

@@ -389,6 +389,15 @@ pub enum AutoModeReviewMode {
     PerAction,
 }
 
+impl AutoModeReviewMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Batched => "batched",
+            Self::PerAction => "per_action",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoModeReviewConfig {
@@ -1315,6 +1324,37 @@ impl ProviderConfig {
             | ProviderConfig::OpenaiResponses { auto_mode_model, .. } => auto_mode_model.as_deref(),
             ProviderConfig::SystemOne { .. } => None,
             ProviderConfig::Gateway { auto_mode_model, .. } => auto_mode_model.as_deref(),
+        }
+    }
+
+    /// The provider's reasoning-posture policy, when the provider serves
+    /// a request in the **Anthropic** dialect; `None` when it speaks
+    /// only the OpenAI dialect.
+    ///
+    /// The Anthropic dialect has one policy (`thinking_when_absent:`)
+    /// and one vocabulary (`thinking` / `output_config.effort`); the
+    /// OpenAI dialect has neither — its reasoning knob is
+    /// `reasoning_effort`, and the legal values differ per upstream
+    /// (`none` is rejected by o-series / gpt-5 / Kimi K3). A gateway
+    /// that has an `anthropic:` side answers `/v1/messages` requests
+    /// there, so its anthropic-side policy is the one that applies.
+    ///
+    /// Callers that author their own outbound body (the auto mode
+    /// classifier) use this to decide whether the provider already owns
+    /// the request's reasoning posture or whether they have to pin one.
+    pub fn thinking_policy(&self) -> Option<ThinkingWhenAbsent> {
+        match self {
+            ProviderConfig::Anthropic {
+                thinking_when_absent,
+                ..
+            } => Some(*thinking_when_absent),
+            ProviderConfig::Gateway { anthropic, .. } => {
+                anthropic.as_ref().map(|ep| ep.thinking_when_absent)
+            }
+            ProviderConfig::GithubCopilot { .. }
+            | ProviderConfig::OpenaiCompat { .. }
+            | ProviderConfig::OpenaiResponses { .. }
+            | ProviderConfig::SystemOne { .. } => None,
         }
     }
 }
@@ -4823,8 +4863,61 @@ models:
         }
     }
 
-    // ── secrets overlay ────────────────────────────────────────────
+    /// The reasoning-posture policy exists only in the Anthropic
+    /// dialect: the OpenAI dialect spells the same knob
+    /// `reasoning_effort` and has no per-provider policy for it. A
+    /// gateway answers `/v1/messages` requests on its anthropic side,
+    /// so that side's policy is the one that applies.
+    #[test]
+    fn thinking_policy_covers_the_anthropic_dialect_only() {
+        let raw = r#"
+providers:
+  - name: anth
+    type: anthropic
+    api_key: k
+    api_base: https://x.example/anthropic
+    thinking_when_absent: effort_low
+  - name: gw
+    type: gateway
+    api_key: k
+    anthropic:
+      api_base: https://x.example/anthropic
+      thinking_when_absent: omit
+    openai:
+      api_base: https://x.example/v1
+      api: chat
+  - name: gw_openai_only
+    type: gateway
+    api_key: k
+    openai:
+      api_base: https://x.example/v1
+      api: chat
+  - name: compat
+    type: openai_compat
+    api_key: k
+    api_base: https://x.example/v1
+  - name: cp
+    type: github_copilot
+models:
+  - name: m
+    primary: anth
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        let policy = |name: &str| {
+            cfg.providers
+                .iter()
+                .find(|p| p.name() == name)
+                .expect("provider present")
+                .thinking_policy()
+        };
+        assert_eq!(policy("anth"), Some(ThinkingWhenAbsent::EffortLow));
+        assert_eq!(policy("gw"), Some(ThinkingWhenAbsent::Omit));
+        assert_eq!(policy("gw_openai_only"), None);
+        assert_eq!(policy("compat"), None);
+        assert_eq!(policy("cp"), None);
+    }
 
+    // ── secrets overlay ────────────────────────────────────────────
     /// A minimal config whose provider key comes from `${<var>}`.
     ///
     /// Each test uses its own variable name: the process environment

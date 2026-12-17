@@ -740,7 +740,7 @@ enum CandidateAdmission<Prepared> {
         prepared: Prepared,
     },
     Unmappable,
-    Skipped,
+    Skipped(&'static str),
 }
 
 enum TicketAcquisition {
@@ -753,13 +753,27 @@ enum ConsumedResponse<Output> {
         output: Output,
         retained_ticket: Option<RateTicket>,
     },
-    Unusable,
+    Unusable(&'static str),
 }
 
 enum WalkOutcome<Output> {
     Success(WalkSuccess<Output>),
     Error(ProxyError),
-    NoVerdict { attempts: Vec<RouteStep> },
+    NoVerdict {
+        attempts: Vec<RouteStep>,
+        // Per-provider reasons that produced no verdict. Unlike
+        // `attempts` (upstream HTTP failures only), this records local
+        // skips and outcomes that leave no `RouteStep`, so the WARN
+        // below explains why a chain ended empty instead of implying
+        // nothing was tried.
+        skipped: Vec<String>,
+        deadline_expired: bool,
+        // Sanitized display of the last failed attempt's error, kept
+        // alongside the status-only `attempts` so the terminal WARN
+        // explains deterministic aborts (413/415/422) whose body never
+        // enters `attempts`.
+        last_error: Option<String>,
+    },
 }
 
 struct WalkSuccess<Output> {
@@ -832,7 +846,8 @@ async fn admit_client_route(
             prepared: (),
         },
         ChainEntry::Unmappable => CandidateAdmission::Unmappable,
-        ChainEntry::Cooling | ChainEntry::Unknown => CandidateAdmission::Skipped,
+        ChainEntry::Cooling => CandidateAdmission::Skipped("cooldown"),
+        ChainEntry::Unknown => CandidateAdmission::Skipped("unconfigured"),
     }
 }
 
@@ -1269,6 +1284,9 @@ struct AutoClassifierCall {
     classifier_model: String,
     outbound: MessagesRequest,
     rewrite: HashMap<String, String>,
+    /// Whether the proxy pinned the reasoning effort on this outbound
+    /// body. Only then may a matching 400 strip it again.
+    pinned_reasoning: bool,
 }
 
 struct AutoModeDriver<'a> {
@@ -1308,10 +1326,10 @@ impl RouteDriver for AutoModeDriver<'_> {
                 provider = provider_name,
                 "auto mode classifier: provider cooling down; skipping"
             );
-            return CandidateAdmission::Skipped;
+            return CandidateAdmission::Skipped("cooldown");
         }
         let Some(provider) = router.providers.get(provider_name).cloned() else {
-            return CandidateAdmission::Skipped;
+            return CandidateAdmission::Skipped("unconfigured");
         };
         let Some(classifier_model) = router
             .cfg
@@ -1323,18 +1341,29 @@ impl RouteDriver for AutoModeDriver<'_> {
                 provider = provider_name,
                 "auto mode classifier: provider has no auto_mode_model; skipping"
             );
-            return CandidateAdmission::Skipped;
+            return CandidateAdmission::Skipped("no_auto_mode_model");
         };
         let rewrite =
             HashMap::from([(classifier_model.clone(), classifier_model.clone())]);
         let mut outbound = self.template.clone();
         outbound.model = classifier_model.clone();
+        // The classifier request is proxy-authored, so it must not
+        // inherit a reasoning posture: the Anthropic dialect's provider
+        // policy owns it, the OpenAI dialect has no such policy, so the
+        // cheapest portable effort is pinned there instead.
+        let policy = router
+            .cfg
+            .find_provider(provider_name)
+            .and_then(|provider| provider.thinking_policy());
+        let pinned_reasoning =
+            crate::auto_mode::apply_classifier_reasoning(&mut outbound, policy);
         CandidateAdmission::Ready {
             provider,
             prepared: AutoClassifierCall {
                 classifier_model,
                 outbound,
                 rewrite,
+                pinned_reasoning,
             },
         }
     }
@@ -1360,14 +1389,29 @@ impl RouteDriver for AutoModeDriver<'_> {
     ) -> Result<AutoModeResponse> {
         let started_at = crate::timestamp::Timestamp::now();
         let wall = Instant::now();
-        provider
+        let result = provider
             .complete(&prepared.outbound, &prepared.rewrite)
-            .await
-            .map(|output| AutoModeResponse {
-                output,
-                started_at,
-                elapsed_ms: wall.elapsed().as_millis() as u64,
-            })
+            .await;
+        let result = match result {
+            // The upstream rejects the effort knob this proxy pinned:
+            // strip it and retry once, the same fail-safe the provider
+            // applies to its own injected parameters. Only the field
+            // this proxy added is ever removed.
+            Err(error) if prepared.pinned_reasoning && rejects_effort_param(&error) => {
+                let mut stripped = prepared.outbound.clone();
+                stripped.output_config = None;
+                tracing::debug!(
+                    "auto mode classifier: upstream rejected the pinned effort; retrying without it"
+                );
+                provider.complete(&stripped, &prepared.rewrite).await
+            }
+            other => other,
+        };
+        result.map(|output| AutoModeResponse {
+            output,
+            started_at,
+            elapsed_ms: wall.elapsed().as_millis() as u64,
+        })
     }
 
     fn consume_response(
@@ -1392,7 +1436,7 @@ impl RouteDriver for AutoModeDriver<'_> {
                         elapsed_ms = response.elapsed_ms,
                         "auto mode classifier: upstream returned no text content; trying the next provider"
                     );
-                    return ConsumedResponse::Unusable;
+                    return ConsumedResponse::Unusable("no_text");
                 };
                 ConsumedResponse::Accepted {
                     output: crate::auto_mode::ClassifiedCall {
@@ -1411,14 +1455,15 @@ impl RouteDriver for AutoModeDriver<'_> {
                     provider = provider_name,
                     "auto mode classifier: provider returned a stream for a non-streaming call; skipping"
                 );
-                ConsumedResponse::Unusable
+                ConsumedResponse::Unusable("unexpected_stream")
             }
         }
     }
 
-    fn on_throttled(&self, provider_name: &str, _throttled: &Throttled) {
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
         tracing::debug!(
             provider = provider_name,
+            eta_ms = throttled.eta.as_millis() as u64,
             "auto mode classifier: provider locally throttled; skipping"
         );
     }
@@ -1428,6 +1473,21 @@ impl RouteDriver for AutoModeDriver<'_> {
             provider = provider_name,
             "auto mode classifier: review budget expired while waiting for the rate limiter"
         );
+    }
+}
+
+/// Whether an upstream error is a 400 that blames the effort knob the
+/// auto mode classifier pinned on its own outbound body.
+///
+/// Same matcher the provider uses for its own injected `output_config`
+/// (a name reference plus a rejection verb, and nothing looser) — a
+/// 400 that merely mentions the word is not enough.
+fn rejects_effort_param(error: &ProxyError) -> bool {
+    match error {
+        ProxyError::Upstream { status: 400, body } => {
+            crate::providers::anthropic::has_effort_param_error(body)
+        }
+        _ => false,
     }
 }
 
@@ -1442,6 +1502,8 @@ impl Router {
         let mut last_error: Option<ProxyError> = None;
         let mut tried: Vec<String> = Vec::new();
         let mut unmappable: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut deadline_expired = false;
         let chain: Vec<String> = model.chain().map(String::from).collect();
         let token_estimate = driver.token_estimate(self, &chain);
 
@@ -1459,7 +1521,10 @@ impl Router {
                     unmappable.push(name.clone());
                     continue;
                 }
-                CandidateAdmission::Skipped => continue,
+                CandidateAdmission::Skipped(reason) => {
+                    skipped.push(format!("{name}:{reason}"));
+                    continue;
+                }
             };
             if policy.report_fallbacks && !attempts.is_empty() {
                 let last = attempts.last().expect("non-empty checked above");
@@ -1472,10 +1537,12 @@ impl Router {
             }
 
             let mut pending_cooldown: Option<PendingCooldown> = None;
-            let mut deadline_expired = false;
             for _ in 0..policy.attempts_per_provider {
                 if let Some(deadline) = policy.deadline {
                     if Instant::now() >= deadline {
+                        // The budget was already spent when this provider
+                        // was reached: nothing was dispatched.
+                        skipped.push(format!("{name}:deadline"));
                         deadline_expired = true;
                         break;
                     }
@@ -1493,6 +1560,10 @@ impl Router {
                             Ok(acquisition) => acquisition,
                             Err(_) => {
                                 driver.on_ticket_acquire_timeout(name);
+                                // The budget ran out while the request
+                                // queued for a rate-limit slot: the
+                                // upstream was never called.
+                                skipped.push(format!("{name}:deadline_wait"));
                                 deadline_expired = true;
                                 break;
                             }
@@ -1504,6 +1575,7 @@ impl Router {
                     TicketAcquisition::Acquired(ticket) => ticket,
                     TicketAcquisition::Throttled(throttled) => {
                         driver.on_throttled(name, &throttled);
+                        skipped.push(format!("{name}:throttled"));
                         if matches!(policy.throttled, ThrottleReporting::PushLocalSkipStep) {
                             attempts.push(RouteStep::LocalSkip {
                                 provider: name.clone(),
@@ -1524,6 +1596,10 @@ impl Router {
                         {
                             Ok(result) => result,
                             Err(_) => {
+                                // The upstream call was in flight when the
+                                // budget expired: it was dispatched and
+                                // cut off.
+                                skipped.push(format!("{name}:deadline_call"));
                                 deadline_expired = true;
                                 break;
                             }
@@ -1546,7 +1622,10 @@ impl Router {
                                     retained_ticket,
                                 });
                             }
-                            ConsumedResponse::Unusable => break,
+                            ConsumedResponse::Unusable(reason) => {
+                                skipped.push(format!("{name}:{reason}"));
+                                break;
+                            }
                         }
                     }
                     Err(error) => {
@@ -1597,6 +1676,14 @@ impl Router {
                                     return WalkOutcome::Error(error);
                                 }
                                 AbortAction::AdvanceProvider => {
+                                    // Not recorded in `attempts`; surface
+                                    // the provider in the terminal WARN so
+                                    // the chain does not look untried.
+                                    let detail = crate::util::summarize_for_log(
+                                        &error.to_string(),
+                                        "<empty error message>",
+                                    );
+                                    skipped.push(format!("{name}:rejected({detail})"));
                                     last_error = Some(error);
                                     break;
                                 }
@@ -1616,13 +1703,24 @@ impl Router {
                     .filter(|step| step.is_upstream_failure())
                     .count();
                 if failed_count >= failure_budget {
+                    skipped.push("retry_budget_exhausted".to_string());
                     break 'chain;
                 }
             }
         }
 
         match policy.terminal {
-            TerminalPolicy::NoVerdict => WalkOutcome::NoVerdict { attempts },
+            TerminalPolicy::NoVerdict => {
+                let last_error = last_error.map(|error| {
+                    crate::util::summarize_for_log(&error.to_string(), "<empty error message>")
+                });
+                WalkOutcome::NoVerdict {
+                    attempts,
+                    skipped,
+                    deadline_expired,
+                    last_error,
+                }
+            }
             TerminalPolicy::ClientErrors { protocol_api_name } => {
                 if let Some(error) = last_error {
                     return WalkOutcome::Error(ProxyError::AllProvidersFailed {
@@ -2127,14 +2225,25 @@ impl Router {
                 }
                 Some(success.output)
             }
-            WalkOutcome::NoVerdict { attempts } => {
+            WalkOutcome::NoVerdict {
+                attempts,
+                skipped,
+                deadline_expired,
+                last_error,
+            } => {
+                let failed_providers: Vec<String> = attempts
+                    .iter()
+                    .filter(|step| step.is_upstream_failure())
+                    .map(RouteStep::render)
+                    .collect();
                 tracing::warn!(
                     model = %model_cfg.name,
-                    attempts = attempts
-                        .iter()
-                        .filter(|step| step.is_upstream_failure())
-                        .count(),
-                    "auto mode classifier: no eligible provider produced a verdict; all pending actions will be unavailable"
+                    attempts = failed_providers.len(),
+                    failed_providers = %failed_providers.join(","),
+                    skipped = %skipped.join(","),
+                    deadline_expired,
+                    last_error = %last_error.as_deref().unwrap_or(""),
+                    "auto mode classifier: no eligible provider produced a verdict; actions awaiting this classifier call will be unavailable"
                 );
                 None
             }
@@ -7818,6 +7927,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_mode_classify_throttled_locally_returns_none_without_calling() {
+        let capture = crate::tracing_capture::TracingCapture::install();
         let p = Arc::new(ScriptedProvider::new("p", vec![], Duration::ZERO));
         let mut providers = HashMap::new();
         providers.insert("p".to_string(), p.clone() as SharedProvider);
@@ -7841,6 +7951,12 @@ mod tests {
             .await;
         assert!(result.is_none());
         assert_eq!(p.call_count.load(Ordering::SeqCst), 0);
+        let log = capture.take();
+        assert!(
+            log.contains("auto mode classifier: provider locally throttled; skipping"),
+            "expected the throttle debug line, got:\n{log}"
+        );
+        assert!(log.contains("eta_ms=0"), "expected the throttle eta: {log}");
     }
 
     #[tokio::test]
@@ -8028,5 +8144,60 @@ mod tests {
         assert_eq!(call.text, "not_flagged");
         assert_eq!(fail.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(ok.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_terminal_warn_names_failed_and_rejected_providers() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![ScriptOut::Fail500],
+            Duration::ZERO,
+        ));
+        let backup = Arc::new(ScriptedProvider::new(
+            "backup",
+            vec![ScriptOut::FailStatus(413)],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary.clone() as SharedProvider);
+        providers.insert("backup".to_string(), backup.clone() as SharedProvider);
+        let (router, model) = classifier_router(
+            vec![
+                classifier_provider("primary", None),
+                classifier_provider("backup", None),
+            ],
+            vec!["primary", "backup"],
+            providers,
+        );
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        let log = capture.take();
+        assert!(
+            log.contains(
+                "auto mode classifier: no eligible provider produced a verdict"
+            ),
+            "expected the terminal WARN, got:\n{log}"
+        );
+        assert!(log.contains("attempts=1"), "{log}");
+        assert!(log.contains("failed_providers=primary:500"), "{log}");
+        assert!(
+            log.contains(
+                "backup:rejected(upstream error: status=413, body=scripted failure)"
+            ),
+            "rejected provider detail missing: {log}"
+        );
+        assert!(
+            log.contains(
+                "last_error=upstream error: status=413, body=scripted failure"
+            ),
+            "last error missing: {log}"
+        );
     }
 }

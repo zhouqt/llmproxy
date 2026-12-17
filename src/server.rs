@@ -1927,6 +1927,11 @@ async fn inject_nonstreaming_verdicts(
         .and_then(serde_json::Value::as_array)
         .is_some_and(|a| !a.is_empty());
     if upstream_verdicts {
+        tracing::debug!(
+            model = %plan.model_cfg.name,
+            mode = %plan.mode.as_str(),
+            "auto mode review: upstream safeguard_results present; skipping local review"
+        );
         return;
     }
     let actions: Vec<PendingAction> = resp
@@ -2111,6 +2116,25 @@ impl AutoModeReviewStream {
         }
     }
 
+    /// Flush a `tool_use` block that never saw its `content_block_stop`
+    /// as an unavailable action. Without an explicit entry its id would
+    /// be missing from the verdict map, which is the client's session-pin
+    /// trigger.
+    fn flush_open_action(&mut self) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        tracing::warn!(
+            model = %self.plan.model_cfg.name,
+            tool_id = %open.id,
+            tool_name = %open.name,
+            args_bytes = open.partial_json.len(),
+            "auto mode review: tool_use block never received content_block_stop; action will be unavailable"
+        );
+        self.actions
+            .push(crate::auto_mode::PendingAction::unavailable(open.id));
+    }
+
     /// Handle one complete SSE event. Pass-through events are appended
     /// verbatim to `out`; the intercepted delta is not appended at all
     /// (it is released later, patched); events behind a held delta go
@@ -2227,7 +2251,17 @@ impl AutoModeReviewStream {
                                 // argument list could over- and
                                 // under-block; the review answers
                                 // `unavailable` for it.
-                                Err(_) => (serde_json::Value::Null, true),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        model = %self.plan.model_cfg.name,
+                                        tool_id = %open.id,
+                                        tool_name = %open.name,
+                                        args_bytes = open.partial_json.len(),
+                                        error = %error,
+                                        "auto mode review: tool_use arguments did not parse; action will be unavailable"
+                                    );
+                                    (serde_json::Value::Null, true)
+                                }
                             }
                         };
                         self.actions.push(crate::auto_mode::PendingAction {
@@ -2269,19 +2303,18 @@ impl AutoModeReviewStream {
                     // is the stream's terminal figure, and the wrapper
                     // is the ticket's owner now.
                     self.settle_ticket();
-                    tracing::info!(
+                    self.flush_open_action();
+                    tracing::debug!(
+                        model = %self.plan.model_cfg.name,
+                        mode = %self.plan.mode.as_str(),
                         actions = self.actions.len(),
+                        incomplete_actions = self
+                            .actions
+                            .iter()
+                            .filter(|action| action.input_incomplete)
+                            .count(),
                         "auto mode review: stream parked on message_delta; classifying"
                     );
-                    // A tool_use block that never saw its content_block_stop
-                    // has no entry in `actions`; without an explicit entry
-                    // its id would be missing from the verdict map, which is
-                    // exactly the client's session-pin trigger. Flush it as
-                    // an unavailable action (fail-closed).
-                    if let Some(open) = self.open.take() {
-                        self.actions
-                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
-                    }
                     let actions = std::mem::take(&mut self.actions);
                     let review = self.plan.start(actions).into_future();
                     self.review = Some(review);
@@ -2289,11 +2322,28 @@ impl AutoModeReviewStream {
                     self.held = Some((text.into_owned(), v));
                     return;
                 }
-                // Upstream provided its own verdicts, or the frame is
-                // not an object delta: settle the ticket from the
-                // scanner and pass the frame through verbatim, no review.
+                // Upstream provided its own verdicts, the frame is not
+                // an object delta, or an earlier delta was already
+                // intercepted: settle the ticket from the scanner and
+                // pass the frame through verbatim, no review.
                 self.settle_ticket();
+                let pass_reason = if self.delta_intercepted {
+                    "second_delta"
+                } else if parsed
+                    .as_ref()
+                    .and_then(|v| v.get("delta"))
+                    .and_then(serde_json::Value::as_object)
+                    .is_none()
+                {
+                    "non_object_delta"
+                } else {
+                    "upstream_verdicts"
+                };
                 tracing::debug!(
+                    model = %self.plan.model_cfg.name,
+                    mode = %self.plan.mode.as_str(),
+                    actions = self.actions.len(),
+                    reason = %pass_reason,
                     "auto mode review: message_delta passed through unpatched"
                 );
             }
@@ -2442,10 +2492,7 @@ impl Stream for AutoModeReviewStream {
                     // The upstream ended right after the delta without a
                     // `message_stop` (a truncated-but-usable stream): the
                     // actions are complete, run the review now.
-                    if let Some(open) = self.open.take() {
-                        self.actions
-                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
-                    }
+                    self.flush_open_action();
                     let actions = std::mem::take(&mut self.actions);
                     let review = self.plan.start(actions).into_future();
                     self.review = Some(review);
@@ -4190,6 +4237,144 @@ mod tests {
                 "polls after the error end cleanly without touching the inner stream"
             );
         }
+    }
+
+    #[test]
+    fn auto_mode_review_stream_warns_on_broken_and_unclosed_tool_use_blocks() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut s = AutoModeReviewStream::new(
+            scripted_inner(vec![]),
+            auto_mode_test_plan(),
+            None,
+        );
+        s.process_event(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{bad\"}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_open\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        );
+        let log = capture.take();
+        assert!(
+            log.contains(
+                "auto mode review: tool_use arguments did not parse; action will be unavailable"
+            ),
+            "expected the argument parse WARN, got:\n{log}"
+        );
+        assert!(log.contains("tool_id=toolu_bad"), "{log}");
+        assert!(log.contains("tool_name=Bash"), "{log}");
+        assert!(log.contains("args_bytes=4"), "{log}");
+        assert!(
+            log.contains(
+                "auto mode review: tool_use block never received content_block_stop; action will be unavailable"
+            ),
+            "expected the unclosed-block WARN, got:\n{log}"
+        );
+        assert!(log.contains("tool_id=toolu_open"), "{log}");
+        assert!(log.contains("args_bytes=2"), "{log}");
+        assert!(
+            log.contains("auto mode review: stream parked on message_delta; classifying"),
+            "{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("actions=2"), "{log}");
+        assert!(log.contains("incomplete_actions=2"), "{log}");
+    }
+
+    #[test]
+    fn auto_mode_review_stream_logs_why_message_delta_passed_through() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut s = AutoModeReviewStream::new(
+            scripted_inner(vec![]),
+            auto_mode_test_plan(),
+            None,
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"safeguard_results\":[{\"type\":\"dangerous_tool_use\",\"tool_use_id\":\"t1\",\"verdict\":\"allowed\"}]}}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":\"oops\"}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        );
+        s.release_held(None);
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        );
+        let log = capture.take();
+        assert!(
+            log.contains("auto mode review: message_delta passed through unpatched"),
+            "{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("reason=upstream_verdicts"), "{log}");
+        assert!(log.contains("reason=non_object_delta"), "{log}");
+        assert!(log.contains("reason=second_delta"), "{log}");
+        assert_eq!(
+            log.matches("auto mode review: message_delta passed through unpatched")
+                .count(),
+            3,
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inject_nonstreaming_verdicts_logs_when_upstream_already_has_verdicts() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut resp: MessagesResponse = serde_json::from_value(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": {"command": "ls"}
+            }],
+            "model": "m",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 2, "output_tokens": 3},
+            "safeguard_results": [{
+                "type": "dangerous_tool_use",
+                "tool_use_id": "toolu_1",
+                "verdict": "allowed"
+            }]
+        }))
+        .expect("response parses");
+        let plan = auto_mode_test_plan();
+        inject_nonstreaming_verdicts(&plan, &mut resp).await;
+        let log = capture.take();
+        assert_eq!(
+            resp.extra.get("safeguard_results"),
+            Some(&json!([{
+                "type": "dangerous_tool_use",
+                "tool_use_id": "toolu_1",
+                "verdict": "allowed"
+            }])),
+            "upstream verdicts stay untouched"
+        );
+        assert!(
+            log.contains(
+                "auto mode review: upstream safeguard_results present; skipping local review"
+            ),
+            "expected the upstream-verdicts debug line, got:\n{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
     }
 
     #[tokio::test]
