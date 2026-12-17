@@ -117,19 +117,14 @@ impl Provider for OpenaiResponsesProvider {
     }
 
     fn can_serve_model(&self, model: &str) -> bool {
-        // Same semantics as OpenAiCompatProvider: empty rewrite = pass
-        // through verbatim (the upstream has its own model catalog);
-        // non-empty = explicit allow-list. See fix-R11.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
+        crate::providers::model_table_allows(&self.model_rewrite, model)
     }
 
     fn merged_rewrite<'a>(
         &'a self,
         runtime: &'a HashMap<String, String>,
     ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
+        crate::providers::merge_model_rewrites(&self.model_rewrite, runtime)
     }
 
     async fn list_models(&self) -> Option<Vec<serde_json::Value>> {
@@ -149,32 +144,7 @@ impl Provider for OpenaiResponsesProvider {
             return None;
         }
         let body: serde_json::Value = resp.json().await.ok()?;
-        let data = body.get("data")?.as_array()?;
-        Some(
-            data.iter()
-                .filter_map(|entry| {
-                    let id = entry.get("id")?.as_str()?;
-                    let display_name = entry
-                        .get("display_name")
-                        .or_else(|| entry.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(id);
-                    // Upstream `owned_by` is passed through verbatim (the
-                    // handler fills in `owned_by` with the configured
-                    // provider name); no type-label fallback here.
-                    let mut out = serde_json::json!({
-                        "id": id,
-                        "object": "model",
-                        "created": entry.get("created").and_then(|v| v.as_i64()).unwrap_or(0),
-                        "display_name": display_name,
-                    });
-                    if let Some(owned_by) = entry.get("owned_by").and_then(|v| v.as_str()) {
-                        out["upstream_owned_by"] = serde_json::Value::String(owned_by.to_string());
-                    }
-                    Some(out)
-                })
-                .collect(),
-        )
+        crate::providers::normalize_model_list(&body)
     }
 
     async fn complete(

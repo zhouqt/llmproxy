@@ -61,6 +61,67 @@ pub enum ChatOutput {
     Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
 }
 
+/// Whether a model-rewrite table permits a client-facing model name.
+///
+/// An empty table means "this provider exposes its own model catalog — pass
+/// the name through verbatim". A non-empty table is an explicit allow-list;
+/// the proxy must not forward names that are not keys in it, because doing
+/// so produces a misleading 400 from the upstream and breaks the fallback
+/// chain.
+pub(crate) fn model_table_allows(
+    rewrite: &HashMap<String, String>,
+    model: &str,
+) -> bool {
+    rewrite.is_empty() || rewrite.contains_key(model)
+}
+
+/// Combine the configured rewrite table with a runtime override map.
+/// Runtime entries win on collision; neither input is mutated.
+pub(crate) fn merge_model_rewrites(
+    configured: &HashMap<String, String>,
+    runtime: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut merged = configured.clone();
+    merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
+    merged
+}
+
+/// Normalize an already-parsed `/models` response body into the proxy's
+/// stable catalog shape.
+pub(crate) fn normalize_model_list(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let data = body.get("data")?.as_array()?;
+    Some(
+        data.iter()
+            .filter_map(|entry| {
+                let id = entry.get("id")?.as_str()?;
+                // A present display_name that is not a string falls through
+                // to `id`, not to `name`: only an absent field selects the
+                // next candidate.
+                let display_name = match entry.get("display_name") {
+                    Some(value) => value.as_str().unwrap_or(id),
+                    None => entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id),
+                };
+                // Upstream `owned_by` is passed through verbatim (the
+                // handler fills in `owned_by` with the configured provider
+                // name); no type-label fallback here.
+                let mut out = serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "created": entry.get("created").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "display_name": display_name,
+                });
+                if let Some(owned_by) = entry.get("owned_by").and_then(|v| v.as_str()) {
+                    out["upstream_owned_by"] = serde_json::Value::String(owned_by.to_string());
+                }
+                Some(out)
+            })
+            .collect(),
+    )
+}
+
 /// Classify a parsed HTTP-successful Chat Completions JSON body.
 ///
 /// A real completion wins: some aggregators attach an informational
@@ -1253,6 +1314,111 @@ mod tests {
     use super::*;
     use crate::secrets::secret_string;
     use std::collections::HashMap;
+
+    #[test]
+    fn model_table_allows_accepts_any_name_only_when_empty() {
+        let empty = HashMap::new();
+        assert!(model_table_allows(&empty, "anything"));
+        let mut table = HashMap::new();
+        table.insert("claude-opus".to_string(), "upstream-opus".to_string());
+        assert!(model_table_allows(&table, "claude-opus"));
+        assert!(!model_table_allows(&table, "claude-opus-4"));
+        assert!(!model_table_allows(&table, "CLAUDE-OPUS"));
+    }
+
+    #[test]
+    fn merge_model_rewrites_prefers_runtime_without_mutating_inputs() {
+        let configured = HashMap::from([
+            ("a".to_string(), "configured-a".to_string()),
+            ("b".to_string(), "configured-b".to_string()),
+        ]);
+        let runtime = HashMap::from([
+            ("b".to_string(), "runtime-b".to_string()),
+            ("c".to_string(), "runtime-c".to_string()),
+        ]);
+        let configured_before = configured.clone();
+        let runtime_before = runtime.clone();
+        let merged = merge_model_rewrites(&configured, &runtime);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged["a"], "configured-a");
+        assert_eq!(merged["b"], "runtime-b");
+        assert_eq!(merged["c"], "runtime-c");
+        assert_eq!(configured, configured_before);
+        assert_eq!(runtime, runtime_before);
+    }
+
+    #[test]
+    fn normalize_model_list_requires_data_array_and_skips_invalid_ids() {
+        assert!(normalize_model_list(&serde_json::json!({})).is_none());
+        assert!(normalize_model_list(&serde_json::json!({"data": {}})).is_none());
+        assert!(normalize_model_list(&serde_json::json!({"data": "x"})).is_none());
+        assert_eq!(
+            normalize_model_list(&serde_json::json!({"data": []})).unwrap().len(),
+            0
+        );
+
+        let body = serde_json::json!({
+            "data": [
+                {
+                    "id": "m1",
+                    "display_name": "Display",
+                    "created": 123,
+                    "owned_by": "org",
+                },
+                {
+                    "id": "m2",
+                    "name": "Name",
+                    "created": "bad",
+                    "owned_by": 7,
+                },
+                {"id": "m3"},
+                {"id": 5, "display_name": "non-string id"},
+                {"display_name": "missing id"},
+                "junk",
+            ]
+        });
+        let out = normalize_model_list(&body).expect("valid data array");
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[0],
+            serde_json::json!({
+                "id": "m1",
+                "object": "model",
+                "created": 123,
+                "display_name": "Display",
+                "upstream_owned_by": "org",
+            })
+        );
+        assert_eq!(out[1]["id"], "m2");
+        assert_eq!(out[1]["object"], "model");
+        assert_eq!(out[1]["created"], 0);
+        assert_eq!(out[1]["display_name"], "Name");
+        assert!(out[1].get("upstream_owned_by").is_none());
+        assert_eq!(out[2]["id"], "m3");
+        assert_eq!(out[2]["created"], 0);
+        assert_eq!(out[2]["display_name"], "m3");
+        assert!(out[2].get("upstream_owned_by").is_none());
+    }
+
+    #[test]
+    fn normalize_model_list_preserves_display_name_fallback_shape() {
+        let body = serde_json::json!({
+            "data": [
+                {"id": "id1", "display_name": "D", "name": "N"},
+                {"id": "id2", "name": "N"},
+                {"id": "id3", "display_name": 9, "name": "N"},
+                {"id": "id4", "display_name": null, "name": "N"},
+                {"id": "id5"},
+            ]
+        });
+        let out = normalize_model_list(&body).unwrap();
+        let names: Vec<&str> = out
+            .iter()
+            .map(|entry| entry["display_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["D", "N", "id3", "id4", "id5"]);
+        assert_eq!(out[0]["object"], "model");
+    }
 
     #[test]
     fn chat_completion_classifier_prefers_choices_over_informational_error() {
