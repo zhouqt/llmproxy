@@ -81,6 +81,13 @@ fn is_deterministic_client_fault(err: &ProxyError) -> bool {
     matches!(err, ProxyError::Upstream { status: 413 | 415 | 422, .. })
 }
 
+/// Outcome of one route's rate-limit gate at dispatch.
+enum TicketAdmission {
+    NoLimiter,
+    Admitted(RateTicket),
+    Throttled(Throttled),
+}
+
 pub struct Router {
     cfg: Arc<Config>,
     providers: HashMap<String, SharedProvider>,
@@ -955,7 +962,8 @@ impl Router {
         // One estimate per request, shared by every chain entry and
         // every retry (the figure depends on the request, not on the
         // provider).
-        let token_estimate = self.chain_token_estimate(&chain, req);
+        let token_estimate = self
+            .token_estimate_if_needed(&chain, || crate::tokenize::estimate_typed_tokens(req));
 
         for round in 0..chain.len() {
             let name = &chain[round];
@@ -1000,9 +1008,15 @@ impl Router {
             // error — that's the whole point of this counter.
             let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..model.max_retries_per_provider {
-                let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
-                    Ok(t) => t,
-                    Err(th) => {
+                let ticket = match self
+                    .acquire_rate_ticket(name, token_estimate, || {
+                        crate::tokenize::estimate_typed_tokens(req)
+                    })
+                    .await
+                {
+                    TicketAdmission::Admitted(ticket) => Some(ticket),
+                    TicketAdmission::NoLimiter => None,
+                    TicketAdmission::Throttled(th) => {
                         tracing::warn!(
                             provider = name.as_str(),
                             eta_ms = th.eta.as_millis() as u64,
@@ -1012,10 +1026,6 @@ impl Router {
                             provider: name.clone(),
                             reason: LocalSkipReason::Throttled,
                         });
-                        // Pacing exhaustion is transient and local: no
-                        // cooldown, no further retry against this
-                        // provider — let the chain's next entry take
-                        // the request.
                         break;
                     }
                 };
@@ -1154,7 +1164,9 @@ impl Router {
         deadline: std::time::Instant,
     ) -> Option<crate::auto_mode::ClassifiedCall> {
         let chain: Vec<String> = model_cfg.chain().map(String::from).collect();
-        let token_estimate = self.chain_token_estimate(&chain, template);
+        let token_estimate = self.token_estimate_if_needed(&chain, || {
+            crate::tokenize::estimate_typed_tokens(template)
+        });
         let max_total = (model_cfg.max_retries_total as usize) * chain.len().max(1);
         // Attempt log for `record_attempt_error`'s bookkeeping. The
         // steps never reach a client response on this path; they only
@@ -1211,12 +1223,15 @@ impl Router {
                 // stream must not hang past its deadline.
                 let acquired = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
-                    self.acquire_rate_ticket(name, &outbound, token_estimate),
+                    self.acquire_rate_ticket(name, token_estimate, || {
+                        crate::tokenize::estimate_typed_tokens(&outbound)
+                    }),
                 )
                 .await;
                 let ticket = match acquired {
-                    Ok(Ok(t)) => t,
-                    Ok(Err(_)) => {
+                    Ok(TicketAdmission::Admitted(t)) => Some(t),
+                    Ok(TicketAdmission::NoLimiter) => None,
+                    Ok(TicketAdmission::Throttled(_)) => {
                         // Local pacing exhaustion: a transient skip,
                         // never a cooldown (same policy as the
                         // client-facing routes).
@@ -1363,7 +1378,8 @@ impl Router {
         let mut unmappable: Vec<String> = Vec::new();
         let chain: Vec<String> = model.chain().map(String::from).collect();
         // One estimate per request (see `complete`).
-        let token_estimate = self.chain_token_estimate(&chain, req);
+        let token_estimate = self
+            .token_estimate_if_needed(&chain, || crate::tokenize::estimate_typed_tokens(req));
 
         for round in 0..chain.len() {
             let name = &chain[round];
@@ -1412,9 +1428,15 @@ impl Router {
             // token estimate at the terminal frame and release the
             // concurrency slot when the stream ends — including a
             // client disconnect, where the ticket drops with the body.
-            let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
-                Ok(t) => t,
-                Err(th) => {
+            let ticket = match self
+                .acquire_rate_ticket(name, token_estimate, || {
+                    crate::tokenize::estimate_typed_tokens(req)
+                })
+                .await
+            {
+                TicketAdmission::Admitted(ticket) => Some(ticket),
+                TicketAdmission::NoLimiter => None,
+                TicketAdmission::Throttled(th) => {
                     tracing::warn!(
                         provider = name.as_str(),
                         eta_ms = th.eta.as_millis() as u64,
@@ -1484,43 +1506,37 @@ impl Router {
     }
 
     /// Gate one dispatch through the provider's client-side rate
-    /// limiter (`rate_limit:` block). `Ok(None)` — the provider has no
-    /// limiter, dispatch immediately. `Ok(Some(ticket))` — admitted,
-    /// possibly after a bounded wait; the ticket carries the
-    /// token-window charge to settle and the concurrency slot that
-    /// releases when it drops. `Err(throttled)` — the wait cap was
-    /// exceeded; the caller treats the provider as a local skip (no
-    /// cooldown — pacing exhaustion is transient local state, not an
-    /// upstream fault).
+    /// limiter (`rate_limit:` block).
     ///
-    /// Sits at the dispatch point inside the chain walk on purpose: a
-    /// wait here is still fully pre-first-byte for streaming, every
-    /// retry re-acquires (each upstream attempt consumes its own
-    /// budget), and a throttle skip composes with the existing
-    /// cooldown/fallback semantics.
+    /// `NoLimiter` — the provider has no limiter, dispatch immediately.
+    /// `Admitted(ticket)` — admitted, possibly after a bounded wait; the
+    /// ticket carries the token-window charge to settle and the
+    /// concurrency slot that releases when it drops. `Throttled(throttled)`
+    /// — the wait cap was exceeded; the caller treats the provider as a
+    /// local skip (no cooldown — pacing exhaustion is transient local
+    /// state, not an upstream fault).
     async fn acquire_rate_ticket(
         &self,
         name: &str,
-        req: &MessagesRequest,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
+        cached_estimate_tokens: Option<u64>,
+        estimate: impl FnOnce() -> u64,
+    ) -> TicketAdmission {
         let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
+            return TicketAdmission::NoLimiter;
         };
         // Pre-flight token estimate (input + max_tokens reserve) for
         // the TPM window; the ticket's settle replaces it with the
         // upstream-reported usage. rpm-only and concurrency-only
-        // limiters never look at it, and walking a long session's text
-        // per dispatch is real CPU — skip the walk for them (zero-config
-        // providers never reach this line at all). `est_cache` carries
-        // the value computed once per request (the estimate depends
-        // only on the request, never on the provider).
+        // limiters never look at it, so skip the walk for them.
         let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| crate::tokenize::estimate_typed_tokens(req))
+            cached_estimate_tokens.unwrap_or_else(estimate)
         } else {
             0
         };
-        limiter.acquire(est).await.map(Some)
+        match limiter.acquire(est).await {
+            Ok(ticket) => TicketAdmission::Admitted(ticket),
+            Err(throttled) => TicketAdmission::Throttled(throttled),
+        }
     }
 
     /// The token estimate for this request, computed **once** per
@@ -1528,60 +1544,17 @@ impl Router {
     /// the estimate depends only on the request. `None` when no
     /// provider in the chain has a token window — then nobody needs the
     /// figure and the walk is skipped entirely.
-    fn chain_token_estimate(&self, chain: &[String], req: &MessagesRequest) -> Option<u64> {
+    fn token_estimate_if_needed(
+        &self,
+        chain: &[String],
+        estimate: impl FnOnce() -> u64,
+    ) -> Option<u64> {
         let needed = chain.iter().any(|name| {
             self.rate_limits
                 .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
+                .is_some_and(|limiter| limiter.needs_token_estimate())
         });
-        if needed {
-            Some(crate::tokenize::estimate_typed_tokens(req))
-        } else {
-            None
-        }
-    }
-
-    /// The Responses twin of [`Router::acquire_rate_ticket`]: same
-    /// limiter, same throttle semantics, a different estimate source
-    /// (the raw Responses body, whose client-facing token count has no
-    /// `MessagesRequest` to derive from).
-    async fn acquire_responses_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::responses_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
-    }
-
-    /// The Chat Completions twin of
-    /// [`Router::acquire_responses_rate_ticket`]: same limiter, same
-    /// throttle semantics, a different estimate source (the raw Chat
-    /// body).
-    async fn acquire_chat_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::chat_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
+        needed.then(estimate)
     }
 
     /// Ceiling on the output-token reserve in the pre-dispatch estimate.
@@ -1591,71 +1564,28 @@ impl Router {
     /// estimate (and the window arithmetic) nonsense. No real model
     /// generates anywhere near this, and the figure only shapes the
     /// tpm pacing charge, so clamping it is safe.
-    const MAX_OUTPUT_RESERVE: u64 = 1_000_000;
-
-    /// [`Router::chain_token_estimate`] for the Responses route.
-    ///
-    /// Same shape as the Messages estimate: the request-text heuristic
-    /// plus the output reserve. The reserve is the client's
-    /// `max_output_tokens` — the Responses twin of `max_tokens` — so a
-    /// `tpm` sized as "typical input + max_tokens" stays binding the way
-    /// the documented invariant assumes.
-    fn responses_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::responses_text_estimate(raw))
-        } else {
-            None
-        }
-    }
+    const MAX_OUTPUT_RESERVE_TOKENS: u64 = 1_000_000;
 
     /// Input heuristic + the `max_output_tokens` reserve for one raw
-    /// Responses body.
+    /// Responses body. The reserve is the client's `max_output_tokens`
+    /// — the Responses twin of `max_tokens` — so a `tpm` sized as
+    /// "typical input + max_tokens" stays binding the way the documented
+    /// invariant assumes.
     fn responses_text_estimate(raw: &serde_json::Value) -> u64 {
         let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
         let reserve = raw
             .get("max_output_tokens")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
-            .min(Self::MAX_OUTPUT_RESERVE);
+            .min(Self::MAX_OUTPUT_RESERVE_TOKENS);
         input.saturating_add(reserve)
     }
 
-    /// [`Router::chain_token_estimate`] for the Chat Completions route.
-    ///
-    /// Same shape as the other two: request-text heuristic plus the output
-    /// reserve. The reserve is `max_completion_tokens` when present (the
-    /// GPT-5 family's field) and `max_tokens` otherwise, so a `tpm` sized
-    /// as "typical input + max_tokens" stays binding the way the
-    /// documented invariant assumes.
-    fn chat_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::chat_text_estimate(raw))
-        } else {
-            None
-        }
-    }
-
-    /// Input heuristic + the output reserve for one raw Chat body.
+    /// Input heuristic + the output reserve for one raw Chat body. The
+    /// reserve is `max_completion_tokens` when present (the GPT-5
+    /// family's field) and `max_tokens` otherwise, so a `tpm` sized as
+    /// "typical input + max_tokens" stays binding the way the documented
+    /// invariant assumes.
     fn chat_text_estimate(raw: &serde_json::Value) -> u64 {
         let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
         // Resolve each key independently: a present-but-null
@@ -1668,45 +1598,8 @@ impl Router {
                     .and_then(serde_json::Value::as_u64)
             })
             .unwrap_or(0)
-            .min(Self::MAX_OUTPUT_RESERVE);
+            .min(Self::MAX_OUTPUT_RESERVE_TOKENS);
         input.saturating_add(reserve)
-    }
-
-    /// The System One twin of [`Router::acquire_chat_rate_ticket`].
-    async fn acquire_systemone_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::systemone_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
-    }
-
-    /// [`Router::chain_token_estimate`] for the System One route.
-    fn systemone_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::systemone_text_estimate(raw))
-        } else {
-            None
-        }
     }
 
     /// The request-text heuristic for a System One body, **excluding the
@@ -1878,7 +1771,8 @@ impl Router {
         let mut unmappable: Vec<String> = Vec::new();
         let chain: Vec<String> = model.chain().map(String::from).collect();
         let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.responses_token_estimate(&chain, raw);
+        let token_estimate =
+            self.token_estimate_if_needed(&chain, || Self::responses_text_estimate(raw));
 
         for name in &chain {
             if tried.contains(name) {
@@ -1925,11 +1819,14 @@ impl Router {
                 // cooldown (pacing exhaustion is transient local state,
                 // not an upstream fault).
                 let ticket = match self
-                    .acquire_responses_rate_ticket(name, raw, token_estimate)
+                    .acquire_rate_ticket(name, token_estimate, || {
+                        Self::responses_text_estimate(raw)
+                    })
                     .await
                 {
-                    Ok(t) => t,
-                    Err(th) => {
+                    TicketAdmission::Admitted(ticket) => Some(ticket),
+                    TicketAdmission::NoLimiter => None,
+                    TicketAdmission::Throttled(th) => {
                         tracing::warn!(
                             provider = name.as_str(),
                             eta_ms = th.eta.as_millis() as u64,
@@ -2146,7 +2043,8 @@ impl Router {
         let mut unmappable: Vec<String> = Vec::new();
         let chain: Vec<String> = model.chain().map(String::from).collect();
         let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.chat_token_estimate(&chain, req.raw);
+        let token_estimate =
+            self.token_estimate_if_needed(&chain, || Self::chat_text_estimate(req.raw));
 
         for name in &chain {
             if tried.contains(name) {
@@ -2188,11 +2086,14 @@ impl Router {
             let mut pending_cooldown: Option<PendingCooldown> = None;
             for _ in 0..attempts_allowed {
                 let ticket = match self
-                    .acquire_chat_rate_ticket(name, req.raw, token_estimate)
+                    .acquire_rate_ticket(name, token_estimate, || {
+                        Self::chat_text_estimate(req.raw)
+                    })
                     .await
                 {
-                    Ok(t) => t,
-                    Err(th) => {
+                    TicketAdmission::Admitted(ticket) => Some(ticket),
+                    TicketAdmission::NoLimiter => None,
+                    TicketAdmission::Throttled(th) => {
                         tracing::warn!(
                             provider = name.as_str(),
                             eta_ms = th.eta.as_millis() as u64,
@@ -2380,7 +2281,8 @@ impl Router {
         let mut unmappable: Vec<String> = Vec::new();
         let chain: Vec<String> = model.chain().map(String::from).collect();
         let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.systemone_token_estimate(&chain, req.raw);
+        let token_estimate =
+            self.token_estimate_if_needed(&chain, || Self::systemone_text_estimate(req.raw));
 
         for name in &chain {
             if tried.contains(name) {
@@ -2411,11 +2313,14 @@ impl Router {
 
             for _ in 0..model.max_retries_per_provider {
                 let ticket = match self
-                    .acquire_systemone_rate_ticket(name, req.raw, token_estimate)
+                    .acquire_rate_ticket(name, token_estimate, || {
+                        Self::systemone_text_estimate(req.raw)
+                    })
                     .await
                 {
-                    Ok(t) => t,
-                    Err(th) => {
+                    TicketAdmission::Admitted(ticket) => Some(ticket),
+                    TicketAdmission::NoLimiter => None,
+                    TicketAdmission::Throttled(th) => {
                         tracing::warn!(
                             provider = name.as_str(),
                             eta_ms = th.eta.as_millis() as u64,
@@ -5438,7 +5343,9 @@ mod tests {
             max_wait_ms: None,
         }));
         assert_eq!(
-            rpm_only.chain_token_estimate(&chain, &req),
+            rpm_only.token_estimate_if_needed(&chain, || {
+                crate::tokenize::estimate_typed_tokens(&req)
+            }),
             None,
             "an rpm-only limiter needs no token estimate"
         );
@@ -5449,8 +5356,162 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        let est = with_tpm.chain_token_estimate(&chain, &req).expect("tpm needs it");
+        let est = with_tpm
+            .token_estimate_if_needed(&chain, || crate::tokenize::estimate_typed_tokens(&req))
+            .expect("tpm needs it");
         assert!(est > 0, "the estimate must be computed for a tpm limiter");
+    }
+
+    #[test]
+    fn token_estimate_if_needed_is_lazy_and_runs_once() {
+        let count = std::cell::Cell::new(0usize);
+        let chain = vec!["primary".to_string()];
+
+        let no_limiter = router_with_rate_limit(None);
+        assert_eq!(
+            no_limiter.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "no limiter must not run the walk");
+
+        let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(
+            with_tpm.token_estimate_if_needed(&[], || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "an empty chain must not run the walk");
+
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "an rpm-only limiter must not run the walk");
+
+        assert_eq!(
+            with_tpm.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            Some(7)
+        );
+        assert_eq!(count.get(), 1, "a tpm limiter runs the closure exactly once");
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_uses_the_cached_estimate_for_tpm() {
+        let count = std::cell::Cell::new(0usize);
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", Some(123), || {
+                count.set(count.get() + 1);
+                999
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(count.get(), 0, "a cached estimate must skip the closure");
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 123);
+
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                45
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(count.get(), 1, "a missing estimate runs the closure once");
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 45);
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_skips_estimate_for_missing_and_rpm_only_limiters() {
+        let count = std::cell::Cell::new(0usize);
+        let no_limiter = router_with_rate_limit(None);
+        let admission = no_limiter
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                10
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::NoLimiter));
+        assert_eq!(count.get(), 0);
+
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = rpm_only
+            .acquire_rate_ticket("primary", Some(50), || {
+                count.set(count.get() + 1);
+                10
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(
+            count.get(),
+            0,
+            "an rpm-only limiter must ignore the estimate closure"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_reports_the_limiter_eta_when_throttled() {
+        let count = std::cell::Cell::new(0usize);
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(10),
+            max_concurrency: None,
+            max_wait_ms: Some(1000),
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                20
+            })
+            .await;
+        match admission {
+            TicketAdmission::Throttled(th) => {
+                assert!(th.eta.is_zero(), "an impossible estimate never waits");
+            }
+            _ => panic!("expected a throttled admission"),
+        }
+        assert_eq!(count.get(), 1);
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 0);
     }
     // ─── provider_routing: 503 warning (plan §6.1) ────────────────────
 
@@ -5617,7 +5678,10 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        assert_eq!(rpm_only.responses_token_estimate(&chain, &raw), None);
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || Router::responses_text_estimate(&raw)),
+            None
+        );
 
         let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
             rpm: None,
@@ -5626,7 +5690,7 @@ mod tests {
             max_wait_ms: None,
         }));
         let est = with_tpm
-            .responses_token_estimate(&chain, &raw)
+            .token_estimate_if_needed(&chain, || Router::responses_text_estimate(&raw))
             .expect("tpm needs it");
         assert!(est > 0);
 
@@ -5639,7 +5703,7 @@ mod tests {
             "max_output_tokens": 4096
         });
         let with_reserve = with_tpm
-            .responses_token_estimate(&chain, &reserved)
+            .token_estimate_if_needed(&chain, || Router::responses_text_estimate(&reserved))
             .expect("tpm needs it");
         assert!(
             with_reserve >= est + 4096,
@@ -6375,7 +6439,7 @@ mod tests {
         });
         assert_eq!(
             Router::chat_text_estimate(&absurd),
-            input + Router::MAX_OUTPUT_RESERVE
+            input + Router::MAX_OUTPUT_RESERVE_TOKENS
         );
     }
 
@@ -6875,7 +6939,10 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        assert_eq!(rpm_only.systemone_token_estimate(&chain, &raw), None);
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || Router::systemone_text_estimate(&raw)),
+            None
+        );
         let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
             rpm: None,
             tpm: Some(1000),
@@ -6883,7 +6950,7 @@ mod tests {
             max_wait_ms: None,
         }));
         assert!(with_tpm
-            .systemone_token_estimate(&chain, &raw)
+            .token_estimate_if_needed(&chain, || Router::systemone_text_estimate(&raw))
             .is_some_and(|v| v > 0));
     }
 
