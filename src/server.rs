@@ -339,57 +339,14 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     }
 
     let usage = StreamUsage::from_complete(&resp.usage);
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    // Read elapsed_ms exactly once so the record's
-    // `started_at + elapsed_ms == ended_at` invariant holds (and the
-    // tracing field below matches the recorded value to the
-    // millisecond — Review #12).
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.clone(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: Some(usage),
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    // Commit 6 Option-absent: `failed_providers=` only when the chain
-    // recorded something, `last_error=` only when a real upstream fired.
-    log_request_completed(
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
         req.model.as_str(),
         &provider_label,
-        req.stream,
-        elapsed_ms,
+        Some(usage),
         &attempts,
     );
-
-    let mut headers = HeaderMap::new();
-    // The `x-llmproxy-failed-providers` header is the upstream-only
-    // view of the chain (third-party policy): real upstream failures
-    // only, minus the serving provider. This is NOT the same as the
-    // success row's `UsageRecord.failed_providers` (which keeps
-    // LocalSkip history) — header and record serve different
-    // consumers and deliberately differ. `format_attempts_header`
-    // (router) filters to `is_upstream_failure()` and returns `None`
-    // when every step is a LocalSkip, which means the header is
-    // absent for the all-cooldown / all-unmappable fallbacks —
-    // exactly the schema lock in plan §Phase 1 §2. With the
-    // happy-path short-circuit in `log_request_completed`, this
-    // branch is also dead on the happy path (the function still
-    // iterates the empty slice and returns None, but skipping it
-    // costs a single check on the hot path).
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
     Ok((StatusCode::OK, headers, Json(resp)).into_response())
 }
 
@@ -610,40 +567,14 @@ async fn responses_inner(
         .as_ref()
         .map(StreamUsage::from_responses_usage)
         .unwrap_or_default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.clone(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: Some(usage),
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
         req.model.as_str(),
         &provider_label,
-        false,
-        elapsed_ms,
+        Some(usage),
         &attempts,
     );
-
-    let mut headers = HeaderMap::new();
-    // Upstream-only view of the chain, same asymmetry as the Messages
-    // route: a JSON answer carries real upstream failures only, a
-    // stream carries the full history minus the serving provider.
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 
@@ -814,31 +745,14 @@ async fn chat_completions_inner(
 
     let usage = StreamUsage::from_chat_usage_value(&value["usage"]);
     let has_usage = usage != StreamUsage::default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.to_string(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: if has_usage { Some(usage) } else { None },
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
-
-    let mut headers = HeaderMap::new();
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
+        req.model,
+        &provider_label,
+        has_usage.then_some(usage),
+        &attempts,
+    );
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 /// The client-facing Jev / TypeSafe System One route
@@ -933,7 +847,6 @@ async fn systemone_inner(
             }
         };
     let provider_label = served_by.unwrap_or_else(|| model_cfg.primary.clone());
-    let failed_providers = filter_failed_providers_for(&attempts, &provider_label);
 
     let num = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let usage = StreamUsage {
@@ -942,32 +855,15 @@ async fn systemone_inner(
         ..StreamUsage::default()
     };
     let has_usage = usage != StreamUsage::default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.to_string(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: if has_usage { Some(usage) } else { None },
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
-
-    let mut response_headers = HeaderMap::new();
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                response_headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
-    Ok((StatusCode::OK, response_headers, Json(output)).into_response())
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
+        req.model,
+        &provider_label,
+        has_usage.then_some(usage),
+        &attempts,
+    );
+    Ok((StatusCode::OK, headers, Json(output)).into_response())
 }
 
 /// Pair a monotonic `Instant` (for elapsed math) with the
@@ -1033,6 +929,88 @@ fn parse_failed_providers(attempts: &[crate::router::RouteStep]) -> Vec<String> 
 /// (it filters into a `Vec<String>` and passes it to `record_errored`).
 /// **The two do not share one `filter_*` function** -- different semantics, different abstractions. This comment
 /// covers and supersedes the C6 comment on current main".
+
+const FAILED_PROVIDERS_HEADER: &str = "x-llmproxy-failed-providers";
+
+/// Two deliberate views of the fallback history: the third-party response
+/// header carries real upstream failures only (and excludes the serving
+/// provider), while Messages/Responses streaming and `UsageRecord` keep
+/// full history minus the serving provider.
+enum FailedProvidersView<'a> {
+    UpstreamOnly {
+        attempts: &'a [crate::router::RouteStep],
+        served_by: &'a str,
+    },
+    HistoryExcludingServing(&'a [String]),
+}
+
+fn failed_providers_header_value(
+    expose_upstream_details: bool,
+    view: FailedProvidersView<'_>,
+) -> Option<axum::http::HeaderValue> {
+    if !expose_upstream_details {
+        return None;
+    }
+    let rendered = match view {
+        FailedProvidersView::UpstreamOnly { attempts, served_by } => {
+            crate::router::format_attempts_header(attempts, Some(served_by))?
+        }
+        FailedProvidersView::HistoryExcludingServing(labels) => {
+            if labels.is_empty() {
+                return None;
+            }
+            labels.join(",")
+        }
+    };
+    rendered.parse::<axum::http::HeaderValue>().ok()
+}
+
+fn insert_failed_providers_header(
+    headers: &mut HeaderMap,
+    expose_upstream_details: bool,
+    view: FailedProvidersView<'_>,
+) {
+    if let Some(value) = failed_providers_header_value(expose_upstream_details, view) {
+        headers.insert(FAILED_PROVIDERS_HEADER, value);
+    }
+}
+
+fn finalize_nonstream_success(
+    state: &AppState,
+    start: &StartedAt,
+    model: &str,
+    provider_label: &str,
+    usage: Option<StreamUsage>,
+    attempts: &[crate::router::RouteStep],
+) -> HeaderMap {
+    let failed_providers = filter_failed_providers_for(attempts, provider_label);
+    let total_tokens = UsageRecord::compute_total_tokens(usage.as_ref());
+    let elapsed_ms = start.elapsed_ms();
+    state.usage.record(UsageRecord {
+        started_at: start.started_at(),
+        ended_at: Timestamp::now(),
+        elapsed_ms,
+        provider: provider_label.to_string(),
+        model: model.to_string(),
+        stream: false,
+        outcome: Outcome::Success,
+        usage,
+        failed_providers,
+        total_tokens,
+    });
+    log_request_completed(model, provider_label, false, elapsed_ms, attempts);
+    let mut headers = HeaderMap::new();
+    insert_failed_providers_header(
+        &mut headers,
+        state.expose_upstream_details,
+        FailedProvidersView::UpstreamOnly {
+            attempts,
+            served_by: provider_label,
+        },
+    );
+    headers
+}
+
 fn filter_failed_providers_for(
     attempts: &[crate::router::RouteStep],
     served_by: &str,
@@ -1545,22 +1523,11 @@ fn stream_response(
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    // Upstream-only view for the response header — see the
-    // non-streaming branch's comment. Deliberately different from the
-    // `UsageRecord.failed_providers` full-history view written above
-    // (third-party policy).
-    // Written BEFORE the MappedStream::new move below — the stream
-    // wrapper takes ownership of `failed_providers` so we can't borrow
-    // it after the move.
-    if expose_upstream_details && !failed_providers.is_empty() {
-        // A provider name is validated to be header-safe at config
-        // load time, but a parse failure must never panic on the
-        // request path -- the same defensive `if let Ok` the error
-        // path uses.
-        if let Ok(v) = failed_providers.join(",").parse() {
-            resp_headers.insert("x-llmproxy-failed-providers", v);
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::HistoryExcludingServing(&failed_providers),
+    );
 
     // The review wrapper sits between the provider stream and
     // MappedStream: it parks the stream on the `message_delta` frame,
@@ -2533,11 +2500,11 @@ fn responses_stream_response(
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    if expose_upstream_details && !failed_providers.is_empty() {
-        if let Ok(v) = failed_providers.join(",").parse() {
-            resp_headers.insert("x-llmproxy-failed-providers", v);
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::HistoryExcludingServing(&failed_providers),
+    );
 
     let body = Body::from_stream(ResponsesMappedStream::new(
         provider_name,
@@ -2743,17 +2710,14 @@ fn chat_stream_response(
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    // Header policy: real upstream failures only. `failed_providers` above
-    // feeds the UsageRecord and keeps local skips; the client-facing header
-    // must not name a provider that never received the request (same rule
-    // as the non-streaming path).
-    if expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(provider_name)) {
-            if let Ok(v) = s.parse() {
-                resp_headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::UpstreamOnly {
+            attempts: &attempts,
+            served_by: provider_name,
+        },
+    );
 
     let body = Body::from_stream(ChatMappedStream::new(
         provider_name,
@@ -3532,6 +3496,120 @@ mod tests {
     const AUTO_MODE_START_AND_DELTA: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n";
     const AUTO_MODE_MESSAGE_STOP: &[u8] =
         b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn failed_providers_header_value_views_and_gating() {
+        use crate::router::RouteStep;
+        let attempts = vec![
+            RouteStep::Failed {
+                provider: "a".into(),
+                status: 500,
+                body: String::new(),
+            },
+            RouteStep::LocalSkip {
+                provider: "b".into(),
+                reason: crate::router::LocalSkipReason::Cooldown,
+            },
+            RouteStep::Failed {
+                provider: "served".into(),
+                status: 500,
+                body: String::new(),
+            },
+        ];
+        let labels = vec!["a:500".to_string(), "b:cooldown".to_string()];
+        assert!(failed_providers_header_value(
+            false,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            }
+        )
+        .is_none());
+        assert!(failed_providers_header_value(
+            false,
+            FailedProvidersView::HistoryExcludingServing(&labels)
+        )
+        .is_none());
+        let upstream = failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        )
+        .expect("upstream failures produce a header");
+        assert_eq!(upstream.to_str().unwrap(), "a:500");
+        let local_only = vec![RouteStep::LocalSkip {
+            provider: "b".into(),
+            reason: crate::router::LocalSkipReason::Cooldown,
+        }];
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &local_only,
+                served_by: "served",
+            }
+        )
+        .is_none());
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &[],
+                served_by: "served",
+            }
+        )
+        .is_none());
+        let full = failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&labels),
+        )
+        .expect("history labels produce a header");
+        assert_eq!(full.to_str().unwrap(), "a:500,b:cooldown");
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&[])
+        )
+        .is_none());
+        let bad = vec!["bad\nvalue".to_string()];
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&bad)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn insert_failed_providers_header_controls_map() {
+        use crate::router::RouteStep;
+        let attempts = vec![RouteStep::Failed {
+            provider: "a".into(),
+            status: 500,
+            body: String::new(),
+        }];
+        let mut headers = HeaderMap::new();
+        insert_failed_providers_header(
+            &mut headers,
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        );
+        assert_eq!(
+            headers.get(FAILED_PROVIDERS_HEADER).unwrap().to_str().unwrap(),
+            "a:500"
+        );
+        let mut empty = HeaderMap::new();
+        insert_failed_providers_header(
+            &mut empty,
+            false,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        );
+        assert!(empty.is_empty());
+    }
 
     fn fresh_mapped() -> MappedStream {
         MappedStream::new(
