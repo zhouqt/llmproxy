@@ -263,6 +263,42 @@ impl RouteStep {
 /// unreadable on the operator side anyway (plan §Phase 1 commit 7).
 const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 
+/// Short bench for transient upstream/transport failures.
+const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Longer bench for a model the upstream says this provider cannot serve.
+const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Cooldown class for an upstream HTTP failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureCooldown {
+    Transient,
+    Sticky,
+    ModelUnsupported,
+}
+
+impl FailureCooldown {
+    fn for_status(status: u16, extra_cooldownable: &[u16]) -> Self {
+        if matches!(status, 402 | 429) || extra_cooldownable.contains(&status) {
+            Self::Sticky
+        } else {
+            Self::Transient
+        }
+    }
+
+    fn for_model_unsupported() -> Self {
+        Self::ModelUnsupported
+    }
+
+    fn ttl(self, configured_cooldown: Duration) -> Duration {
+        match self {
+            Self::Transient => TRANSIENT_COOLDOWN,
+            Self::Sticky => configured_cooldown,
+            Self::ModelUnsupported => MODEL_UNSUPPORTED_COOLDOWN,
+        }
+    }
+}
+
 /// A chain entry after the pre-dispatch checks.
 ///
 /// Shared by every chain walk (Messages complete/stream, Responses
@@ -336,35 +372,35 @@ fn merge_pending_cooldown(
 /// provider did nothing wrong — it either speaks another protocol or
 /// cannot express this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SkipReason {
+enum ProtocolSkipReason {
     /// The provider does not implement the inbound protocol.
     InboundProtocol,
     /// The request cannot be expressed in the provider's protocol.
     NotConvertible,
 }
-impl SkipReason {
+impl ProtocolSkipReason {
     fn as_local_skip(&self) -> LocalSkipReason {
         match self {
-            SkipReason::InboundProtocol => LocalSkipReason::InboundProtocol,
-            SkipReason::NotConvertible => LocalSkipReason::NotConvertible,
+            ProtocolSkipReason::InboundProtocol => LocalSkipReason::InboundProtocol,
+            ProtocolSkipReason::NotConvertible => LocalSkipReason::NotConvertible,
         }
     }
 }
 
 /// Classify a provider error: a skip (move on, don't punish the
 /// provider) or a real failure.
-fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
+fn classify_provider_error(err: &ProxyError) -> Option<ProtocolSkipReason> {
     match err {
         ProxyError::ResponsesProtocolUnsupported
         | ProxyError::ChatProtocolUnsupported
-        | ProxyError::SystemOneProtocolUnsupported => Some(SkipReason::InboundProtocol),
-        ProxyError::RequestNotConvertible { .. } => Some(SkipReason::NotConvertible),
+        | ProxyError::SystemOneProtocolUnsupported => Some(ProtocolSkipReason::InboundProtocol),
+        ProxyError::RequestNotConvertible { .. } => Some(ProtocolSkipReason::NotConvertible),
         // `Schema` is produced by the Responses→Chat conversion (a
         // schema that cannot be strictified). It is provider-specific:
         // a passthrough provider in the same chain can still serve the
         // request verbatim, so this is a local skip, not a chain abort
         // (plan D4).
-        ProxyError::Schema(_) => Some(SkipReason::NotConvertible),
+        ProxyError::Schema(_) => Some(ProtocolSkipReason::NotConvertible),
         _ => None,
     }
 }
@@ -384,64 +420,29 @@ fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
 ///   `ProtocolSkip`
 /// - more than one skip class, no `Failed` → `Mixed`
 pub fn derive_fail_reason(steps: &[RouteStep]) -> Option<FailReason> {
-    if steps.is_empty() {
-        return None;
-    }
-    // Single pass collecting the skip flags — code review #8. The
-    // upstream check short-circuits so a chain with any `Failed` skips
-    // the LocalSkip scan entirely.
-    let mut has_cooldown = false;
-    let mut has_unmapped = false;
-    let mut has_throttled = false;
-    let mut has_protocol = false;
-    for s in steps {
-        if s.is_upstream_failure() {
+    let mut skip_class: Option<FailReason> = None;
+    for step in steps {
+        if step.is_upstream_failure() {
             return Some(FailReason::Upstream);
         }
-        match s {
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::Cooldown,
-                ..
-            } => has_cooldown = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::ModelUnmapped,
-                ..
-            } => has_unmapped = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::Throttled,
-                ..
-            } => has_throttled = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::InboundProtocol,
-                ..
-            }
-            | RouteStep::LocalSkip {
-                reason: LocalSkipReason::NotConvertible,
-                ..
-            } => has_protocol = true,
+        let class = match step {
+            RouteStep::LocalSkip { reason, .. } => match reason {
+                LocalSkipReason::Cooldown => FailReason::Cooldown,
+                LocalSkipReason::ModelUnmapped => FailReason::ModelSkip,
+                LocalSkipReason::Throttled => FailReason::Throttled,
+                LocalSkipReason::InboundProtocol | LocalSkipReason::NotConvertible => {
+                    FailReason::ProtocolSkip
+                }
+            },
             RouteStep::Failed { .. } => unreachable!("filtered above"),
-        }
-        // Early exit: once two skip classes are seen we know the answer
-        // is `Mixed` without scanning the rest.
-        let classes =
-            has_cooldown as u8 + has_unmapped as u8 + has_throttled as u8 + has_protocol as u8;
-        if classes >= 2 {
-            return Some(FailReason::Mixed);
+        };
+        match skip_class {
+            None => skip_class = Some(class),
+            Some(existing) if existing == class => {}
+            Some(_) => return Some(FailReason::Mixed),
         }
     }
-    match (has_cooldown, has_unmapped, has_throttled, has_protocol) {
-        (true, false, false, false) => Some(FailReason::Cooldown),
-        (false, true, false, false) => Some(FailReason::ModelSkip),
-        (false, false, true, false) => Some(FailReason::Throttled),
-        (false, false, false, true) => Some(FailReason::ProtocolSkip),
-        // The multi-class cases are unreachable: the early-exit above
-        // returns `Some(Mixed)` as soon as two flags are set. The
-        // all-false case is unreachable too: a non-empty slice with no
-        // `Failed` implies at least one `LocalSkip`.
-        _ => unreachable!(
-            "derive_fail_reason: a non-empty slice without an upstream failure has exactly one skip class"
-        ),
-    }
+    skip_class
 }
 
 /// The most recent `RouteStep::Failed`'s provider, scanning the slice
@@ -560,6 +561,21 @@ pub struct ProviderStatus {
     pub cooling_down_remaining_secs: Option<u64>,
 }
 
+fn remember_soonest_cooldown(
+    best: &mut Option<(String, SharedProvider, Duration)>,
+    name: &str,
+    provider: &SharedProvider,
+    remaining: Duration,
+) {
+    if best
+        .as_ref()
+        .map(|(_, _, d)| remaining < *d)
+        .unwrap_or(true)
+    {
+        *best = Some((name.to_string(), provider.clone(), remaining));
+    }
+}
+
 impl Router {
     pub fn new(
         cfg: Arc<Config>,
@@ -637,34 +653,27 @@ impl Router {
         let mut best: Option<(String, SharedProvider, Duration)> = None;
 
         for name in model.chain() {
-            if let Some(p) = self.providers.get(name) {
-                if !self.cooldown.is_cooling_down(name).await {
-                    return Ok((name.to_string(), p.clone()));
-                }
-                // Track the soonest-expiring one as fallback.
-                let active = self.cooldown.active().await;
-                if let Some((_, _, remaining)) = active.iter().find(|(n, _, _)| n == name) {
-                    if best
-                        .as_ref()
-                        .map(|(_, _, d)| *remaining < *d)
-                        .unwrap_or(true)
-                    {
-                        best = Some((name.to_string(), p.clone(), *remaining));
-                    }
-                }
-            } else {
+            let Some(provider) = self.providers.get(name) else {
                 tracing::warn!(
                     "model '{}' references unknown provider '{}'",
                     model.name,
                     name
                 );
+                continue;
+            };
+            if !self.cooldown.is_cooling_down(name).await {
+                return Ok((name.to_string(), provider.clone()));
+            }
+            let active = self.cooldown.active().await;
+            if let Some((_, _, remaining)) = active.iter().find(|(n, _, _)| n == name) {
+                remember_soonest_cooldown(&mut best, name, provider, *remaining);
             }
         }
 
         // Every candidate is on cooldown. Returning the soonest-expiring
         // would just trigger another cooldown mark and hand the caller
         // a generic 5xx. Fail fast with 503 + `Retry-After` instead so
-        // clients back off — see fix-R7 in docs/TEST_ISSUES.md.
+        // clients back off.
         if let Some((_, _, remaining)) = best {
             return Err(ProxyError::AllProvidersCoolingDown {
                 model: model.name.clone(),
@@ -808,7 +817,7 @@ impl Router {
             });
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl: Duration::from_secs(5),
+                    ttl: TRANSIENT_COOLDOWN,
                     status: 0,
                     reason: crate::error::transport_failure_message(http_err),
                 }),
@@ -830,13 +839,8 @@ impl Router {
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
             self.warn_on_routing_503(name, *status, body);
-            // 403/451 are sticky account/egress conditions, not a
-            // momentary hiccup: they take the long TTL like 402/429.
-            let ttl = if matches!(*status, 402 | 429) || extra_cooldownable.contains(status) {
-                Duration::from_secs(model.cooldown_seconds)
-            } else {
-                Duration::from_secs(5)
-            };
+            let ttl = FailureCooldown::for_status(*status, extra_cooldownable)
+                .ttl(Duration::from_secs(model.cooldown_seconds));
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
                     ttl,
@@ -891,7 +895,8 @@ impl Router {
             }) {
                 return AttemptOutcome::Recorded {
                     cooldown: Some(PendingCooldown {
-                        ttl: Duration::from_secs(60),
+                        ttl: FailureCooldown::for_model_unsupported()
+                        .ttl(Duration::from_secs(model.cooldown_seconds)),
                         status: *status,
                         reason: body.clone(),
                     }),
@@ -918,7 +923,8 @@ impl Router {
             });
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl: Duration::from_secs(60),
+                    ttl: FailureCooldown::for_model_unsupported()
+                            .ttl(Duration::from_secs(model.cooldown_seconds)),
                     status: *status,
                     reason: body.clone(),
                 }),
@@ -5214,7 +5220,7 @@ mod tests {
     struct ResponsesMockProvider {
         name: String,
         /// `None` → serve. `Some(reason)` → skip with that reason.
-        skip: Option<SkipReason>,
+        skip: Option<ProtocolSkipReason>,
         /// Serve but fail the upstream call with this status first.
         fail_status: Option<u16>,
         calls: AtomicU32,
@@ -5222,7 +5228,7 @@ mod tests {
 
     enum ResponsesMockOutcome {
         Serve,
-        Skip(SkipReason),
+        Skip(ProtocolSkipReason),
     }
 
     impl ResponsesMockProvider {
@@ -5234,7 +5240,7 @@ mod tests {
                 calls: AtomicU32::new(0),
             }
         }
-        fn skipping(name: &str, reason: SkipReason) -> Self {
+        fn skipping(name: &str, reason: ProtocolSkipReason) -> Self {
             Self {
                 name: name.to_string(),
                 skip: Some(reason),
@@ -5283,10 +5289,10 @@ mod tests {
                 });
             }
             match self.outcome() {
-                ResponsesMockOutcome::Skip(SkipReason::InboundProtocol) => {
+                ResponsesMockOutcome::Skip(ProtocolSkipReason::InboundProtocol) => {
                     Err(ProxyError::ResponsesProtocolUnsupported)
                 }
-                ResponsesMockOutcome::Skip(SkipReason::NotConvertible) => {
+                ResponsesMockOutcome::Skip(ProtocolSkipReason::NotConvertible) => {
                     Err(ProxyError::RequestNotConvertible {
                         detail: "cannot be expressed".into(),
                     })
@@ -5360,6 +5366,66 @@ mod tests {
             .token_estimate_if_needed(&chain, || crate::tokenize::estimate_typed_tokens(&req))
             .expect("tpm needs it");
         assert!(est > 0, "the estimate must be computed for a tpm limiter");
+    }
+
+    #[test]
+    fn failure_cooldown_ttl_classes_match_policy() {
+        let configured = Duration::from_secs(90);
+        assert_eq!(
+            FailureCooldown::for_status(500, &[]).ttl(configured),
+            TRANSIENT_COOLDOWN
+        );
+        assert_eq!(FailureCooldown::for_status(402, &[]).ttl(configured), configured);
+        assert_eq!(
+            FailureCooldown::for_status(429, &[403, 451]).ttl(configured),
+            configured
+        );
+        assert_eq!(
+            FailureCooldown::for_status(403, &[]).ttl(configured),
+            TRANSIENT_COOLDOWN
+        );
+        assert_eq!(
+            FailureCooldown::for_status(403, &[403, 451]).ttl(configured),
+            configured
+        );
+        assert_eq!(
+            FailureCooldown::for_model_unsupported().ttl(configured),
+            MODEL_UNSUPPORTED_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn derive_fail_reason_keeps_early_mixed_exit_before_failed() {
+        let skip_a = RouteStep::LocalSkip {
+            provider: "a".into(),
+            reason: LocalSkipReason::Cooldown,
+        };
+        let skip_b = RouteStep::LocalSkip {
+            provider: "b".into(),
+            reason: LocalSkipReason::Throttled,
+        };
+        let failed = RouteStep::Failed {
+            provider: "c".into(),
+            status: 500,
+            body: String::new(),
+        };
+        assert_eq!(
+            derive_fail_reason(&[skip_a, skip_b, failed]),
+            Some(FailReason::Mixed)
+        );
+        let skip_a2 = RouteStep::LocalSkip {
+            provider: "a".into(),
+            reason: LocalSkipReason::Cooldown,
+        };
+        let failed2 = RouteStep::Failed {
+            provider: "c".into(),
+            status: 500,
+            body: String::new(),
+        };
+        assert_eq!(
+            derive_fail_reason(&[skip_a2, failed2]),
+            Some(FailReason::Upstream)
+        );
     }
 
     #[test]
@@ -5858,7 +5924,7 @@ mod tests {
         // were never sent.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let router = build_responses_rate_limited_router(primary.clone());
         let model = router.find_model("m").unwrap();
@@ -5902,7 +5968,7 @@ mod tests {
     async fn responses_protocol_skip_advances_the_chain_without_cooldown() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5936,7 +6002,7 @@ mod tests {
     async fn responses_not_convertible_skip_is_recorded_and_advances() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5964,7 +6030,7 @@ mod tests {
         // not count against it — the request still reaches the backup.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5984,11 +6050,11 @@ mod tests {
     async fn responses_all_skipped_is_a_400_naming_every_provider() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::skipping(
             "backup",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let router = build_responses_router(primary.clone(), backup.clone());
 
@@ -6020,7 +6086,7 @@ mod tests {
         // reasons side by side.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -6092,7 +6158,7 @@ mod tests {
     async fn responses_stream_uses_the_same_skip_rules() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary, backup);
@@ -6123,7 +6189,7 @@ mod tests {
     struct ChatMockProvider {
         name: String,
         /// `None` → serve. `Some(reason)` → skip with that reason.
-        skip: Option<SkipReason>,
+        skip: Option<ProtocolSkipReason>,
         /// Serve but fail the upstream call with this status.
         fail_status: Option<u16>,
         calls: AtomicU32,
@@ -6138,7 +6204,7 @@ mod tests {
                 calls: AtomicU32::new(0),
             }
         }
-        fn skipping(name: &str, reason: SkipReason) -> Self {
+        fn skipping(name: &str, reason: ProtocolSkipReason) -> Self {
             Self {
                 name: name.to_string(),
                 skip: Some(reason),
@@ -6154,8 +6220,8 @@ mod tests {
                 });
             }
             match self.skip {
-                Some(SkipReason::InboundProtocol) => Err(ProxyError::ChatProtocolUnsupported),
-                Some(SkipReason::NotConvertible) => Err(ProxyError::RequestNotConvertible {
+                Some(ProtocolSkipReason::InboundProtocol) => Err(ProxyError::ChatProtocolUnsupported),
+                Some(ProtocolSkipReason::NotConvertible) => Err(ProxyError::RequestNotConvertible {
                     detail: "cannot be expressed".into(),
                 }),
                 None => Ok(()),
@@ -6252,7 +6318,7 @@ mod tests {
     async fn chat_protocol_skip_advances_the_chain_without_cooldown() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary.clone(), backup.clone());
@@ -6276,11 +6342,11 @@ mod tests {
     async fn chat_all_skipped_is_a_400_naming_the_chat_protocol() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::skipping(
             "backup",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let router = build_chat_router(primary, backup);
 
@@ -6307,7 +6373,7 @@ mod tests {
     async fn chat_skip_spends_no_retry_budget() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary.clone(), backup);
@@ -6332,7 +6398,7 @@ mod tests {
     async fn chat_cooldown_mixed_with_a_protocol_skip_stays_cooling_down() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary, backup.clone());
@@ -6358,7 +6424,7 @@ mod tests {
     async fn chat_stream_uses_the_same_skip_rules() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary, backup);
@@ -6554,7 +6620,7 @@ mod tests {
     async fn chat_skip_refunds_the_rate_ticket() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let router = build_chat_rate_limited_router(primary);
         let raw = chat_raw();
@@ -6584,7 +6650,7 @@ mod tests {
         });
         assert!(matches!(
             classify_provider_error(&err),
-            Some(SkipReason::NotConvertible)
+            Some(ProtocolSkipReason::NotConvertible)
         ));
     }
 
