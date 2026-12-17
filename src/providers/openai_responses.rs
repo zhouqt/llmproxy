@@ -116,15 +116,8 @@ impl Provider for OpenaiResponsesProvider {
         &self.name
     }
 
-    fn can_serve_model(&self, model: &str) -> bool {
-        crate::providers::model_table_allows(&self.model_rewrite, model)
-    }
-
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        crate::providers::merge_model_rewrites(&self.model_rewrite, runtime)
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<serde_json::Value>> {

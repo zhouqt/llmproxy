@@ -240,16 +240,14 @@ pub trait Provider: Send + Sync {
     ) -> Result<serde_json::Value> {
         Err(ProxyError::SystemOneProtocolUnsupported)
     }
+    /// The provider's configured model-rewrite table.
+    fn configured_model_rewrite(&self) -> &HashMap<String, String>;
     /// Whether this provider can serve `model` without the proxy sending an
-    /// unmapped name upstream. Providers with an empty rewrite table accept
-    /// any model name verbatim (they expose a model catalog of their own);
-    /// providers with a non-empty rewrite table only accept names that are
-    /// keys in that table. The router uses this to skip providers that
-    /// would otherwise forward an unsupported model and trip a 400 from
-    /// upstream — see fix-R11 in docs/TEST_ISSUES.md.
+    /// unmapped name upstream. An empty rewrite table accepts any model name
+    /// verbatim; a non-empty table is an explicit allow-list (see
+    /// [`model_table_allows`]).
     fn can_serve_model(&self, model: &str) -> bool {
-        let _ = model;
-        true
+        model_table_allows(self.configured_model_rewrite(), model)
     }
     /// Optionally spawn a background task (e.g. token refresh). Returns a
     /// handle the server can abort on shutdown.
@@ -265,19 +263,14 @@ pub trait Provider: Send + Sync {
         let _ = self;
         None
     }
-    /// PR-12: combine the provider's configured `model_rewrite` with a
-    /// runtime request-time override map (runtime wins on key
-    /// collision). Providers that need model rewriting override this
-    /// (AnthropicProvider had a private copy pre-PR-12; Copilot used
-    /// a free function with 4 call sites). The default returns the
-    /// runtime map unchanged for providers that don't configure any
-    /// model rewriting.
+    /// Combine the provider's configured `model_rewrite` with a runtime
+    /// request-time override map (runtime wins on key collision; see
+    /// [`merge_model_rewrites`]).
     fn merged_rewrite<'a>(
         &'a self,
         runtime: &'a HashMap<String, String>,
     ) -> HashMap<String, String> {
-        let _ = self;
-        runtime.clone()
+        merge_model_rewrites(self.configured_model_rewrite(), runtime)
     }
     /// Return a best-effort list of models served by this upstream.
     ///

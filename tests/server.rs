@@ -22,6 +22,12 @@ use llmproxy::state::AppState;
 use llmproxy::tracing_capture::TracingCapture;
 use llmproxy::usage::{Outcome, UsageRecord, UsageStats};
 
+fn no_rewrite() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
+    &EMPTY
+}
+
 // Phase 2: install a benign global tracing subscriber at process
 // start so the integration-test binary's `tracing::event!` callsites
 // observe a real subscriber before the first event fires. Without
@@ -100,6 +106,10 @@ struct TestProvider {
 impl Provider for TestProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -4623,6 +4633,10 @@ impl Provider for ResponsesProvider {
         &self.name
     }
 
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
+    }
+
     async fn complete(
         &self,
         _req: &MessagesRequest,
@@ -5356,6 +5370,10 @@ impl Provider for ChatProvider {
         &self.name
     }
 
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
+    }
+
     async fn complete(
         &self,
         _req: &MessagesRequest,
@@ -5971,6 +5989,10 @@ struct SystemOneTestProvider {
 impl Provider for SystemOneTestProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(

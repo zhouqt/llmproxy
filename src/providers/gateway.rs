@@ -121,21 +121,8 @@ impl Provider for GatewayProvider {
         &self.name
     }
 
-    fn can_serve_model(&self, model: &str) -> bool {
-        // The rule is enforced once, from the gateway's own shared table,
-        // so both endpoints agree by construction. Delegating to a side
-        // would work too, but keeping it here documents that the table is
-        // protocol-agnostic (D1) and avoids picking a side arbitrarily.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
-    }
-
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<Value>> {

@@ -2482,6 +2482,12 @@ mod tests {
     use futures_util::stream;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    fn no_rewrite() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &EMPTY
+    }
+
     /// A mock provider: returns the given status as an upstream error the
     /// first `fail_count` times, then succeeds.
     struct MockProvider {
@@ -2496,6 +2502,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -2584,6 +2595,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -2610,6 +2626,10 @@ mod tests {
     impl Provider for NonCooldownProvider {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(
@@ -2841,6 +2861,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -3654,6 +3679,10 @@ mod tests {
             &self.name
         }
 
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -4118,6 +4147,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -4238,6 +4272,13 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        // Intentional test override: the allow-list is test-local rather
+        // than a configured rewrite table.
         fn can_serve_model(&self, model: &str) -> bool {
             // Empty allow-list means "no restriction" (matches the
             // OpenAiCompatProvider contract for an unconfigured rewrite
@@ -4448,6 +4489,13 @@ mod tests {
             fn name(&self) -> &str {
                 &self.name
             }
+
+            fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+                no_rewrite()
+            }
+
+            // Intentional test override: the allow-list is test-local rather
+            // than a configured rewrite table.
             fn can_serve_model(&self, model: &str) -> bool {
                 self.allowed.is_empty() || self.allowed.iter().any(|m| m == model)
             }
@@ -4718,6 +4766,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -5261,6 +5314,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -6234,6 +6292,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -6700,6 +6763,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -7083,6 +7151,10 @@ mod tests {
             &self.name
         }
 
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -7388,6 +7460,10 @@ mod tests {
     impl Provider for ScriptedProvider {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(

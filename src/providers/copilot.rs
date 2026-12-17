@@ -1841,20 +1841,8 @@ impl Provider for CopilotProvider {
         &self.name
     }
 
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
-    }
-
-    fn can_serve_model(&self, model: &str) -> bool {
-        // Mirrors OpenAiCompatProvider: empty rewrite table accepts any
-        // model verbatim (Copilot exposes its own catalog); a non-empty
-        // table is an explicit allow-list — see fix-R11.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<serde_json::Value>> {

@@ -46,6 +46,12 @@ use llmproxy::secrets::secret_string;
 use llmproxy::state::AppState;
 use llmproxy::usage::UsageStats;
 
+fn no_rewrite() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
+    &EMPTY
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // Mock LLM provider that talks real HTTP via wiremock.
 // ────────────────────────────────────────────────────────────────────────
@@ -85,6 +91,10 @@ struct WiremockOpenAiProvider {
 impl Provider for WiremockOpenAiProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -2024,6 +2034,11 @@ impl Provider for DeferredProvider {
     fn name(&self) -> &str {
         &self.name
     }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
+    }
+
     async fn complete(
         &self,
         _req: &MessagesRequest,

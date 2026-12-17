@@ -2116,10 +2116,16 @@ mod tests {
     use crate::providers::{Provider, ProviderOutput, SharedProvider};
     use crate::secrets::secret_string;
     use async_trait::async_trait;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    fn no_rewrite() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &EMPTY
+    }
 
     struct TextProvider {
         replies: Mutex<VecDeque<Option<String>>>,
@@ -2148,6 +2154,10 @@ mod tests {
     impl Provider for TextProvider {
         fn name(&self) -> &str {
             "judge"
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(
