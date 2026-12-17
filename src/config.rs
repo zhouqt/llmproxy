@@ -1439,12 +1439,12 @@ fn default_api_base_systemone() -> String {
 impl ProviderConfig {
     pub fn name(&self) -> &str {
         match self {
-            ProviderConfig::GithubCopilot { name, .. } => name,
-            ProviderConfig::Anthropic { name, .. } => name,
-            ProviderConfig::OpenaiCompat { name, .. } => name,
-            ProviderConfig::OpenaiResponses { name, .. } => name,
-            ProviderConfig::SystemOne { name, .. } => name,
-            ProviderConfig::Gateway { name, .. } => name,
+            ProviderConfig::GithubCopilot { name, .. }
+            | ProviderConfig::Anthropic { name, .. }
+            | ProviderConfig::OpenaiCompat { name, .. }
+            | ProviderConfig::OpenaiResponses { name, .. }
+            | ProviderConfig::SystemOne { name, .. }
+            | ProviderConfig::Gateway { name, .. } => name,
         }
     }
 
@@ -1463,45 +1463,36 @@ impl ProviderConfig {
         }
     }
 
-    /// Whether this provider should route its outbound requests through
-    /// the global proxy. See the field doc-comment on each variant.
     pub fn use_proxy(&self) -> bool {
         match self {
             ProviderConfig::GithubCopilot { use_proxy, .. }
             | ProviderConfig::Anthropic { use_proxy, .. }
             | ProviderConfig::OpenaiCompat { use_proxy, .. }
-            | ProviderConfig::OpenaiResponses { use_proxy, .. } => *use_proxy,
-            ProviderConfig::SystemOne { use_proxy, .. } => *use_proxy,
-            ProviderConfig::Gateway { use_proxy, .. } => *use_proxy,
+            | ProviderConfig::OpenaiResponses { use_proxy, .. }
+            | ProviderConfig::SystemOne { use_proxy, .. }
+            | ProviderConfig::Gateway { use_proxy, .. } => *use_proxy,
         }
     }
 
-    /// The provider's configured model_rewrite table (client-facing name →
-    /// upstream name). Empty = pass any name verbatim; non-empty = explicit
-    /// allow-list. Used by the `/admin/models` endpoint to enumerate the
-    /// statically-configured upstream models without contacting upstreams.
     pub fn model_rewrite(&self) -> &HashMap<String, String> {
         match self {
             ProviderConfig::GithubCopilot { model_rewrite, .. }
             | ProviderConfig::Anthropic { model_rewrite, .. }
             | ProviderConfig::OpenaiCompat { model_rewrite, .. }
-            | ProviderConfig::OpenaiResponses { model_rewrite, .. } => model_rewrite,
-            ProviderConfig::SystemOne { model_rewrite, .. } => model_rewrite,
-            ProviderConfig::Gateway { model_rewrite, .. } => model_rewrite,
+            | ProviderConfig::OpenaiResponses { model_rewrite, .. }
+            | ProviderConfig::SystemOne { model_rewrite, .. }
+            | ProviderConfig::Gateway { model_rewrite, .. } => model_rewrite,
         }
     }
 
-    /// The provider's optional client-side rate-limit block (`rate_limit:`).
-    /// `None` when absent — the provider then dispatches with no pacing,
-    /// exactly as before the knob existed.
     pub fn rate_limit(&self) -> Option<&RateLimitConfig> {
         match self {
             ProviderConfig::GithubCopilot { rate_limit, .. }
             | ProviderConfig::Anthropic { rate_limit, .. }
             | ProviderConfig::OpenaiCompat { rate_limit, .. }
-            | ProviderConfig::OpenaiResponses { rate_limit, .. } => rate_limit.as_ref(),
-            ProviderConfig::SystemOne { rate_limit, .. } => rate_limit.as_ref(),
-            ProviderConfig::Gateway { rate_limit, .. } => rate_limit.as_ref(),
+            | ProviderConfig::OpenaiResponses { rate_limit, .. }
+            | ProviderConfig::SystemOne { rate_limit, .. }
+            | ProviderConfig::Gateway { rate_limit, .. } => rate_limit.as_ref(),
         }
     }
 
