@@ -10,6 +10,7 @@ pub mod copilot;
 pub mod gateway;
 pub mod openai_compat;
 pub mod openai_responses;
+pub(crate) mod sse;
 pub mod systemone;
 
 use async_trait::async_trait;

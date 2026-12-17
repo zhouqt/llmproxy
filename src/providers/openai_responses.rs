@@ -16,18 +16,21 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::Stream;
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::anthropic::{MessagesRequest, StreamEvent};
+use crate::anthropic::MessagesRequest;
 use crate::conversion::responses::{
     anthropic_to_responses_request, make_message_id, responses_to_anthropic_response,
 };
 use crate::conversion::responses_stream::ResponsesStreamTranslator;
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
-use crate::providers::{Provider, ProviderOutput, ResponsesOutput, PassthroughErrorScrub};
+use crate::providers::sse::{
+    encode_anthropic_event, AnthropicSseDriver, AnthropicSsePipeline, SseStep,
+};
+use crate::providers::{PassthroughErrorScrub, Provider, ProviderOutput, ResponsesOutput};
 use crate::responses::{ResponsesRequest, ResponsesResponse};
 
 pub struct OpenaiResponsesProvider {
@@ -328,18 +331,80 @@ impl Provider for OpenaiResponsesProvider {
     }
 }
 
+struct ResponsesSsePipeline {
+    translator: Option<ResponsesStreamTranslator>,
+}
+
+impl ResponsesSsePipeline {
+    fn new(model: &str) -> Self {
+        Self {
+            translator: Some(ResponsesStreamTranslator::new(make_message_id(), model)),
+        }
+    }
+
+    fn set_expose_upstream_details(&mut self, expose: bool) {
+        if let Some(t) = self.translator.as_mut() {
+            t.set_expose_upstream_details(expose);
+        }
+    }
+}
+
+impl AnthropicSsePipeline for ResponsesSsePipeline {
+    fn on_data(&mut self, payload: &str, out: &mut VecDeque<Bytes>) -> SseStep {
+        if payload == "[DONE]" {
+            if let Some(mut t) = self.translator.take() {
+                for ev in t.finalize() {
+                    out.push_back(encode_anthropic_event(&ev));
+                }
+            }
+            return SseStep::Stop;
+        }
+        match serde_json::from_str::<crate::responses::ResponsesStreamEvent>(payload) {
+            Ok(ev) => {
+                if let Some(t) = self.translator.as_mut() {
+                    for out_ev in t.push_event(&ev) {
+                        out.push_back(encode_anthropic_event(&out_ev));
+                    }
+                    if t.finalized {
+                        return SseStep::Stop;
+                    }
+                }
+                // Copilot often omits [DONE] after response.completed.
+                // Finalize inline on terminal events so the client
+                // always gets message_delta + message_stop.
+                if crate::conversion::responses_stream::is_terminal_event(&ev) {
+                    if let Some(mut t) = self.translator.take() {
+                        for ev in t.finalize() {
+                            out.push_back(encode_anthropic_event(&ev));
+                        }
+                    }
+                    return SseStep::Stop;
+                }
+                SseStep::Continue
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "skipping malformed Responses SSE line: {} ({e})",
+                    crate::util::summarize_for_log(payload, "<empty payload>")
+                );
+                SseStep::Continue
+            }
+        }
+    }
+
+    fn on_eof(&mut self, out: &mut VecDeque<Bytes>) {
+        if let Some(mut t) = self.translator.take() {
+            for ev in t.finalize() {
+                out.push_back(encode_anthropic_event(&ev));
+            }
+        }
+    }
+}
+
 /// Adapter: reads a Responses API SSE byte stream and emits an
 /// Anthropic SSE byte stream.
 pub struct ResponsesSseToAnthropic<S> {
-    inner: S,
-    translator: Option<ResponsesStreamTranslator>,
-    pending: BytesMut,
-    finished: bool,
-    output_buffer: VecDeque<Bytes>,
-    /// The value of `server.expose_upstream_details` (default `true`).
-    /// When `false`, the text in upstream `response.failed` / `error` events is
-    /// replaced with the generic wording.
-    expose_upstream_details: bool,
+    driver: AnthropicSseDriver<S, ResponsesSsePipeline>,
 }
 
 impl<S> ResponsesSseToAnthropic<S>
@@ -348,12 +413,7 @@ where
 {
     pub fn new(inner: S, model: &str) -> Self {
         Self {
-            inner,
-            translator: Some(ResponsesStreamTranslator::new(make_message_id(), model)),
-            pending: BytesMut::new(),
-            finished: false,
-            output_buffer: VecDeque::new(),
-            expose_upstream_details: true,
+            driver: AnthropicSseDriver::new(inner, ResponsesSsePipeline::new(model)),
         }
     }
 
@@ -364,75 +424,10 @@ where
     /// server-level handling); they use `ProxyError::GENERIC_UPSTREAM_MESSAGE`.
     /// The default (`true`) leaves the wire bytes unchanged, character for character.
     pub fn with_expose_upstream_details(mut self, expose: bool) -> Self {
-        self.expose_upstream_details = expose;
-        if let Some(t) = self.translator.as_mut() {
-            t.set_expose_upstream_details(expose);
-        }
+        self.driver
+            .pipeline_mut()
+            .set_expose_upstream_details(expose);
         self
-    }
-
-    fn encode(ev: &StreamEvent) -> Bytes {
-        let payload = serde_json::to_string(ev).unwrap_or_default();
-        Bytes::from(format!("event: {}\ndata: {}\n\n", event_name(ev), payload))
-    }
-
-    fn process_lines(&mut self) {
-        loop {
-            let Some(pos) = self.pending.iter().position(|&b| b == b'\n') else {
-                break;
-            };
-            let line_bytes = self.pending.split_to(pos);
-            self.pending.advance(1); // consume the '\n'
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim_end_matches('\r');
-            let Some(rest) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.trim();
-            if payload.is_empty() {
-                continue;
-            }
-            if payload == "[DONE]" {
-                if let Some(mut t) = self.translator.take() {
-                    for ev in t.finalize() {
-                        self.output_buffer.push_back(Self::encode(&ev));
-                    }
-                }
-                self.finished = true;
-                return;
-            }
-            match serde_json::from_str::<crate::responses::ResponsesStreamEvent>(payload) {
-                Ok(ev) => {
-                    if let Some(t) = self.translator.as_mut() {
-                        for out in t.push_event(&ev) {
-                            self.output_buffer.push_back(Self::encode(&out));
-                        }
-                        if t.finalized {
-                            self.finished = true;
-                            return;
-                        }
-                    }
-                    // Copilot often omits [DONE] after response.completed.
-                    // Finalize inline on terminal events so the client
-                    // always gets message_delta + message_stop.
-                    if crate::conversion::responses_stream::is_terminal_event(&ev) {
-                        if let Some(mut t) = self.translator.take() {
-                            for ev in t.finalize() {
-                                self.output_buffer.push_back(Self::encode(&ev));
-                            }
-                        }
-                        self.finished = true;
-                        return;
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping malformed Responses SSE line: {} ({e})",
-                        crate::util::summarize_for_log(payload, "<empty payload>")
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -443,58 +438,7 @@ where
     type Item = Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(b) = self.output_buffer.pop_front() {
-            return Poll::Ready(Some(Ok(b)));
-        }
-        if self.finished {
-            return Poll::Ready(None);
-        }
-
-        loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    self.pending.extend_from_slice(&chunk);
-                    self.process_lines();
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    if self.finished {
-                        return Poll::Ready(None);
-                    }
-                    continue;
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    self.finished = true;
-                    return Poll::Ready(Some(Err(ProxyError::Http(e))));
-                }
-                Poll::Ready(None) => {
-                    if let Some(mut t) = self.translator.take() {
-                        for ev in t.finalize() {
-                            self.output_buffer.push_back(Self::encode(&ev));
-                        }
-                    }
-                    self.finished = true;
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-fn event_name(ev: &StreamEvent) -> &'static str {
-    match ev {
-        StreamEvent::MessageStart { .. } => "message_start",
-        StreamEvent::ContentBlockStart { .. } => "content_block_start",
-        StreamEvent::Ping => "ping",
-        StreamEvent::ContentBlockDelta { .. } => "content_block_delta",
-        StreamEvent::ContentBlockStop { .. } => "content_block_stop",
-        StreamEvent::MessageDelta { .. } => "message_delta",
-        StreamEvent::MessageStop => "message_stop",
-        StreamEvent::Error { .. } => "error",
+        Pin::new(&mut self.driver).poll_next(cx)
     }
 }
 
@@ -502,6 +446,7 @@ fn event_name(ev: &StreamEvent) -> &'static str {
 mod tests {
     use super::*;
     use crate::expect_variant;
+    use crate::providers::sse::anthropic_event_name as event_name;
     use crate::secrets::secret_string;
     use futures_util::{stream, StreamExt};
     use serde_json::json;
@@ -1576,6 +1521,7 @@ mod tests {
         // Ping, this arm is the one that takes it). Locking the
         // encoding here so a future rename of the wire-format name
         // is caught.
+        use crate::anthropic::StreamEvent;
         assert_eq!(event_name(&StreamEvent::Ping), "ping");
     }
 
