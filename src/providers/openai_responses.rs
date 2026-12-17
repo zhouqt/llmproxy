@@ -25,7 +25,7 @@ use crate::conversion::responses::{
     anthropic_to_responses_request, make_message_id, responses_to_anthropic_response,
 };
 use crate::conversion::responses_stream::ResponsesStreamTranslator;
-use crate::error::{ProxyError, Result};
+use crate::error::Result;
 use crate::identity::OutboundIdentity;
 use crate::providers::sse::{
     encode_anthropic_event, AnthropicSseDriver, AnthropicSsePipeline, SseStep,
@@ -166,12 +166,14 @@ impl Provider for OpenaiResponsesProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
                 body,
-            });
+                &headers,
+            ));
         }
 
         // A 200 carrying an error envelope is an upstream failure, not a
@@ -181,7 +183,7 @@ impl Provider for OpenaiResponsesProvider {
         if serde_json::from_str::<serde_json::Value>(&body)
             .is_ok_and(|v| crate::openai::looks_like_error_envelope(&v))
         {
-            return Err(ProxyError::Upstream { status: 400, body });
+            return Err(crate::providers::upstream_error(400, body, &headers));
         }
 
         let parsed: ResponsesResponse = serde_json::from_str(&body)?;
@@ -213,12 +215,14 @@ impl Provider for OpenaiResponsesProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let body = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
                 body,
-            });
+                &headers,
+            ));
         }
 
         // A 200 `application/json` body is not a stream; forwarding it
@@ -263,12 +267,14 @@ impl Provider for OpenaiResponsesProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
                 body,
-            });
+                &headers,
+            ));
         }
         let value: serde_json::Value = serde_json::from_str(&body)?;
         // Some OpenAI-compatible gateways answer 200 with an error
@@ -277,7 +283,7 @@ impl Provider for OpenaiResponsesProvider {
         // a "successful" response would hand the client a 200 with an
         // error body.
         if value.get("error").is_some() && value.get("object").is_none() {
-            return Err(ProxyError::Upstream { status: 400, body });
+            return Err(crate::providers::upstream_error(400, body, &headers));
         }
         Ok(ResponsesOutput::Json(value))
     }
@@ -310,12 +316,14 @@ impl Provider for OpenaiResponsesProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let body = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
                 body,
-            });
+                &headers,
+            ));
         }
 
         // A 200 `application/json` body is an error envelope, not a
@@ -445,6 +453,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ProxyError;
     use crate::expect_variant;
     use crate::providers::sse::anthropic_event_name as event_name;
     use crate::secrets::secret_string;
@@ -549,7 +558,7 @@ mod tests {
             .err()
             .expect("request should fail");
 
-        expect_variant!(error, ProxyError::Upstream { status, body } => {
+        expect_variant!(error, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 429);
             assert_eq!(body, "rate limited");
         });
@@ -629,7 +638,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
+            ProxyError::Upstream { status: 503, ref body, .. } if body == "unavailable"
         ));
     }
 

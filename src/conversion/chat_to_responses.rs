@@ -31,6 +31,7 @@ pub fn chat_to_responses_response(resp: &ChatResponse, model: &str) -> Result<Re
         // falls back instead of aborting the request with a 400.
         status: 502,
         body: format!("upstream returned no choices (chat id: {})", resp.id),
+        recovery: None,
     })?;
     let message = &choice.message;
 
@@ -416,7 +417,7 @@ mod tests {
         }));
         let err = chat_to_responses_response(&raw, "m").unwrap_err();
         match err {
-            ProxyError::Upstream { status, body } => {
+            ProxyError::Upstream { status, body, .. } => {
                 assert_eq!(status, 502);
                 assert!(body.contains("chatcmpl-6"), "{body}");
             }

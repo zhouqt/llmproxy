@@ -9,6 +9,7 @@ use std::error::Error as _;
 use thiserror::Error;
 
 use crate::conversion::util::SchemaError;
+use crate::cooldown_hints::RecoveryHint;
 use crate::router::RouteStep;
 
 #[derive(Debug, Error)]
@@ -57,7 +58,14 @@ pub enum ProxyError {
     },
 
     #[error("upstream error: status={status}, body={body}")]
-    Upstream { status: u16, body: String },
+    Upstream {
+        status: u16,
+        body: String,
+        /// Explicit upstream recovery time parsed from the response
+        /// headers/body; consumed by the router when it records a
+        /// cooldown. Never rendered to the client.
+        recovery: Option<RecoveryHint>,
+    },
 
     /// An actionable, proxy-authored error: the client's conversation
     /// carries an assistant thinking block, but the chosen upstream
@@ -82,7 +90,11 @@ pub enum ProxyError {
     /// carried status/body are the last upstream error, kept for logs and
     /// for `expose_upstream_details`.
     #[error("OpenRouter providers exhausted after provider-side errors: status={status}, body={body}")]
-    OpenRouterProvidersExhausted { status: u16, body: String },
+    OpenRouterProvidersExhausted {
+        status: u16,
+        body: String,
+        recovery: Option<RecoveryHint>,
+    },
 
     /// OpenRouter's wrapper for "the provider it routed to returned an
     /// error", with **no** provider left to drop from the `only` list
@@ -379,11 +391,13 @@ impl ProxyError {
             ProxyError::Upstream { status, .. } => ProxyError::Upstream {
                 status,
                 body: Self::GENERIC_UPSTREAM_BODY.to_string(),
+                recovery: None,
             },
             ProxyError::OpenRouterProvidersExhausted { status, .. } => {
                 ProxyError::OpenRouterProvidersExhausted {
                     status,
                     body: Self::GENERIC_UPSTREAM_BODY.to_string(),
+                    recovery: None,
                 }
             }
             ProxyError::OpenRouterProviderError { status, .. } => {
@@ -399,6 +413,7 @@ impl ProxyError {
                 ProxyError::Upstream {
                     status,
                     body: Self::GENERIC_UPSTREAM_BODY.to_string(),
+                    recovery: None,
                 }
             }
             // Carries upstream text: replace it with the generic wording.
@@ -806,7 +821,8 @@ mod tests {
         assert_eq!(
             ProxyError::Upstream {
                 status: 503,
-                body: "x".into()
+                body: "x".into(),
+                recovery: None,
             }
             .status_code(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -819,6 +835,7 @@ mod tests {
             let actual = ProxyError::Upstream {
                 status,
                 body: "x".into(),
+                recovery: None,
             }
             .is_cooldownable();
             assert_eq!(
@@ -844,6 +861,7 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 429,
             body: body.to_string(),
+            recovery: None,
         };
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -861,6 +879,7 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 502,
             body: "not json".into(),
+            recovery: None,
         };
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -872,6 +891,7 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 0,
             body: "x".into(),
+            recovery: None,
         };
         // We don't crash — fall back to BAD_GATEWAY.
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
@@ -889,6 +909,7 @@ mod tests {
             last: Box::new(ProxyError::Upstream {
                 status: 503,
                 body: "down".into(),
+                recovery: None,
             }),
         };
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
@@ -913,6 +934,7 @@ mod tests {
             last: Box::new(ProxyError::Upstream {
                 status: 503,
                 body: "down".into(),
+                recovery: None,
             }),
         };
         assert_eq!(
@@ -972,6 +994,7 @@ mod tests {
             last: Box::new(ProxyError::Upstream {
                 status: 502,
                 body: "backup down".into(),
+                recovery: None,
             }),
         };
         let resp = err.into_response();
@@ -987,6 +1010,7 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 429,
             body: "{\"quota\": \"exhausted for account foo\"}".into(),
+            recovery: None,
         }
         .without_upstream_details();
 
@@ -1013,6 +1037,7 @@ mod tests {
             last: Box::new(ProxyError::Upstream {
                 status: 500,
                 body: "primary down".into(),
+                recovery: None,
             }),
         }
         .without_upstream_details();
@@ -1029,6 +1054,7 @@ mod tests {
         let upstream = ProxyError::Upstream {
             status: 500,
             body: "upstream said no".into(),
+            recovery: None,
         };
         assert_eq!(
             upstream.client_message(true),
@@ -1195,6 +1221,7 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 502,
             body: "bad gateway".into(),
+            recovery: None,
         };
         assert!(err.failed_providers_header().is_none());
 
@@ -1210,6 +1237,7 @@ mod tests {
         let err = ProxyError::OpenRouterProvidersExhausted {
             status: 400,
             body: r#"{"error":{"message":"Provider returned error"}}"#.into(),
+            recovery: None,
         };
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
         assert!(!err.is_cooldownable());
@@ -1218,7 +1246,7 @@ mod tests {
             ProxyError::GENERIC_UPSTREAM_MESSAGE
         );
         match err.without_upstream_details() {
-            ProxyError::OpenRouterProvidersExhausted { status, body } => {
+            ProxyError::OpenRouterProvidersExhausted { status, body, .. } => {
                 assert_eq!(status, 400);
                 assert_eq!(body, ProxyError::GENERIC_UPSTREAM_BODY);
             }
@@ -1231,6 +1259,7 @@ mod tests {
         let err = ProxyError::OpenRouterProvidersExhausted {
             status: 400,
             body: r#"{"metadata":{"raw":"secret upstream detail"}}"#.into(),
+            recovery: None,
         };
         let resp = axum::response::IntoResponse::into_response(
             err.without_upstream_details(),

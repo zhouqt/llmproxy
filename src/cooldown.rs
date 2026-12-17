@@ -8,10 +8,16 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
+use crate::cooldown_hints::RecoveryHint;
+
 #[derive(Debug, Clone)]
 struct CooldownEntry {
     until: Instant,
     status: u16,
+    /// Consecutive cooldownable failures since the last success. Kept even
+    /// after `until` passes so the next failure continues the backoff
+    /// sequence instead of restarting at the baseline TTL.
+    consecutive_failures: u32,
 }
 
 /// Tracks per-provider cooldown windows.
@@ -20,11 +26,17 @@ pub struct CooldownCache {
     inner: Arc<RwLock<HashMap<String, CooldownEntry>>>,
 }
 
-/// Maximum characters of upstream body we emit in a single
-/// `tracing::warn!`. The body itself is NOT stored — it is only
-/// truncated for the warn log so operator can see *why* a provider
-/// was cooled down without flooding the log or holding onto KB-sized
-/// upstream payloads.
+/// Exponential backoff delay: `base_ttl * 2^(failures - 1)` capped at
+/// `max_backoff`. The exponent is clamped to avoid overflow on long failure
+/// streaks; a saturated multiplication falls back to the cap.
+fn exponential_delay(base_ttl: Duration, failures: u32, max_backoff: Duration) -> Duration {
+    let exponent = failures.saturating_sub(1).min(31);
+    let multiplier = 1u32 << exponent;
+    base_ttl
+        .checked_mul(multiplier)
+        .map(|delay| delay.min(max_backoff))
+        .unwrap_or(max_backoff)
+}
 
 impl CooldownCache {
     pub fn new() -> Self {
@@ -41,6 +53,37 @@ impl CooldownCache {
         }
     }
 
+    /// Record a cooldownable failure and write the resulting bench.
+    ///
+    /// An explicit recovery hint wins outright (it is never truncated by
+    /// `max_backoff`). Without a hint the delay is exponential in the
+    /// provider's consecutive failure count, capped at `max_backoff`. An
+    /// already-active cooldown is only ever extended, never shortened.
+    pub async fn record_failure(
+        &self,
+        provider: &str,
+        status: u16,
+        reason: &str,
+        base_ttl: Duration,
+        hint: Option<RecoveryHint>,
+        max_backoff: Duration,
+    ) {
+        self.record_failure_inner(
+            provider,
+            status,
+            reason,
+            base_ttl,
+            hint,
+            Some(max_backoff),
+            true,
+        )
+        .await;
+    }
+
+    /// Fixed-TTL cooldown used by the model-unsupported rule and by
+    /// tests that preset a cooldown. Fixed cooldowns do not advance the
+    /// consecutive-failure counter: a model-unsupported 400 must not
+    /// inflate the exponential backoff earned by a later 429.
     pub async fn mark_cooldown(
         &self,
         provider: &str,
@@ -48,14 +91,46 @@ impl CooldownCache {
         status: u16,
         reason: &str,
     ) {
+        self.record_failure_inner(provider, status, reason, duration, None, None, false)
+            .await;
+    }
+
+    async fn record_failure_inner(
+        &self,
+        provider: &str,
+        status: u16,
+        reason: &str,
+        base_ttl: Duration,
+        hint: Option<RecoveryHint>,
+        max_backoff: Option<Duration>,
+        increment_failures: bool,
+    ) {
+        let now = Instant::now();
         let mut guard = self.inner.write().await;
-        guard.insert(
-            provider.to_string(),
-            CooldownEntry {
-                until: Instant::now() + duration,
+        let entry = guard
+            .entry(provider.to_string())
+            .or_insert(CooldownEntry {
+                until: now,
                 status,
+                consecutive_failures: 0,
+            });
+        if increment_failures {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        }
+        let failures = entry.consecutive_failures;
+        let (delay, source) = match hint {
+            Some(hint) => (hint.delay, hint.source.as_str()),
+            None => match max_backoff {
+                Some(cap) => (exponential_delay(base_ttl, failures, cap), "backoff"),
+                None => (base_ttl, "backoff"),
             },
-        );
+        };
+        let candidate_until = now + delay;
+        if candidate_until > entry.until {
+            entry.until = candidate_until;
+        }
+        entry.status = status;
+        let duration_secs = entry.until.saturating_duration_since(now).as_secs();
         // Some upstreams (e.g. DeepSeek on auth failure) return bodies
         // longer than a kilobyte. Emit the body in the cooldown warn
         // (truncated) so operator can see *why* a provider was cooled,
@@ -64,17 +139,32 @@ impl CooldownCache {
         tracing::warn!(
             provider = provider,
             status = status,
-            duration_secs = duration.as_secs(),
+            duration_secs = duration_secs,
+            consecutive_failures = failures,
+            cooldown_source = source,
             reason = %crate::util::summarize_for_log(reason, "<empty body>"),
             "provider marked cooldown"
         );
     }
 
-    /// Garbage-collect expired entries. Cheap to call.
-    pub async fn cleanup(&self) {
+    /// Record a successful upstream response for `provider`.
+    ///
+    /// Clears the consecutive-failure counter so the next failure starts
+    /// again at the baseline TTL. An active cooldown is left untouched: a
+    /// concurrent old request succeeding must not erase or shorten a bench
+    /// another request just earned. An expired entry is removed (its
+    /// counter is zeroed anyway).
+    pub async fn mark_success(&self, provider: &str) {
         let now = Instant::now();
         let mut guard = self.inner.write().await;
-        guard.retain(|_, e| e.until > now);
+        let expired = guard
+            .get(provider)
+            .is_some_and(|entry| entry.until <= now);
+        if expired {
+            guard.remove(provider);
+        } else if let Some(entry) = guard.get_mut(provider) {
+            entry.consecutive_failures = 0;
+        }
     }
 
     /// Snapshot of currently-cooling providers for debugging/headers.
@@ -103,6 +193,25 @@ impl Default for CooldownCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cooldown_hints::RecoverySource;
+
+    const MAX_BACKOFF: Duration = Duration::from_secs(14_400);
+
+    async fn failures(c: &CooldownCache, provider: &str) -> u32 {
+        c.inner
+            .read()
+            .await
+            .get(provider)
+            .map_or(0, |entry| entry.consecutive_failures)
+    }
+
+    async fn remaining(c: &CooldownCache, provider: &str) -> Duration {
+        c.active()
+            .await
+            .into_iter()
+            .find(|(name, _, _)| name == provider)
+            .map_or(Duration::ZERO, |(_, _, left)| left)
+    }
 
     #[tokio::test]
     async fn mark_and_expire() {
@@ -124,16 +233,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_removes_expired() {
+    async fn expired_entries_keep_failure_count() {
         let c = CooldownCache::new();
-        c.mark_cooldown("a", Duration::from_millis(10), 500, "")
+        let hint = RecoveryHint {
+            delay: Duration::from_millis(10),
+            source: RecoverySource::Header,
+        };
+        c.record_failure("a", 429, "", Duration::from_secs(300), Some(hint), MAX_BACKOFF)
             .await;
-        c.mark_cooldown("b", Duration::from_secs(60), 429, "").await;
+        assert_eq!(failures(&c, "a").await, 1);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        c.cleanup().await;
-        let active = c.active().await;
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].0, "b");
+        assert!(c.active().await.is_empty());
+        assert!(!c.is_cooling_down("a").await);
+        assert_eq!(failures(&c, "a").await, 1);
     }
 
     #[tokio::test]
@@ -193,6 +305,133 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].0, "shared");
         assert_eq!(snapshot[0].1, 429);
+        // Fixed cooldowns do not advance the backoff counter.
+        assert_eq!(failures(&c, "shared").await, 0);
+    }
+
+    #[tokio::test]
+    async fn fixed_cooldown_does_not_advance_backoff_counter() {
+        let c = CooldownCache::new();
+        c.mark_cooldown("p", Duration::from_secs(60), 400, "model not supported")
+            .await;
+        assert_eq!(failures(&c, "p").await, 0);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        c.mark_cooldown("p", Duration::from_millis(5), 400, "")
+            .await;
+        assert_eq!(failures(&c, "p").await, 0);
+        c.mark_success("p").await;
+        assert_eq!(failures(&c, "p").await, 0);
+    }
+
+    #[test]
+    fn exponential_sequence_and_cap() {
+        let base = Duration::from_secs(300);
+        let expected = [300u64, 600, 1200, 2400, 4800, 9600, 14_400, 14_400];
+        for (index, want) in expected.into_iter().enumerate() {
+            assert_eq!(
+                exponential_delay(base, index as u32 + 1, MAX_BACKOFF),
+                Duration::from_secs(want)
+            );
+        }
+        let short = Duration::from_secs(5);
+        let expected_short = [5u64, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10_240, 14_400];
+        for (index, want) in expected_short.into_iter().enumerate() {
+            assert_eq!(
+                exponential_delay(short, index as u32 + 1, MAX_BACKOFF),
+                Duration::from_secs(want)
+            );
+        }
+        assert_eq!(
+            exponential_delay(Duration::from_secs(60), 0, MAX_BACKOFF),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            exponential_delay(Duration::MAX, 2, MAX_BACKOFF),
+            MAX_BACKOFF
+        );
+    }
+
+    #[tokio::test]
+    async fn record_failure_backs_off_and_hint_overrides_cap() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "body", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 1);
+        let left = remaining(&c, "p").await;
+        assert!(left > Duration::from_secs(299) && left <= Duration::from_secs(300));
+
+        let hint = RecoveryHint {
+            delay: Duration::from_secs(86_400),
+            source: RecoverySource::Body,
+        };
+        c.record_failure("p", 429, "body", Duration::from_secs(300), Some(hint), MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 2);
+        // Explicit hints are not truncated to the 4-hour backoff cap.
+        let left = remaining(&c, "p").await;
+        assert!(left > Duration::from_secs(86_390) && left <= Duration::from_secs(86_400));
+    }
+
+    #[tokio::test]
+    async fn active_until_is_never_shortened() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        let before = remaining(&c, "p").await;
+        c.record_failure("p", 500, "", Duration::from_secs(5), None, MAX_BACKOFF)
+            .await;
+        let after = remaining(&c, "p").await;
+        // Second failure's 10s backoff is shorter than the remaining first
+        // bench, so the until stays where it was and the status updates.
+        assert!(after > Duration::from_secs(298));
+        assert!(before >= after);
+        let snapshot = c.active().await;
+        assert_eq!(snapshot[0].1, 500);
+    }
+
+    #[tokio::test]
+    async fn mark_success_zeros_counter_but_keeps_active_until() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        let before = remaining(&c, "p").await;
+        c.mark_success("p").await;
+        assert_eq!(failures(&c, "p").await, 0);
+        assert!(c.is_cooling_down("p").await);
+        let after = remaining(&c, "p").await;
+        assert!(after > Duration::from_secs(298));
+        assert!(before >= after);
+
+        // No entry: a success is a no-op.
+        c.mark_success("never-seen").await;
+        assert!(!c.is_cooling_down("never-seen").await);
+    }
+
+    #[tokio::test]
+    async fn mark_success_removes_expired_entry() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_millis(5), None, MAX_BACKOFF)
+            .await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(failures(&c, "p").await, 1);
+        c.mark_success("p").await;
+        assert!(c.inner.read().await.get("p").is_none());
+        assert_eq!(failures(&c, "p").await, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_entry_success_and_fresh_failure_start_at_baseline() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        c.mark_success("p").await;
+        assert_eq!(failures(&c, "p").await, 0);
+        // Simulate expiry of the still-active entry without sleeping five
+        // minutes: the next record increments to 1 only if we clear it.
+        c.inner.write().await.remove("p");
+        c.record_failure("p", 429, "", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 1);
     }
 
     #[test]

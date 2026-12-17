@@ -7,6 +7,7 @@ pub mod chat;
 pub mod config;
 pub mod conversion;
 pub mod cooldown;
+pub mod cooldown_hints;
 pub mod error;
 pub mod extractor;
 pub mod identity;

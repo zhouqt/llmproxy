@@ -715,6 +715,7 @@ impl CopilotProvider {
                     status: 401,
                     body: "copilot token is corrupt; trigger bootstrap via /admin/copilot/auth"
                         .to_string(),
+                    recovery: None,
                 })
             }
             Err(err @ HeaderBuildError::CorruptVersion) => {
@@ -726,6 +727,7 @@ impl CopilotProvider {
                 Err(ProxyError::Upstream {
                     status: 401,
                     body: format!("{err}; fix the github_copilot provider config"),
+                    recovery: None,
                 })
             }
         }
@@ -804,6 +806,7 @@ impl CopilotProvider {
                 return Err(ProxyError::Upstream {
                     status: 401,
                     body: "github_copilot not authenticated".to_string(),
+                    recovery: None,
                 });
             }
         };
@@ -834,6 +837,7 @@ impl CopilotProvider {
                     body: format!(
                         "github_copilot credentials rejected (was {status}); trigger bootstrap via /admin/copilot/auth"
                     ),
+                    recovery: None,
                 })
             }
             Err(CopilotFetchError::Transient(reason)) => {
@@ -855,6 +859,7 @@ impl CopilotProvider {
                 Err(ProxyError::Upstream {
                     status: 502,
                     body: reason,
+                    recovery: None,
                 })
             }
             // fetch_copilot_token never returns Auth, but Rust needs the
@@ -1454,22 +1459,21 @@ impl CopilotProvider {
 
         let resp = self.send_with_token(&self.responses_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         // Copilot (like DeepSeek) can answer HTTP 200 with an OpenAI error
         // envelope. Normalize it to the same 400 shape the chat path uses so
         // endpoint negotiation and `is_model_unsupported` see it.
         let parsed: Value = serde_json::from_str(&text)?;
         if crate::openai::looks_like_error_envelope(&parsed) {
-            return Err(ProxyError::Upstream {
-                status: 400,
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(400, text, &headers));
         }
         let parsed: crate::responses::ResponsesResponse = serde_json::from_value(parsed)?;
         let msg_id = crate::conversion::make_message_id();
@@ -1493,12 +1497,14 @@ impl CopilotProvider {
 
         let resp = self.send_with_token(&self.responses_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         let resp = check_not_error_envelope(resp).await?;
         let sse = crate::providers::openai_responses::ResponsesSseToAnthropic::new(
@@ -1525,12 +1531,14 @@ impl CopilotProvider {
 
         let resp = self.send_with_token(&self.chat_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         // GitHub Copilot (like DeepSeek) returns HTTP 200 with an OpenAI
         // error envelope when the model name isn't recognized, instead of
@@ -1539,10 +1547,7 @@ impl CopilotProvider {
         // generic 500 "missing field `object`".
         let parsed: Value = serde_json::from_str(&text)?;
         if crate::openai::looks_like_error_envelope(&parsed) {
-            return Err(ProxyError::Upstream {
-                status: 400,
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(400, text, &headers));
         }
         let chat: crate::openai::ChatResponse = serde_json::from_value(parsed)?;
         let msg_id = crate::conversion::make_message_id();
@@ -1572,12 +1577,14 @@ impl CopilotProvider {
 
         let resp = self.send_with_token(&self.chat_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         let resp = check_not_error_envelope(resp).await?;
         let sse = OpenAiSseToAnthropic::new(resp.bytes_stream(), &req.model)
@@ -1656,6 +1663,7 @@ impl CopilotProvider {
 /// surfaces). Only JSON content types are buffered: an SSE response must be
 /// returned untouched so it keeps streaming.
 async fn check_not_error_envelope(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let headers = resp.headers().clone();
     let is_json = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1669,10 +1677,7 @@ async fn check_not_error_envelope(resp: reqwest::Response) -> Result<reqwest::Re
     let text = resp.text().await?;
     if let Ok(value) = serde_json::from_str::<Value>(&text) {
         if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream {
-                status: 400,
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(400, text, &headers));
         }
     }
     // A 200 JSON body where SSE was expected is not something any adapter
@@ -1683,10 +1688,7 @@ async fn check_not_error_envelope(resp: reqwest::Response) -> Result<reqwest::Re
         body = %crate::util::summarize_for_log(&text, "<empty body>"),
         "copilot returned JSON where SSE was expected"
     );
-    Err(ProxyError::Upstream {
-        status: 502,
-        body: text,
-    })
+    Err(crate::providers::upstream_error(502, text, &headers))
 }
 
 /// Log every upstream failure at the provider boundary. The client-facing
@@ -1694,7 +1696,7 @@ async fn check_not_error_envelope(resp: reqwest::Response) -> Result<reqwest::Re
 /// log keeps the detail operators need. `summarize_for_log` caps the size
 /// and strips control characters (the body can be a multi-KB HTML page).
 fn log_upstream_error(model: &str, endpoint: CopilotEndpoint, err: &ProxyError) {
-    if let ProxyError::Upstream { status, body } = err {
+    if let ProxyError::Upstream { status, body, .. } = err {
         tracing::warn!(
             model,
             endpoint = endpoint.as_str(),
@@ -1713,7 +1715,7 @@ fn log_upstream_error(model: &str, endpoint: CopilotEndpoint, err: &ProxyError) 
 /// `invalid parameter` or `model not found` must NOT match: retrying it on
 /// the other endpoint would just double the failure.
 fn endpoint_rejection(err: &ProxyError) -> Option<CopilotEndpoint> {
-    let ProxyError::Upstream { status, body } = err else {
+    let ProxyError::Upstream { status, body, .. } = err else {
         return None;
     };
     if !matches!(status, 400 | 404) {
@@ -1745,8 +1747,12 @@ fn endpoint_rejection(err: &ProxyError) -> Option<CopilotEndpoint> {
 /// `/v1/responses` for 60 s — so it becomes a `RequestNotConvertible`
 /// local skip instead (no cooldown, no retry budget). Any other failure
 /// keeps its `Upstream` shape.
-fn chat_upstream_error(status: u16, body: String) -> ProxyError {
-    let err = ProxyError::Upstream { status, body };
+fn chat_upstream_error(
+    status: u16,
+    body: String,
+    headers: &reqwest::header::HeaderMap,
+) -> ProxyError {
+    let err = crate::providers::upstream_error(status, body, headers);
     match endpoint_rejection(&err) {
         Some(CopilotEndpoint::ChatCompletions) => ProxyError::RequestNotConvertible {
             detail: "this model is not served via the /chat/completions endpoint".to_string(),
@@ -1962,17 +1968,19 @@ impl Provider for CopilotProvider {
         let body = self.responses_passthrough_body(raw, model_rewrite, false);
         let resp = self.send_with_token(&self.responses_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         let value: Value = serde_json::from_str(&text)?;
         // Copilot answers unknown models with a 200 error envelope.
         if value.get("error").is_some() && value.get("object").is_none() {
-            return Err(ProxyError::Upstream { status: 400, body: text });
+            return Err(crate::providers::upstream_error(400, text, &headers));
         }
         Ok(crate::providers::ResponsesOutput::Json(value))
     }
@@ -1989,12 +1997,14 @@ impl Provider for CopilotProvider {
         let body = self.responses_passthrough_body(raw, model_rewrite, true);
         let resp = self.send_with_token(&self.responses_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         // Copilot documents a 200 JSON error envelope for unknown
         // models — on the streaming call it must become an upstream
@@ -2028,9 +2038,10 @@ impl Provider for CopilotProvider {
         let body = self.chat_passthrough_body(req.raw, model_rewrite, false);
         let resp = self.send_with_token(&self.chat_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(chat_upstream_error(status.as_u16(), text));
+            return Err(chat_upstream_error(status.as_u16(), text, &headers));
         }
         let value: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -2040,10 +2051,10 @@ impl Provider for CopilotProvider {
                     error = %e,
                     "copilot Chat response failed to parse; treating it as a gateway failure"
                 );
-                return Err(ProxyError::Upstream { status: 502, body: text });
+                return Err(crate::providers::upstream_error(502, text, &headers));
             }
         };
-        crate::providers::classify_chat_completion_response(value, text)
+        crate::providers::classify_chat_completion_response(value, text, &headers)
     }
 
     /// Streaming twin of the passthrough above.
@@ -2055,9 +2066,10 @@ impl Provider for CopilotProvider {
         let body = self.chat_passthrough_body(req.raw, model_rewrite, true);
         let resp = self.send_with_token(&self.chat_url(), &body).await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(chat_upstream_error(status.as_u16(), text));
+            return Err(chat_upstream_error(status.as_u16(), text, &headers));
         }
         let resp = crate::providers::reject_json_stream(resp).await?;
         let stream = crate::providers::PassthroughErrorScrub::new(
@@ -2322,7 +2334,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 400, ref body } if body == "unsupported parameter"
+            ProxyError::Upstream { status: 400, ref body, .. } if body == "unsupported parameter"
         ));
     }
 
@@ -2483,7 +2495,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 401);
             assert!(
                 body.contains("copilot token is corrupt"),
@@ -2525,7 +2537,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 401);
             assert!(
                 body.contains("vscode_version is not a valid HTTP header value"),
@@ -3031,7 +3043,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 502, ref body } if body == "bad gateway"
+            ProxyError::Upstream { status: 502, ref body, .. } if body == "bad gateway"
         ));
     }
 
@@ -3058,7 +3070,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 429, ref body } if body == "rate limited"
+            ProxyError::Upstream { status: 429, ref body, .. } if body == "rate limited"
         ));
     }
 
@@ -3721,11 +3733,11 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             complete,
-            ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
+            ProxyError::Upstream { status: 503, ref body, .. } if body == "unavailable"
         ));
         assert!(matches!(
             stream,
-            ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
+            ProxyError::Upstream { status: 503, ref body, .. } if body == "unavailable"
         ));
     }
 
@@ -3758,7 +3770,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 402, ref body }
+            ProxyError::Upstream { status: 402, ref body, .. }
                 if body == "You have exceeded your monthly quota"
         ));
     }
@@ -3792,7 +3804,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 402, ref body }
+            ProxyError::Upstream { status: 402, ref body, .. }
                 if body == "You have exceeded your monthly quota"
         ));
     }
@@ -3825,7 +3837,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 402, ref body }
+            ProxyError::Upstream { status: 402, ref body, .. }
                 if body == "You have exceeded your monthly quota"
         ));
     }
@@ -3858,7 +3870,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 402, ref body }
+            ProxyError::Upstream { status: 402, ref body, .. }
                 if body == "You have exceeded your monthly quota"
         ));
     }
@@ -3895,7 +3907,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .err()
             .expect("error envelope should surface as Err");
 
-        expect_variant!(error, ProxyError::Upstream { status, body } => {
+        expect_variant!(error, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("Model not supported"), "body was: {body}");
             assert!(body.contains("model_not_found"), "body was: {body}");
@@ -4280,7 +4292,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .err()
             .expect("must fast-fail");
         match err {
-            ProxyError::Upstream { status, body } => {
+            ProxyError::Upstream { status, body, .. } => {
                 assert_eq!(status, 401);
                 assert!(body.contains("not authenticated"), "body: {body}");
             }
@@ -4355,7 +4367,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .err()
             .expect("must fast-fail");
         match err {
-            ProxyError::Upstream { status, body } => {
+            ProxyError::Upstream { status, body, .. } => {
                 assert_eq!(status, 401);
                 assert!(body.contains("not authenticated"), "body: {body}");
             }
@@ -4435,7 +4447,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .err()
             .expect("must fast-fail");
         match err {
-            ProxyError::Upstream { status, body } => {
+            ProxyError::Upstream { status, body, .. } => {
                 assert_eq!(status, 401);
                 assert!(
                     body.contains("rejected") || body.contains("trigger bootstrap"),
@@ -6131,18 +6143,21 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             let err = ProxyError::Upstream {
                 status,
                 body: "model gemini-4-hydrogen does not support Responses API.".into(),
+                recovery: None,
             };
             assert_eq!(endpoint_rejection(&err), Some(CopilotEndpoint::Responses));
 
             let err = ProxyError::Upstream {
                 status,
                 body: "Model x is not accessible via the /responses endpoint".into(),
+                recovery: None,
             };
             assert_eq!(endpoint_rejection(&err), Some(CopilotEndpoint::Responses));
 
             let err = ProxyError::Upstream {
                 status,
                 body: "model x is not accessible via the /chat/completions endpoint".into(),
+                recovery: None,
             };
             assert_eq!(
                 endpoint_rejection(&err),
@@ -6152,6 +6167,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             let err = ProxyError::Upstream {
                 status,
                 body: "Model x does not support the Chat Completions API".into(),
+                recovery: None,
             };
             assert_eq!(
                 endpoint_rejection(&err),
@@ -6177,6 +6193,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             let err = ProxyError::Upstream {
                 status,
                 body: body.to_string(),
+                recovery: None,
             };
             assert_eq!(endpoint_rejection(&err), None, "{status} {body}");
         }
@@ -6360,7 +6377,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .await
             .err()
             .expect("both endpoints rejected");
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("/chat/completions"), "{body}");
         });
@@ -6429,7 +6446,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .await
             .err()
             .unwrap();
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("invalid parameter"), "{body}");
         });
@@ -6494,7 +6511,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .await
             .err()
             .expect("envelope must surface");
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("rate limited"), "{body}");
         });
@@ -6613,7 +6630,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
             .await
             .err()
             .expect("malformed JSON must surface");
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 502);
             assert_eq!(body, "not json");
         });

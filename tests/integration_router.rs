@@ -122,6 +122,7 @@ impl Provider for WiremockOpenAiProvider {
             return Err(ProxyError::Upstream {
                 status: status.as_u16(),
                 body: text,
+                recovery: None,
             });
         }
         let parsed: Value = serde_json::from_str(&text).map_err(ProxyError::Json)?;
@@ -210,6 +211,8 @@ async fn mock_llm_provider_primary_succeeds_returns_anthropic_response() {
         },
         proxy: Default::default(),
         user_agent: llmproxy::config::default_user_agent(),
+        cooldown_max_backoff_seconds:
+            llmproxy::config::default_cooldown_max_backoff_seconds(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
             auto_mode_model: None,
@@ -1095,7 +1098,7 @@ async fn mock_llm_provider_does_not_fall_back_on_403() {
         .err()
         .expect("403 must surface as Err, not silently fall back");
     match err {
-        ProxyError::Upstream { status, body } => {
+        ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 403);
             assert_eq!(body, "forbidden");
         }
@@ -1217,7 +1220,7 @@ async fn mock_llm_provider_chain_exhausted_returns_last_upstream_error() {
                 _ => panic!("expected two RouteStep::Failed entries"),
             }
             match last.as_ref() {
-                ProxyError::Upstream { status, body } => {
+                ProxyError::Upstream { status, body, .. } => {
                     assert_eq!(*status, 500);
                     assert_eq!(body, "backup-error");
                 }
@@ -1550,7 +1553,7 @@ async fn http_end_to_end_anthropic_provider_strip_max_attempts_then_passthrough(
         .err()
         .expect("second 400 must surface as Err, not fall back");
     match err {
-        ProxyError::Upstream { status, body } => {
+        ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(
                 body.contains("must be passed back"),
@@ -1593,6 +1596,8 @@ fn build_axum_app(
         proxy: Default::default(),
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
+        cooldown_max_backoff_seconds:
+            llmproxy::config::default_cooldown_max_backoff_seconds(),
         providers: provider_configs,
         models: vec![ModelConfig {
             name: "claude-test".to_string(),
@@ -2053,6 +2058,7 @@ impl Provider for DeferredProvider {
                     Err(ProxyError::Upstream {
                         status: *status,
                         body: format!("synthetic-{status}"),
+                        recovery: None,
                     })
                 } else {
                     Ok(ProviderOutput::Json(ok.clone()))

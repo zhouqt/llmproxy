@@ -2673,6 +2673,7 @@ mod tests {
                 return Err(crate::error::ProxyError::Upstream {
                     status: 400,
                     body: "invalid params: output_config.effort is not supported".into(),
+                    recovery: None,
                 });
             }
             Ok(ProviderOutput::Json(json!({
@@ -4190,6 +4191,7 @@ mod tests {
                 ScriptedReply::Error(status) => Err(crate::error::ProxyError::Upstream {
                     status,
                     body: "scripted".to_string(),
+                    recovery: None,
                 }),
             }
         }
@@ -4529,7 +4531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_action_concurrent_failures_follow_last_writer_cooldown_and_release_tickets() {
+    async fn per_action_concurrent_failures_keep_longer_active_cooldown_and_release_tickets() {
         let (provider, mut started) = ScriptedClassifierProvider::new();
         provider.gate("a", 1);
         provider.gate("b", 1);
@@ -4581,9 +4583,12 @@ mod tests {
         let active = router.cooldown().active().await;
         assert_eq!(active.len(), 1, "active cooldowns: {active:?}");
         assert_eq!(active[0].0, "judge");
-        assert_eq!(active[0].1, 503, "the later shorter failure overwrote 429");
-        assert!(active[0].2 <= Duration::from_secs(5));
-        assert!(active[0].2 > Duration::from_secs(0));
+        assert_eq!(active[0].1, 503, "status tracks the latest failure");
+        assert!(
+            active[0].2 > Duration::from_secs(30),
+            "a later shorter failure must not shorten the active 429 cooldown"
+        );
+        assert!(active[0].2 <= Duration::from_secs(60));
     }
 
     #[test]

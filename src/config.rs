@@ -99,6 +99,13 @@ pub struct Config {
     /// big model.
     #[serde(default)]
     pub auto_mode_review: AutoModeReviewConfig,
+    /// Upper bound (seconds) for the exponential cooldown backoff used
+    /// when an upstream error carries no explicit recovery time. Defaults
+    /// to 4 hours. Explicit recovery hints from response headers or error
+    /// bodies are used as given and are not truncated to this cap. Must
+    /// be greater than 0.
+    #[serde(default = "default_cooldown_max_backoff_seconds")]
+    pub cooldown_max_backoff_seconds: u64,
     /// Where `${VAR}` placeholders resolve from.
     ///
     /// Absent (the default) means "process environment only" — the
@@ -120,6 +127,7 @@ impl Default for Config {
             models: Vec::new(),
             usage_capacity: default_usage_capacity(),
             auto_mode_review: AutoModeReviewConfig::default(),
+            cooldown_max_backoff_seconds: default_cooldown_max_backoff_seconds(),
             secrets: SecretsConfig::default(),
         }
     }
@@ -127,6 +135,10 @@ impl Default for Config {
 
 fn default_usage_capacity() -> usize {
     DEFAULT_USAGE_CAPACITY
+}
+
+pub fn default_cooldown_max_backoff_seconds() -> u64 {
+    14_400
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1530,6 +1542,11 @@ impl Config {
                     .into(),
             ));
         }
+        if self.cooldown_max_backoff_seconds == 0 {
+            return Err(ProxyError::Config(
+                "cooldown_max_backoff_seconds must be greater than 0".into(),
+            ));
+        }
         if self.providers.is_empty() {
             return Err(ProxyError::Config("at least one provider required".into()));
         }
@@ -2640,6 +2657,54 @@ models:
 "#;
         let cfg = Config::parse(raw).unwrap();
         assert_eq!(cfg.server.max_request_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn cooldown_max_backoff_defaults_to_14400_and_can_be_overridden() {
+        let raw = r#"
+providers:
+  - name: copilot
+    type: github_copilot
+models:
+  - name: gpt-4
+    primary: copilot
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        assert_eq!(
+            cfg.cooldown_max_backoff_seconds,
+            default_cooldown_max_backoff_seconds()
+        );
+        assert_eq!(cfg.cooldown_max_backoff_seconds, 14_400);
+
+        let raw = r#"
+cooldown_max_backoff_seconds: 600
+providers:
+  - name: copilot
+    type: github_copilot
+models:
+  - name: gpt-4
+    primary: copilot
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        assert_eq!(cfg.cooldown_max_backoff_seconds, 600);
+    }
+
+    #[test]
+    fn validation_rejects_a_zero_cooldown_backoff_cap() {
+        let raw = r#"
+cooldown_max_backoff_seconds: 0
+providers:
+  - name: copilot
+    type: github_copilot
+models:
+  - name: gpt-4
+    primary: copilot
+"#;
+        let err = Config::parse(raw).unwrap_err();
+        assert!(
+            format!("{err}").contains("cooldown_max_backoff_seconds"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

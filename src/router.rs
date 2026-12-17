@@ -13,6 +13,7 @@ use crate::chat::ChatInbound;
 use crate::config::{Config, ModelConfig};
 
 use crate::cooldown::CooldownCache;
+use crate::cooldown_hints::RecoveryHint;
 use crate::error::{ProxyError, Result};
 use crate::providers::{ChatOutput, ProviderOutput, ResponsesOutput, SharedProvider};
 use crate::rate_limit::{ProviderRateLimiters, RateTicket, Throttled};
@@ -35,12 +36,13 @@ use serde::Serialize;
 /// (`loc: ["body","model"]`), and matching on those used to cool the
 /// whole provider down for a client-side request-shape fault.
 fn is_model_unsupported(err: &ProxyError) -> bool {
-    let ProxyError::Upstream { status, body } = err else {
+    let ProxyError::Upstream { status, body, .. } = err else {
         return false;
     };
-    // Only these two statuses assert "no such model". Every other 4xx
-    // is either a client fault that must surface or is already handled
-    // by the cooldownable branch (401/402/404/408/429).
+    // Only these two statuses assert "no such model". A 404 that does not
+    // match falls through to the cooldownable branch (401/402/404/408/429),
+    // as do the other cooldownable 4xx statuses; remaining 4xx are client
+    // faults that must surface.
     if !matches!(*status, 400 | 404) {
         return false;
     }
@@ -344,10 +346,51 @@ enum AttemptOutcome {
     Abort,
 }
 
+/// How a recorded failure should be cooled down once the request gives up
+/// on the provider.
+#[derive(Debug, Clone, Copy)]
+enum CooldownPolicy {
+    /// Exponential backoff from `base_ttl` unless the upstream supplied an
+    /// explicit `recovery` hint (which wins outright).
+    Exponential {
+        base_ttl: Duration,
+        recovery: Option<RecoveryHint>,
+    },
+    /// Fixed TTL: the model-unsupported rule, which must not lock a
+    /// provider out for hours just because one model is unavailable.
+    Fixed { ttl: Duration },
+}
+
+impl CooldownPolicy {
+    /// Relative priority used when two failures are merged before the
+    /// cooldown is applied. Backoff multiplies are not known until the
+    /// cache records the failure, so this compares the base/hint values.
+    fn effective_delay(&self) -> Duration {
+        match self {
+            CooldownPolicy::Exponential {
+                recovery: Some(hint), ..
+            } => hint.delay,
+            CooldownPolicy::Exponential { base_ttl, .. } => *base_ttl,
+            CooldownPolicy::Fixed { ttl } => *ttl,
+        }
+    }
+
+    /// Explicit recovery hints outrank the backoff rule; within the same
+    /// tier the longer delay wins.
+    fn merge_rank(&self) -> (u8, Duration) {
+        match self {
+            CooldownPolicy::Exponential {
+                recovery: Some(hint), ..
+            } => (1, hint.delay),
+            _ => (0, self.effective_delay()),
+        }
+    }
+}
+
 /// A cooldown waiting to be written, built by
 /// `record_attempt_error_with` when a failure is recorded.
 struct PendingCooldown {
-    ttl: Duration,
+    policy: CooldownPolicy,
     status: u16,
     reason: String,
 }
@@ -364,7 +407,11 @@ fn merge_pending_cooldown(
     next: Option<PendingCooldown>,
 ) -> Option<PendingCooldown> {
     match (current, next) {
-        (Some(a), Some(b)) => Some(if b.ttl >= a.ttl { b } else { a }),
+        (Some(a), Some(b)) => Some(if b.policy.merge_rank() >= a.policy.merge_rank() {
+            b
+        } else {
+            a
+        }),
         (a, b) => a.or(b),
     }
 }
@@ -706,7 +753,7 @@ impl WalkPolicy {
             attempts_per_provider: model.max_retries_per_provider,
             failure_budget: Some(retry_budget(model)),
             classify_protocol_errors: true,
-            cooldown_placement: CooldownPlacement::ApplyBeforeNextAttempt,
+            cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
             extra_cooldownable_statuses: SYSTEMONE_EXTRA_COOLDOWNABLE,
             throttled: ThrottleReporting::PushLocalSkipStep,
             abort_outcome: AbortAction::ReturnError,
@@ -1484,9 +1531,9 @@ impl RouteDriver for AutoModeDriver<'_> {
 /// 400 that merely mentions the word is not enough.
 fn rejects_effort_param(error: &ProxyError) -> bool {
     match error {
-        ProxyError::Upstream { status: 400, body } => {
-            crate::providers::anthropic::has_effort_param_error(body)
-        }
+        ProxyError::Upstream {
+            status: 400, body, ..
+        } => crate::providers::anthropic::has_effort_param_error(body),
         _ => false,
     }
 }
@@ -1609,6 +1656,7 @@ impl Router {
                 };
                 match call_result {
                     Ok(response) => {
+                        self.cooldown.mark_success(name).await;
                         match driver.consume_response(self, name, &prepared, response, ticket) {
                             ConsumedResponse::Accepted {
                                 output,
@@ -2009,9 +2057,38 @@ impl Router {
             });
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl: TRANSIENT_COOLDOWN,
+                    policy: CooldownPolicy::Exponential {
+                        base_ttl: Duration::from_secs(5),
+                        recovery: None,
+                    },
                     status: 0,
                     reason: crate::error::transport_failure_message(http_err),
+                }),
+            };
+        }
+        if is_model_unsupported(err) {
+            // The upstream explicitly told us this provider can't serve
+            // the requested model (HTTP 400/404 + body that mentions the
+            // model). Treat it like a cooldownable error so the router
+            // advances to the next provider instead of failing the whole
+            // request — see fix-R11. Use a fixed short cooldown because
+            // the upstream's view of its model catalog could change; it
+            // must not grow with the exponential backoff counter.
+            let ProxyError::Upstream { status, body, .. } = err else {
+                return AttemptOutcome::Abort;
+            };
+            attempts.push(RouteStep::Failed {
+                provider: name.to_string(),
+                status: *status,
+                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
+            });
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    policy: CooldownPolicy::Fixed {
+                        ttl: Duration::from_secs(60),
+                    },
+                    status: *status,
+                    reason: body.clone(),
                 }),
             };
         }
@@ -2020,7 +2097,12 @@ impl Router {
             ProxyError::Upstream { status, .. } if extra_cooldownable.contains(status)
         );
         if err.is_cooldownable() || extra {
-            let ProxyError::Upstream { status, body } = err else {
+            let ProxyError::Upstream {
+                status,
+                body,
+                recovery,
+            } = err
+            else {
                 // Cooldownable but without a status: nothing to record
                 // and nothing to cool down on.
                 return AttemptOutcome::Abort;
@@ -2031,17 +2113,24 @@ impl Router {
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
             self.warn_on_routing_503(name, *status, body);
-            let ttl = FailureCooldown::for_status(*status, extra_cooldownable)
+            let base_ttl = FailureCooldown::for_status(*status, extra_cooldownable)
                 .ttl(Duration::from_secs(model.cooldown_seconds));
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl,
+                    policy: CooldownPolicy::Exponential {
+                        base_ttl,
+                        recovery: *recovery,
+                    },
                     status: *status,
                     reason: body.clone(),
                 }),
             };
         }
-        if let ProxyError::OpenRouterProvidersExhausted { status, body } = err {
+        if let ProxyError::OpenRouterProvidersExhausted {
+            status,
+            body,
+            recovery,
+        } = err {
             // The provider tried every remaining OpenRouter `only`
             // candidate and they all failed. Record the attempt, bench
             // the provider with the model's normal cooldown, and advance
@@ -2051,12 +2140,15 @@ impl Router {
                 status: *status,
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
+            let max_backoff = Duration::from_secs(self.cfg.cooldown_max_backoff_seconds);
             self.cooldown
-                .mark_cooldown(
+                .record_failure(
                     name,
-                    Duration::from_secs(model.cooldown_seconds),
                     *status,
                     body,
+                    Duration::from_secs(model.cooldown_seconds),
+                    *recovery,
+                    max_backoff,
                 )
                 .await;
             return AttemptOutcome::Advance;
@@ -2084,43 +2176,19 @@ impl Router {
             if is_model_unsupported(&ProxyError::Upstream {
                 status: *status,
                 body: body.clone(),
+                recovery: None,
             }) {
                 return AttemptOutcome::Recorded {
                     cooldown: Some(PendingCooldown {
-                        ttl: FailureCooldown::for_model_unsupported()
-                        .ttl(Duration::from_secs(model.cooldown_seconds)),
+                        policy: CooldownPolicy::Fixed {
+                            ttl: Duration::from_secs(60),
+                        },
                         status: *status,
                         reason: body.clone(),
                     }),
                 };
             }
             return AttemptOutcome::Advance;
-        }
-        if is_model_unsupported(err) {
-            // The upstream explicitly told us this provider can't serve
-            // the requested model (HTTP 400 + body that mentions the
-            // model). Treat it like a cooldownable error so the router
-            // advances to the next provider instead of failing the whole
-            // request. Use a short cooldown because the
-            // upstream's view of its model catalog could change, but
-            // record the attempt so the operator can see *why* this
-            // provider was skipped.
-            let ProxyError::Upstream { status, body } = err else {
-                return AttemptOutcome::Abort;
-            };
-            attempts.push(RouteStep::Failed {
-                provider: name.to_string(),
-                status: *status,
-                body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
-            });
-            return AttemptOutcome::Recorded {
-                cooldown: Some(PendingCooldown {
-                    ttl: FailureCooldown::for_model_unsupported()
-                            .ttl(Duration::from_secs(model.cooldown_seconds)),
-                    status: *status,
-                    reason: body.clone(),
-                }),
-            };
         }
         AttemptOutcome::Abort
     }
@@ -2130,10 +2198,31 @@ impl Router {
     /// in-place retry succeeded, so a healthy provider is not benched
     /// for an error it recovered from.
     async fn apply_pending_cooldown(&self, name: &str, pending: Option<PendingCooldown>) {
-        if let Some(p) = pending {
-            self.cooldown
-                .mark_cooldown(name, p.ttl, p.status, &p.reason)
-                .await;
+        let Some(p) = pending else {
+            return;
+        };
+        match p.policy {
+            CooldownPolicy::Exponential {
+                base_ttl,
+                recovery,
+            } => {
+                let max_backoff = Duration::from_secs(self.cfg.cooldown_max_backoff_seconds);
+                self.cooldown
+                    .record_failure(
+                        name,
+                        p.status,
+                        &p.reason,
+                        base_ttl,
+                        recovery,
+                        max_backoff,
+                    )
+                    .await;
+            }
+            CooldownPolicy::Fixed { ttl } => {
+                self.cooldown
+                    .mark_cooldown(name, ttl, p.status, &p.reason)
+                    .await;
+            }
         }
     }
 
@@ -2681,6 +2770,7 @@ fn reason_label(reason: LocalSkipReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cooldown_hints::RecoverySource;
     use crate::config::{ModelConfig, ProviderConfig, RateLimitConfig};
     use crate::expect_variant;
     use crate::providers::Provider;
@@ -2725,6 +2815,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status: self.fail_status,
                     body: "rate limited".into(),
+                    recovery: None,
                 });
             }
             Ok(ProviderOutput::Json(serde_json::json!({
@@ -2747,6 +2838,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status: self.fail_status,
                     body: "rate limited".into(),
+                    recovery: None,
                 });
             }
             Ok(ProviderOutput::Stream(Box::new(stream::empty())))
@@ -2793,6 +2885,7 @@ mod tests {
                 TestError::Upstream { status, body } => ProxyError::Upstream {
                     status: *status,
                     body: body.clone(),
+                    recovery: None,
                 },
             }
         }
@@ -3055,6 +3148,608 @@ mod tests {
         }
     }
 
+    fn build_custom_router(
+        providers: Vec<SharedProvider>,
+        cooldown_seconds: u64,
+        max_backoff_seconds: u64,
+        max_retries_per_provider: u32,
+    ) -> Router {
+        let names: Vec<String> = providers
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        let mut map = HashMap::new();
+        let mut provider_cfgs = Vec::new();
+        for provider in &providers {
+            let name = provider.name().to_string();
+            map.insert(name.clone(), provider.clone());
+            provider_cfgs.push(ProviderConfig::OpenaiCompat {
+                auto_mode_model: None,
+                name,
+                api_key: secret_string("k"),
+                api_base: "http://x".into(),
+                model_rewrite: Default::default(),
+                use_proxy: false,
+                provider_routing: None,
+                reasoning_echo: false,
+                user_agent: None,
+                referer: None,
+                headers: std::collections::BTreeMap::new(),
+                rate_limit: None,
+            });
+        }
+        let cfg = Config {
+            providers: provider_cfgs,
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: names[0].clone(),
+                fallback_chain: names[1..].to_vec(),
+                cooldown_seconds,
+                max_retries_per_provider,
+                max_retries_total: 4,
+            }],
+            cooldown_max_backoff_seconds: max_backoff_seconds,
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), map, CooldownCache::new())
+    }
+
+    struct RecoveryProvider {
+        name: String,
+        status: u16,
+        body: &'static str,
+        recovery: Option<RecoveryHint>,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for RecoveryProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::Upstream {
+                status: self.status,
+                body: self.body.into(),
+                recovery: self.recovery,
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::Upstream {
+                status: self.status,
+                body: self.body.into(),
+                recovery: self.recovery,
+            })
+        }
+    }
+
+    fn healthy_mock(name: &str) -> Arc<MockProvider> {
+        Arc::new(MockProvider {
+            name: name.into(),
+            fail_status: 0,
+            fail_count: 0,
+            call_count: AtomicU32::new(0),
+        })
+    }
+
+    async fn remaining_for(cache: &CooldownCache, provider: &str) -> Duration {
+        cache
+            .active()
+            .await
+            .into_iter()
+            .find(|(name, _, _)| name == provider)
+            .map_or(Duration::ZERO, |(_, _, remaining)| remaining)
+    }
+
+    async fn seed_expired_failures(cache: &CooldownCache, provider: &str) {
+        let hint = RecoveryHint {
+            delay: Duration::from_millis(1),
+            source: RecoverySource::Header,
+        };
+        for _ in 0..3 {
+            cache
+                .record_failure(
+                    provider,
+                    429,
+                    "seed",
+                    Duration::from_secs(10),
+                    Some(hint),
+                    Duration::from_secs(100),
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    async fn assert_backoff_counter_was_reset(cache: &CooldownCache, provider: &str) {
+        cache
+            .record_failure(
+                provider,
+                429,
+                "probe",
+                Duration::from_secs(10),
+                None,
+                Duration::from_secs(100),
+            )
+            .await;
+        let remaining = remaining_for(cache, provider).await;
+        assert!(
+            remaining > Duration::from_secs(9) && remaining <= Duration::from_secs(10),
+            "counter should restart at the 10s baseline, got {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_hint_sets_cooldown_and_next_request_skips_primary() {
+        let primary = Arc::new(RecoveryProvider {
+            name: "primary".into(),
+            status: 429,
+            body: "rate limited",
+            recovery: Some(RecoveryHint {
+                delay: Duration::from_secs(1800),
+                source: RecoverySource::Header,
+            }),
+            calls: AtomicU32::new(0),
+        });
+        let backup = healthy_mock("backup");
+        let router = build_custom_router(
+            vec![primary.clone() as SharedProvider, backup as SharedProvider],
+            60,
+            120,
+            1,
+        );
+        let model = router.find_model("m").unwrap();
+
+        let (out, _attempts, _served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("hinted failure must cool primary down");
+        assert_eq!(*status, 429);
+        // The explicit hint (1800s) is not truncated by the 120s backoff cap.
+        assert!(
+            *remaining > Duration::from_secs(1790)
+                && *remaining <= Duration::from_secs(1800),
+            "expected ~1800s from the hint, got {remaining:?}"
+        );
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+
+        let (_out, attempts, _served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert!(
+            attempts.iter().any(|step| matches!(
+                step,
+                RouteStep::LocalSkip {
+                    provider,
+                    reason: LocalSkipReason::Cooldown,
+                } if provider == "primary"
+            )),
+            "primary must be skipped while its hinted cooldown is active: {attempts:?}"
+        );
+        assert_eq!(
+            primary.calls.load(Ordering::SeqCst),
+            1,
+            "the cooling primary must not be called again"
+        );
+    }
+
+    #[tokio::test]
+    async fn unhinted_429_backoff_doubles_with_the_previous_failure_count() {
+        let fresh_primary = Arc::new(RecoveryProvider {
+            name: "primary".into(),
+            status: 429,
+            body: "rate limited",
+            recovery: None,
+            calls: AtomicU32::new(0),
+        });
+        let fresh_router = build_custom_router(
+            vec![
+                fresh_primary as SharedProvider,
+                healthy_mock("backup") as SharedProvider,
+            ],
+            10,
+            100,
+            1,
+        );
+        let _ = fresh_router
+            .complete(fresh_router.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        let first = remaining_for(fresh_router.cooldown(), "primary").await;
+        assert!(
+            first > Duration::from_secs(9) && first <= Duration::from_secs(10),
+            "first unhinted 429 should use the 10s baseline, got {first:?}"
+        );
+
+        let primary = Arc::new(RecoveryProvider {
+            name: "primary".into(),
+            status: 429,
+            body: "rate limited",
+            recovery: None,
+            calls: AtomicU32::new(0),
+        });
+        let router = build_custom_router(
+            vec![primary as SharedProvider, healthy_mock("backup") as SharedProvider],
+            10,
+            100,
+            1,
+        );
+        let seed_hint = RecoveryHint {
+            delay: Duration::from_millis(1),
+            source: RecoverySource::Header,
+        };
+        router
+            .cooldown()
+            .record_failure(
+                "primary",
+                429,
+                "seed",
+                Duration::from_secs(10),
+                Some(seed_hint),
+                Duration::from_secs(100),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = router
+            .complete(router.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        let second = remaining_for(router.cooldown(), "primary").await;
+        assert!(
+            second > Duration::from_secs(19) && second <= Duration::from_secs(20),
+            "the second consecutive failure should double to 20s, got {second:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_unsupported_400_stays_fixed_60_seconds_and_ignores_hint() {
+        let primary = Arc::new(RecoveryProvider {
+            name: "primary".into(),
+            status: 400,
+            body: r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#,
+            recovery: Some(RecoveryHint {
+                delay: Duration::from_secs(3600),
+                source: RecoverySource::Body,
+            }),
+            calls: AtomicU32::new(0),
+        });
+        let router = build_custom_router(
+            vec![primary as SharedProvider, healthy_mock("backup") as SharedProvider],
+            30,
+            120,
+            1,
+        );
+        seed_expired_failures(router.cooldown(), "primary").await;
+        let _ = router
+            .complete(router.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        let remaining = remaining_for(router.cooldown(), "primary").await;
+        assert!(
+            remaining > Duration::from_secs(58) && remaining <= Duration::from_secs(60),
+            "model-unsupported must stay fixed at 60s, got {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_unsupported_404_stays_fixed_60_seconds_and_ignores_hint() {
+        let primary = Arc::new(RecoveryProvider {
+            name: "primary".into(),
+            status: 404,
+            body: r#"{"error":{"message":"model not found"}}"#,
+            recovery: Some(RecoveryHint {
+                delay: Duration::from_secs(3600),
+                source: RecoverySource::Header,
+            }),
+            calls: AtomicU32::new(0),
+        });
+        let router = build_custom_router(
+            vec![primary as SharedProvider, healthy_mock("backup") as SharedProvider],
+            30,
+            120,
+            1,
+        );
+        seed_expired_failures(router.cooldown(), "primary").await;
+        let _ = router
+            .complete(router.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        let remaining = remaining_for(router.cooldown(), "primary").await;
+        assert!(
+            remaining > Duration::from_secs(58) && remaining <= Duration::from_secs(60),
+            "a model-unsupported 404 must stay fixed at 60s, got {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_hint_outranks_unhinted_backoff_when_merging() {
+        let backoff = PendingCooldown {
+            policy: CooldownPolicy::Exponential {
+                base_ttl: Duration::from_secs(300),
+                recovery: None,
+            },
+            status: 429,
+            reason: "first".into(),
+        };
+        let hinted = PendingCooldown {
+            policy: CooldownPolicy::Exponential {
+                base_ttl: Duration::from_secs(5),
+                recovery: Some(RecoveryHint {
+                    delay: Duration::from_secs(10),
+                    source: RecoverySource::Header,
+                }),
+            },
+            status: 429,
+            reason: "second".into(),
+        };
+        let merged = merge_pending_cooldown(Some(backoff), Some(hinted)).unwrap();
+        assert!(
+            matches!(
+                merged.policy,
+                CooldownPolicy::Exponential {
+                    recovery: Some(RecoveryHint { .. }),
+                    ..
+                }
+            ),
+            "explicit hint must win over an unhinted backoff base"
+        );
+        assert_eq!(merged.policy.effective_delay(), Duration::from_secs(10));
+    }
+
+    struct SystemOneRetryProvider {
+        name: String,
+        failures_remaining: AtomicU32,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for SystemOneRetryProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn systemone_complete(
+            &self,
+            _req: &SystemOneInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<serde_json::Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ProxyError::Upstream {
+                    status: 429,
+                    body: "busy".into(),
+                    recovery: Some(RecoveryHint {
+                        delay: Duration::from_secs(900),
+                        source: RecoverySource::Header,
+                    }),
+                });
+            }
+            Ok(serde_json::json!({"model": "jev-1.14.0", "answers": {}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_in_place_retry_success_does_not_leave_cooldown() {
+        let primary = Arc::new(SystemOneRetryProvider {
+            name: "primary".into(),
+            failures_remaining: AtomicU32::new(1),
+            calls: AtomicU32::new(0),
+        });
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let router = build_custom_router(
+            vec![primary.clone() as SharedProvider, backup.clone() as SharedProvider],
+            60,
+            14400,
+            2,
+        );
+        let model = router.find_model("m").unwrap();
+        let raw = systemone_body();
+        let (out, attempts, served_by, _) = router
+            .systemone_complete(model, &systemone_req(&raw))
+            .await
+            .expect("primary succeeds on its second in-place attempt");
+        assert_eq!(out["model"], "jev-1.14.0");
+        assert_eq!(served_by.as_deref(), Some("primary"));
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(primary.failures_remaining.load(Ordering::SeqCst), 0);
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts.len(), 1);
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+        assert!(router.cooldown().active().await.is_empty());
+    }
+
+    struct SystemOneAbortAfterRateLimitProvider {
+        name: String,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for SystemOneAbortAfterRateLimitProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn systemone_complete(
+            &self,
+            _req: &SystemOneInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<serde_json::Value> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(ProxyError::Upstream {
+                    status: 429,
+                    body: "busy".into(),
+                    recovery: Some(RecoveryHint {
+                        delay: Duration::from_secs(900),
+                        source: RecoverySource::Header,
+                    }),
+                });
+            }
+            Err(ProxyError::Upstream {
+                status: 422,
+                body: r#"{"detail":[{"loc":["body","model"],"msg":"bad"}]}"#.into(),
+                recovery: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_abort_applies_the_earlier_pending_cooldown() {
+        let primary = Arc::new(SystemOneAbortAfterRateLimitProvider {
+            name: "primary".into(),
+            calls: AtomicU32::new(0),
+        });
+        let backup = healthy_mock("backup");
+        let router = build_custom_router(
+            vec![primary.clone() as SharedProvider, backup],
+            60,
+            14400,
+            2,
+        );
+        let model = router.find_model("m").unwrap();
+        let raw = systemone_body();
+        let err = router
+            .systemone_complete(model, &systemone_req(&raw))
+            .await
+            .unwrap_err();
+        expect_variant!(err, ProxyError::Upstream { status, .. } => {
+            assert_eq!(status, 422);
+        });
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            router.cooldown().is_cooling_down("primary").await,
+            "the 429 earned before the 422 abort must be applied"
+        );
+        let remaining = remaining_for(router.cooldown(), "primary").await;
+        assert!(
+            remaining > Duration::from_secs(898) && remaining <= Duration::from_secs(900),
+            "the pending 900s hint must survive the abort, got {remaining:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_dispatch_path_resets_backoff_counter_on_success() {
+        let direct = build_custom_router(vec![healthy_mock("primary") as SharedProvider], 10, 100, 1);
+        seed_expired_failures(direct.cooldown(), "primary").await;
+        let _ = direct
+            .complete(direct.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        assert_backoff_counter_was_reset(direct.cooldown(), "primary").await;
+
+        let streaming = build_custom_router(vec![healthy_mock("primary") as SharedProvider], 10, 100, 1);
+        seed_expired_failures(streaming.cooldown(), "primary").await;
+        let _ = streaming
+            .stream(streaming.find_model("m").unwrap(), &dummy_request())
+            .await
+            .unwrap();
+        assert_backoff_counter_was_reset(streaming.cooldown(), "primary").await;
+
+        let responses = build_responses_router(
+            Arc::new(ResponsesMockProvider::serving("primary")),
+            Arc::new(ResponsesMockProvider::serving("backup")),
+        );
+        seed_expired_failures(responses.cooldown(), "primary").await;
+        let _ = responses
+            .responses_complete(
+                responses.find_model("m").unwrap(),
+                &dummy_responses_request(),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert_backoff_counter_was_reset(responses.cooldown(), "primary").await;
+
+        let chat = build_chat_router(
+            Arc::new(ChatMockProvider::serving("primary")),
+            Arc::new(ChatMockProvider::serving("backup")),
+        );
+        seed_expired_failures(chat.cooldown(), "primary").await;
+        let raw_chat = chat_raw();
+        let chat_req = ChatInbound::from_raw(&raw_chat, None).unwrap();
+        let _ = chat
+            .chat_complete(chat.find_model("m").unwrap(), &chat_req)
+            .await
+            .unwrap();
+        assert_backoff_counter_was_reset(chat.cooldown(), "primary").await;
+
+        let systemone = build_systemone_router(
+            Arc::new(SystemOneMockProvider::serving("primary")),
+            Arc::new(SystemOneMockProvider::serving("backup")),
+        );
+        seed_expired_failures(systemone.cooldown(), "primary").await;
+        let raw_systemone = systemone_body();
+        let _ = systemone
+            .systemone_complete(
+                systemone.find_model("m").unwrap(),
+                &systemone_req(&raw_systemone),
+            )
+            .await
+            .unwrap();
+        assert_backoff_counter_was_reset(systemone.cooldown(), "primary").await;
+    }
+
     /// Helper for `complete_retries_per_provider_count`: like MockProvider
     /// but tracks call count in an externally-shared AtomicU32 so the
     /// assertion can read it.
@@ -3084,6 +3779,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status: 429,
                     body: format!("fail #{n}"),
+                    recovery: None,
                 });
             }
             Ok(ProviderOutput::Json(serde_json::json!({
@@ -4224,7 +4920,7 @@ mod tests {
                 // `last` must be the last upstream error (backup's),
                 // not the legacy generic "all cooling down" message.
                 match last.as_ref() {
-                    ProxyError::Upstream { status, body } => {
+                    ProxyError::Upstream { status, body, .. } => {
                         assert_eq!(*status, 503);
                         assert_eq!(body, "rate limited");
                     }
@@ -4442,10 +5138,12 @@ mod tests {
                     ProxyError::Upstream {
                         status: 429,
                         body: "slow down".into(),
+                        recovery: None,
                     },
                     ProxyError::Upstream {
                         status: 503,
                         body: "blip".into(),
+                        recovery: None,
                     },
                 ])),
                 call_count: AtomicU32::new(0),
@@ -4954,6 +5652,7 @@ mod tests {
             let err = ProxyError::Upstream {
                 status,
                 body: body.into(),
+                recovery: None,
             };
             assert_eq!(
                 is_model_unsupported(&err),
@@ -4974,6 +5673,7 @@ mod tests {
         let quota = ProxyError::Upstream {
             status: 402,
             body: "You have exceeded your monthly quota".into(),
+            recovery: None,
         };
         assert!(!is_model_unsupported(&quota));
         // The 402 must be classified as cooldownable at the error
@@ -4988,12 +5688,14 @@ mod tests {
         let err = ProxyError::Upstream {
             status: 503,
             body: r#"{"error":"model_not_supported"}"#.into(),
+            recovery: None,
         };
         assert!(!is_model_unsupported(&err));
         // 401/429 — handled by the cooldownable branch.
         let err = ProxyError::Upstream {
             status: 401,
             body: r#"unauthorized, please check your token"#.into(),
+            recovery: None,
         };
         assert!(!is_model_unsupported(&err));
     }
@@ -5027,6 +5729,7 @@ mod tests {
             Err(ProxyError::Upstream {
                 status: 400,
                 body: self.body.clone(),
+                recovery: None,
             })
         }
         async fn stream(
@@ -5038,6 +5741,7 @@ mod tests {
             Err(ProxyError::Upstream {
                 status: 400,
                 body: self.body.clone(),
+                recovery: None,
             })
         }
     }
@@ -5591,6 +6295,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status,
                     body: "upstream said no".into(),
+                    recovery: None,
                 });
             }
             match self.outcome() {
@@ -6522,6 +7227,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status,
                     body: "upstream said no".into(),
+                    recovery: None,
                 });
             }
             match self.skip {
@@ -7042,6 +7748,7 @@ mod tests {
                 return Err(ProxyError::Upstream {
                     status: *status,
                     body: body.clone(),
+                    recovery: None,
                 });
             }
             Ok(serde_json::json!({
@@ -7137,17 +7844,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn systemone_applies_each_cooldown_so_a_later_short_failure_overwrites_429() {
+    async fn systemone_merges_pending_failures_and_keeps_longer_429() {
         let primary = Arc::new(FailSequenceProvider {
             name: "primary".into(),
             errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
                 ProxyError::Upstream {
                     status: 429,
                     body: "slow down".into(),
+                    recovery: None,
                 },
                 ProxyError::Upstream {
                     status: 503,
                     body: "blip".into(),
+                    recovery: None,
                 },
             ])),
             call_count: AtomicU32::new(0),
@@ -7183,11 +7892,11 @@ mod tests {
             .find(|(name, _, _)| name == "primary")
             .expect("primary must be cooling down");
         assert_eq!(
-            *status, 503,
-            "immediate cooldown lets the later short failure overwrite 429"
+            *status, 429,
+            "deferred merge keeps the longer 429 base over the later 503"
         );
-        assert!(*remaining <= Duration::from_secs(5));
-        assert!(*remaining > Duration::from_secs(0));
+        assert!(*remaining <= Duration::from_secs(60));
+        assert!(*remaining > Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -7473,10 +8182,12 @@ mod tests {
                 OpenRouterFailure::Exhausted => Err(ProxyError::OpenRouterProvidersExhausted {
                     status: 400,
                     body: openrouter_envelope(),
+                    recovery: None,
                 }),
                 OpenRouterFailure::Plain400 => Err(ProxyError::Upstream {
                     status: 400,
                     body: openrouter_envelope(),
+                    recovery: None,
                 }),
                 OpenRouterFailure::EnvelopeModelUnsupported => {
                     Err(ProxyError::OpenRouterProviderError {
@@ -7501,10 +8212,12 @@ mod tests {
                 OpenRouterFailure::Exhausted => Err(ProxyError::OpenRouterProvidersExhausted {
                     status: 400,
                     body: openrouter_envelope(),
+                    recovery: None,
                 }),
                 OpenRouterFailure::Plain400 => Err(ProxyError::Upstream {
                     status: 400,
                     body: openrouter_envelope(),
+                    recovery: None,
                 }),
                 OpenRouterFailure::EnvelopeModelUnsupported => {
                     Err(ProxyError::OpenRouterProviderError {
@@ -7811,10 +8524,12 @@ mod tests {
                 ScriptOut::Fail500 => Err(ProxyError::Upstream {
                     status: 500,
                     body: "upstream failed".into(),
+                    recovery: None,
                 }),
                 ScriptOut::FailStatus(status) => Err(ProxyError::Upstream {
                     status,
                     body: "scripted failure".into(),
+                    recovery: None,
                 }),
             }
         }

@@ -23,10 +23,12 @@ use std::task::{Context, Poll};
 
 use crate::anthropic::MessagesRequest;
 use crate::chat::ChatInbound;
+use crate::cooldown_hints::extract_recovery_hint;
 use crate::config::ProviderConfig;
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
 use crate::responses::ResponsesRequest;
+use std::time::SystemTime;
 
 /// Output of a Provider call. Either a complete JSON response body or a
 /// byte stream of SSE-encoded Anthropic events.
@@ -132,20 +134,15 @@ pub(crate) fn normalize_model_list(body: &serde_json::Value) -> Option<Vec<serde
 pub(crate) fn classify_chat_completion_response(
     value: serde_json::Value,
     raw_body: String,
+    headers: &reqwest::header::HeaderMap,
 ) -> Result<ChatOutput> {
     if value.get("choices").and_then(serde_json::Value::as_array).is_some() {
         return Ok(ChatOutput::Json(value));
     }
     if crate::openai::looks_like_error_envelope(&value) {
-        return Err(ProxyError::Upstream {
-            status: 400,
-            body: raw_body,
-        });
+        return Err(upstream_error(400, raw_body, headers));
     }
-    Err(ProxyError::Upstream {
-        status: 502,
-        body: raw_body,
-    })
+    Err(upstream_error(502, raw_body, headers))
 }
 
 #[async_trait]
@@ -889,6 +886,30 @@ where
     }
 }
 
+/// Extract an explicit recovery hint from an error response's headers and body.
+/// Callers must capture the headers before consuming the response body.
+pub(crate) fn recovery_from_response(
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Option<crate::cooldown_hints::RecoveryHint> {
+    extract_recovery_hint(headers, body, SystemTime::now())
+}
+
+/// Build an `Upstream` error and attach any explicit recovery hint found in
+/// the response headers or body.
+pub(crate) fn upstream_error(
+    status: u16,
+    body: String,
+    headers: &reqwest::header::HeaderMap,
+) -> ProxyError {
+    let recovery = recovery_from_response(headers, &body);
+    ProxyError::Upstream {
+        status,
+        body,
+        recovery,
+    }
+}
+
 /// Reject a streaming call the upstream answered with
 /// `application/json` instead of an SSE stream.
 ///
@@ -905,6 +926,7 @@ where
 pub(crate) async fn reject_json_stream(
     resp: reqwest::Response,
 ) -> Result<reqwest::Response> {
+    let headers = resp.headers().clone();
     let is_json = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -927,10 +949,7 @@ pub(crate) async fn reject_json_stream(
     let is_envelope = serde_json::from_str::<serde_json::Value>(&body)
         .map(|v| v.get("error").is_some_and(|e| !e.is_null()))
         .unwrap_or(false);
-    Err(ProxyError::Upstream {
-        status: if is_envelope { 400 } else { 502 },
-        body,
-    })
+    Err(upstream_error(if is_envelope { 400 } else { 502 }, body, &headers))
 }
 
 /// Upper bound on the bytes [`PassthroughErrorScrub`] buffers while
@@ -1422,14 +1441,14 @@ mod tests {
             "extra": 1
         });
         let value = expected.clone();
-        match classify_chat_completion_response(value, "raw".into()) {
+        match classify_chat_completion_response(value, "raw".into(), &reqwest::header::HeaderMap::new()) {
             Ok(ChatOutput::Json(got)) => assert_eq!(got, expected),
             _ => panic!("choices must win over an informational error object"),
         }
 
         let expected = serde_json::json!({"choices": []});
         let value = expected.clone();
-        match classify_chat_completion_response(value, "{}".into()) {
+        match classify_chat_completion_response(value, "{}".into(), &reqwest::header::HeaderMap::new()) {
             Ok(ChatOutput::Json(got)) => assert_eq!(got, expected),
             _ => panic!("an empty choices array is still a completion"),
         }
@@ -1439,8 +1458,8 @@ mod tests {
     fn chat_completion_classifier_returns_exact_raw_envelope_and_fallback() {
         let raw = "  { \"error\" : {\"message\":\"bad\"}, \"unknown\": 7 }\n";
         let value: serde_json::Value = serde_json::from_str(raw).unwrap();
-        match classify_chat_completion_response(value, raw.to_string()) {
-            Err(ProxyError::Upstream { status, body }) => {
+        match classify_chat_completion_response(value, raw.to_string(), &reqwest::header::HeaderMap::new()) {
+            Err(ProxyError::Upstream { status, body, .. }) => {
                 assert_eq!(status, 400);
                 assert_eq!(body, raw);
             }
@@ -1449,8 +1468,8 @@ mod tests {
 
         let raw = "{ \"object\": \"chat.completion\", \"custom\": [1, 2] }";
         let value: serde_json::Value = serde_json::from_str(raw).unwrap();
-        match classify_chat_completion_response(value, raw.to_string()) {
-            Err(ProxyError::Upstream { status, body }) => {
+        match classify_chat_completion_response(value, raw.to_string(), &reqwest::header::HeaderMap::new()) {
+            Err(ProxyError::Upstream { status, body, .. }) => {
                 assert_eq!(status, 502);
                 assert_eq!(body, raw);
             }
@@ -1462,8 +1481,8 @@ mod tests {
     fn chat_completion_classifier_rejects_non_array_choices_before_envelope() {
         let raw = r#"{"choices": {"message": "nope"}, "error": {"message": "bad"}}"#;
         let value: serde_json::Value = serde_json::from_str(raw).unwrap();
-        match classify_chat_completion_response(value, raw.to_string()) {
-            Err(ProxyError::Upstream { status, body }) => {
+        match classify_chat_completion_response(value, raw.to_string(), &reqwest::header::HeaderMap::new()) {
+            Err(ProxyError::Upstream { status, body, .. }) => {
                 assert_eq!(status, 400);
                 assert_eq!(body, raw);
             }
@@ -1472,8 +1491,8 @@ mod tests {
 
         let raw = r#"{"choices": "none"}"#;
         let value: serde_json::Value = serde_json::from_str(raw).unwrap();
-        match classify_chat_completion_response(value, raw.to_string()) {
-            Err(ProxyError::Upstream { status, body }) => {
+        match classify_chat_completion_response(value, raw.to_string(), &reqwest::header::HeaderMap::new()) {
+            Err(ProxyError::Upstream { status, body, .. }) => {
                 assert_eq!(status, 502);
                 assert_eq!(body, raw);
             }
@@ -1629,7 +1648,7 @@ mod tests {
         };
 
         match reject_json_stream(send("/envelope").await.expect("send")).await {
-            Err(ProxyError::Upstream { status, body }) => {
+            Err(ProxyError::Upstream { status, body, .. }) => {
                 assert_eq!(status, 400);
                 assert!(body.contains("no such model"));
             }
@@ -1660,6 +1679,86 @@ mod tests {
                 .is_ok(),
             "a real SSE body must pass through untouched"
         );
+    }
+
+    #[test]
+    fn upstream_error_attaches_header_and_body_recovery_hints() {
+        use crate::cooldown_hints::RecoverySource;
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "120".parse().unwrap());
+        match upstream_error(429, "slow down".into(), &headers) {
+            ProxyError::Upstream {
+                status,
+                recovery: Some(hint),
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(hint.delay, std::time::Duration::from_secs(120));
+                assert_eq!(hint.source, RecoverySource::Header);
+            }
+            other => panic!("expected recovery hint from header, got {other:?}"),
+        }
+
+        let empty = reqwest::header::HeaderMap::new();
+        match upstream_error(
+            429,
+            r#"{"error":{"resets_in_seconds":45}}"#.into(),
+            &empty,
+        ) {
+            ProxyError::Upstream {
+                recovery: Some(hint),
+                ..
+            } => {
+                assert_eq!(hint.delay, std::time::Duration::from_secs(45));
+                assert_eq!(hint.source, RecoverySource::Body);
+            }
+            other => panic!("expected recovery hint from body, got {other:?}"),
+        }
+
+        match upstream_error(503, "try later".into(), &empty) {
+            ProxyError::Upstream { recovery: None, .. } => {}
+            other => panic!("expected no recovery hint, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_json_stream_attaches_recovery_hint_from_headers() {
+        use crate::cooldown_hints::RecoverySource;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hinted"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("retry-after", "75")
+                    .set_body_raw(
+                        r#"{"error":{"message":"rate limited"}}"#,
+                        "application/json",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{}/hinted", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        match reject_json_stream(resp).await {
+            Err(ProxyError::Upstream {
+                status,
+                recovery: Some(hint),
+                ..
+            }) => {
+                assert_eq!(status, 400);
+                assert_eq!(hint.delay, std::time::Duration::from_secs(75));
+                assert_eq!(hint.source, RecoverySource::Header);
+            }
+            other => panic!("expected a hinted upstream error, got {other:?}"),
+        }
     }
 
     #[test]

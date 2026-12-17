@@ -69,6 +69,12 @@ renders as a 400 with the same Anthropic envelope but takes no part in cooldown
 or `is_model_unsupported` — routing it as `Upstream{400}` used to cool the
 provider for 60 s and fail over, so the client never saw the guidance.
 
+### `cooldown_max_backoff_seconds`
+
+可选的顶层全局配置，默认 14400（4 小时），必须大于 0（`0` 为启动配置错误）。
+它只约束无明确恢复时间时的指数退避上限；上游通过响应头或错误正文给出的合法恢复时间
+不受该上限截断（最长接受 31 天）。不提供按 provider 区分的配置项。详见 §1。
+
 ### `max_request_bytes`
 
 Maximum **inbound** request body, default 32 MiB.
@@ -142,7 +148,8 @@ value.
 **Operational caveats:**
 
 - `only` is a hard ceiling and every hard filter can empty the candidate set →
-  503, which `is_cooldownable()` treats as a provider cooldown (fixed 5 s TTL),
+  503, which `is_cooldownable()` treats as a provider cooldown（5 秒基线，无恢复
+  提示时按连续失败指数退避到 `cooldown_max_backoff_seconds`），
   so a mistyped slug silently routes the request elsewhere; the router logs a
   WARN when a 503 comes from a provider carrying a routing block.
 - `sort` disables OpenRouter's load balancing ("the top-ranked endpoint gets

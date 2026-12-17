@@ -60,9 +60,10 @@ surfaces without cooldown"). OpenCode Go answers 403 for region/entitlement
 restrictions; the official API answers 451 in some regions.
 
 Because the cooldown is keyed by provider name, a per-model region block on a
-multi-protocol gateway (e.g. `oc_go`) also skips that gateway's LLM routes for
-`cooldown_seconds`; deploy a systemone-only provider entry when that blast
-radius matters.
+multi-protocol gateway (e.g. `oc_go`) also skips that gateway's LLM routes
+starting at `cooldown_seconds`（有恢复提示按提示，否则指数退避到
+`cooldown_max_backoff_seconds`）; deploy a systemone-only provider entry when
+that blast radius matters.
 
 ### Compatibility limits
 
