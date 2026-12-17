@@ -7,6 +7,9 @@ use serde_json::{json, Map, Value};
 use crate::anthropic::{
     ContentBlock, Message, MessageContent, MessagesRequest, SystemPrompt, ToolChoice,
 };
+use crate::conversion::blocks::{
+    classify_assistant_block, classify_user_block, AssistantBlock, UserBlock,
+};
 use crate::conversion::derive_cache_hints;
 use crate::conversion::util::strictify_schema;
 use crate::openai::{ChatMessage, ChatRequest, ChatTool, ContentPart, FunctionDef, UserContent};
@@ -358,34 +361,33 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
             let mut text_parts: Vec<ContentPart> = Vec::new();
             let mut tool_results: Vec<ChatMessage> = Vec::new();
             for b in blocks {
-                match b {
-                    ContentBlock::Text { text, .. } => {
-                        text_parts.push(ContentPart::Text { text: text.clone() });
+                match classify_user_block(b) {
+                    UserBlock::Text(text) => {
+                        text_parts.push(ContentPart::Text { text: text.to_string() });
                     }
-                    ContentBlock::Image { source, .. } => {
+                    UserBlock::Image(source) => {
                         let url = format!("data:{};base64,{}", source.media_type, source.data);
                         text_parts.push(ContentPart::ImageUrl {
                             image_url: crate::openai::ImageUrl { url, detail: None },
                         });
                     }
-                    ContentBlock::ToolResult {
+                    UserBlock::ToolResult {
                         tool_use_id,
                         content,
-                        ..
                     } => {
                         let text = tool_result_to_text(content);
                         tool_results.push(ChatMessage::Tool {
                             content: text,
-                            tool_call_id: tool_use_id.clone(),
+                            tool_call_id: tool_use_id.to_string(),
                         });
                     }
-                    ContentBlock::Document { title, .. } => {
+                    UserBlock::Document { title, .. } => {
                         // Documents are user content (a PDF/image
                         // attachment) and Chat Completions cannot carry
                         // them. Do not skip silently: the model must see
                         // that something was attached.
                         tracing::warn!(
-                            title = title.as_deref().unwrap_or(""),
+                            title = title.unwrap_or(""),
                             "user document attachment dropped in the Chat conversion (not expressible); inserted a placeholder"
                         );
                         text_parts.push(ContentPart::Text {
@@ -393,22 +395,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
                                 .to_string(),
                         });
                     }
-                    ContentBlock::ToolUse { .. }
-                    | ContentBlock::Thinking { .. }
-                    | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::SearchResult { .. }
-                    | ContentBlock::ServerToolUse { .. }
-                    | ContentBlock::WebSearchToolResult { .. }
-                    | ContentBlock::WebFetchToolResult { .. }
-                    | ContentBlock::CodeExecutionToolResult { .. }
-                    | ContentBlock::BashCodeExecutionToolResult { .. }
-                    | ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                    | ContentBlock::ToolSearchToolResult { .. }
-                    | ContentBlock::ContainerUpload { .. }
-                    | ContentBlock::MidConversationSystem { .. } => {
-                        // Skip — these only make sense in assistant turns.
-                    }
-                    ContentBlock::Unknown(_) => {}
+                    UserBlock::Omitted => {}
                 }
             }
             // Tool results come first (matching OpenAI's expected order).
@@ -434,44 +421,28 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
             let mut reasoning_acc = String::new();
             let mut tool_calls: Vec<crate::openai::ToolCall> = Vec::new();
             for b in blocks {
-                match b {
-                    ContentBlock::Text { text, .. } => {
+                match classify_assistant_block(b) {
+                    AssistantBlock::Text(text) => {
                         if !text_acc.is_empty() {
                             text_acc.push('\n');
                         }
                         text_acc.push_str(text);
                     }
-                    ContentBlock::Thinking { thinking, .. } => {
+                    AssistantBlock::Thinking(thinking) => {
                         reasoning_acc.push_str(thinking);
                     }
-                    ContentBlock::ToolUse {
-                        id, name, input, ..
-                    } => {
+                    AssistantBlock::ToolUse { id, name, input } => {
                         tool_calls.push(crate::openai::ToolCall {
-                            id: id.clone(),
+                            id: id.to_string(),
                             kind: "function".to_string(),
                             function: crate::openai::FunctionCall {
-                                name: name.clone(),
+                                name: name.to_string(),
                                 arguments: serde_json::to_string(input)
                                     .unwrap_or_else(|_| "{}".to_string()),
                             },
                         });
                     }
-                    ContentBlock::Image { .. }
-                    | ContentBlock::ToolResult { .. }
-                    | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Document { .. }
-                    | ContentBlock::SearchResult { .. }
-                    | ContentBlock::ServerToolUse { .. }
-                    | ContentBlock::WebSearchToolResult { .. }
-                    | ContentBlock::WebFetchToolResult { .. }
-                    | ContentBlock::CodeExecutionToolResult { .. }
-                    | ContentBlock::BashCodeExecutionToolResult { .. }
-                    | ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                    | ContentBlock::ToolSearchToolResult { .. }
-                    | ContentBlock::ContainerUpload { .. }
-                    | ContentBlock::MidConversationSystem { .. }
-                    | ContentBlock::Unknown(_) => {}
+                    AssistantBlock::Omitted => {}
                 }
             }
             out.push(ChatMessage::Assistant {

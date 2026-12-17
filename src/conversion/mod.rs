@@ -1,3 +1,4 @@
+mod blocks;
 pub mod cache_hint;
 pub mod chat_stream_to_responses;
 pub mod chat_to_responses;
