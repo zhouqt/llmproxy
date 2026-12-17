@@ -2058,16 +2058,7 @@ impl Provider for CopilotProvider {
                 return Err(ProxyError::Upstream { status: 502, body: text });
             }
         };
-        // A real completion wins over an informational error object beside
-        // it; only a body with no `choices` can be an error envelope /
-        // contract violation (Copilot answers unknown models this way).
-        if value.get("choices").and_then(Value::as_array).is_some() {
-            return Ok(crate::providers::ChatOutput::Json(value));
-        }
-        if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream { status: 400, body: text });
-        }
-        Err(ProxyError::Upstream { status: 502, body: text })
+        crate::providers::classify_chat_completion_response(value, text)
     }
 
     /// Streaming twin of the passthrough above.

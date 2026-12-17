@@ -858,16 +858,7 @@ impl Provider for OpenAiCompatProvider {
                 return Err(ProxyError::Upstream { status: 502, body: text });
             }
         };
-        // A real completion wins: some aggregators attach an informational
-        // `error` object beside valid `choices`. Only a body with no
-        // `choices` can be an error envelope / contract violation.
-        if value.get("choices").and_then(Value::as_array).is_some() {
-            return Ok(crate::providers::ChatOutput::Json(value));
-        }
-        if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream { status: 400, body: text });
-        }
-        Err(ProxyError::Upstream { status: 502, body: text })
+        crate::providers::classify_chat_completion_response(value, text)
     }
 
     /// Streaming twin of [`Self::chat_complete`]: the upstream already

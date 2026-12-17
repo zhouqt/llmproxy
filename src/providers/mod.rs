@@ -61,6 +61,31 @@ pub enum ChatOutput {
     Stream(Box<dyn Stream<Item = Result<Bytes>> + Send + Unpin>),
 }
 
+/// Classify a parsed HTTP-successful Chat Completions JSON body.
+///
+/// A real completion wins: some aggregators attach an informational
+/// `error` object beside valid `choices`. Only a body with no `choices`
+/// array can be an error envelope or a contract violation. Error paths
+/// return the original response text untouched.
+pub(crate) fn classify_chat_completion_response(
+    value: serde_json::Value,
+    raw_body: String,
+) -> Result<ChatOutput> {
+    if value.get("choices").and_then(serde_json::Value::as_array).is_some() {
+        return Ok(ChatOutput::Json(value));
+    }
+    if crate::openai::looks_like_error_envelope(&value) {
+        return Err(ProxyError::Upstream {
+            status: 400,
+            body: raw_body,
+        });
+    }
+    Err(ProxyError::Upstream {
+        status: 502,
+        body: raw_body,
+    })
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
@@ -1228,6 +1253,73 @@ mod tests {
     use super::*;
     use crate::secrets::secret_string;
     use std::collections::HashMap;
+
+    #[test]
+    fn chat_completion_classifier_prefers_choices_over_informational_error() {
+        let expected = serde_json::json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "error": {"message": "informational"},
+            "extra": 1
+        });
+        let value = expected.clone();
+        match classify_chat_completion_response(value, "raw".into()) {
+            Ok(ChatOutput::Json(got)) => assert_eq!(got, expected),
+            _ => panic!("choices must win over an informational error object"),
+        }
+
+        let expected = serde_json::json!({"choices": []});
+        let value = expected.clone();
+        match classify_chat_completion_response(value, "{}".into()) {
+            Ok(ChatOutput::Json(got)) => assert_eq!(got, expected),
+            _ => panic!("an empty choices array is still a completion"),
+        }
+    }
+
+    #[test]
+    fn chat_completion_classifier_returns_exact_raw_envelope_and_fallback() {
+        let raw = "  { \"error\" : {\"message\":\"bad\"}, \"unknown\": 7 }\n";
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        match classify_chat_completion_response(value, raw.to_string()) {
+            Err(ProxyError::Upstream { status, body }) => {
+                assert_eq!(status, 400);
+                assert_eq!(body, raw);
+            }
+            _ => panic!("recognized error envelope must surface as upstream 400"),
+        }
+
+        let raw = "{ \"object\": \"chat.completion\", \"custom\": [1, 2] }";
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        match classify_chat_completion_response(value, raw.to_string()) {
+            Err(ProxyError::Upstream { status, body }) => {
+                assert_eq!(status, 502);
+                assert_eq!(body, raw);
+            }
+            _ => panic!("unrecognized body without choices must surface as upstream 502"),
+        }
+    }
+
+    #[test]
+    fn chat_completion_classifier_rejects_non_array_choices_before_envelope() {
+        let raw = r#"{"choices": {"message": "nope"}, "error": {"message": "bad"}}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        match classify_chat_completion_response(value, raw.to_string()) {
+            Err(ProxyError::Upstream { status, body }) => {
+                assert_eq!(status, 400);
+                assert_eq!(body, raw);
+            }
+            _ => panic!("non-array choices must not count as a completion"),
+        }
+
+        let raw = r#"{"choices": "none"}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        match classify_chat_completion_response(value, raw.to_string()) {
+            Err(ProxyError::Upstream { status, body }) => {
+                assert_eq!(status, 502);
+                assert_eq!(body, raw);
+            }
+            _ => panic!("non-array choices and no envelope must surface as 502"),
+        }
+    }
 
     #[test]
     fn scrub_keeps_an_anthropic_error_envelope_shape_intact() {
