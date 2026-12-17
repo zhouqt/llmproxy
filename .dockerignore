@@ -3,8 +3,9 @@ target/
 *.md
 docs/
 tests/
-# The image needs only the entrypoint: seal.sh is host-side, and
-# deploy/secrets holds the sealed chunks / the fallback plaintext --
-# neither belongs in the build context.
+# The image needs only the entrypoint and its sourced sibling pcr-lib.sh:
+# seal.sh is host-side, and deploy/secrets holds the sealed chunks / the
+# fallback plaintext -- neither belongs in the build context.
 deploy/*
 !deploy/entrypoint.sh
+!deploy/pcr-lib.sh

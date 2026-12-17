@@ -129,6 +129,7 @@ RUN apk add --no-cache ca-certificates \
 
 COPY --from=builder /llmproxy /usr/local/bin/llmproxy
 COPY --from=builder /app/sbom.cdx.json /usr/local/share/llmproxy/sbom.cdx.json
+COPY deploy/pcr-lib.sh /usr/local/bin/pcr-lib.sh
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
