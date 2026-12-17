@@ -1186,30 +1186,50 @@ impl SseFramer {
 /// The event name is bound to this block only — it starts empty, which
 /// is what makes a bare-`data:` frame unattributable to the previous
 /// block's type (C7).
-fn parse_sse_event(event: &[u8]) -> (String, Option<Vec<u8>>) {
-    // Normalize CRLF to LF for line splitting. Skip the allocation
-    // entirely when the input has no `\r` bytes — the dominant case
-    // for Anthropic's LF-only SSE.
-    let normalized: Cow<[u8]> = if event.contains(&b'\r') {
-        let mut v = Vec::with_capacity(event.len());
-        let mut i = 0;
-        while i < event.len() {
-            if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
-                v.push(b'\n');
-                i += 2;
-            } else {
-                v.push(event[i]);
-                i += 1;
-            }
-        }
-        Cow::Owned(v)
-    } else {
-        Cow::Borrowed(event)
-    };
+struct ParsedSseEvent<'a> {
+    event: Option<Cow<'a, str>>,
+    data: Option<Cow<'a, [u8]>>,
+}
 
-    let mut last_event = String::new();
-    let mut data_lines: Vec<&[u8]> = Vec::new();
-    for raw_line in normalized.split(|b| *b == b'\n') {
+fn parse_sse_event(event: &[u8]) -> ParsedSseEvent<'_> {
+    // Normalize CRLF to LF for line splitting. A CR anywhere takes the
+    // owned path because the borrowed slice would point into the local
+    // normalized buffer.
+    if event.contains(&b'\r') {
+        let normalized = normalize_sse_crlf(event);
+        let (event_name, data) = scan_sse_event(&normalized);
+        return ParsedSseEvent {
+            event: event_name.map(|name| Cow::Owned(name.into_owned())),
+            data: data.map(|data| Cow::Owned(data.into_owned())),
+        };
+    }
+    let (event_name, data) = scan_sse_event(event);
+    ParsedSseEvent {
+        event: event_name,
+        data,
+    }
+}
+
+fn normalize_sse_crlf(event: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(event.len());
+    let mut i = 0;
+    while i < event.len() {
+        if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            i += 2;
+        } else {
+            normalized.push(event[i]);
+            i += 1;
+        }
+    }
+    normalized
+}
+
+fn scan_sse_event(event: &[u8]) -> (Option<Cow<'_, str>>, Option<Cow<'_, [u8]>>) {
+    let mut event_name: Option<Cow<'_, str>> = None;
+    let mut first_data: Option<&[u8]> = None;
+    let mut joined_data: Option<Vec<u8>> = None;
+    for raw_line in event.split(|b| *b == b'\n') {
         // Strip a single trailing CR (defensive, after the LF split).
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() || line[0] == b':' {
@@ -1224,30 +1244,40 @@ fn parse_sse_event(event: &[u8]) -> (String, Option<Vec<u8>>) {
         };
         match field {
             b"event" => {
-                last_event = String::from_utf8_lossy(value).into_owned();
+                event_name = Some(decode_sse_event_name(value));
             }
-            b"data" => data_lines.push(value),
+            b"data" => {
+                if let Some(joined) = joined_data.as_mut() {
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
+                } else if let Some(first) = first_data {
+                    let mut joined = Vec::with_capacity(first.len() + 1 + value.len());
+                    joined.extend_from_slice(first);
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
+                    joined_data = Some(joined);
+                } else {
+                    first_data = Some(value);
+                }
+            }
             // `id` and `retry` are spec fields we explicitly ignore.
             _ => {}
         }
     }
 
-    if data_lines.is_empty() {
-        return (last_event, None);
-    }
-    let joined = if data_lines.len() == 1 {
-        data_lines[0].to_vec()
-    } else {
-        let mut v = Vec::new();
-        for (i, line) in data_lines.iter().enumerate() {
-            if i > 0 {
-                v.push(b'\n');
-            }
-            v.extend_from_slice(line);
-        }
-        v
+    let data = match (joined_data, first_data) {
+        (Some(joined), _) => Some(Cow::Owned(joined)),
+        (None, Some(first)) => Some(Cow::Borrowed(first)),
+        (None, None) => None,
     };
-    (last_event, Some(joined))
+    (event_name, data)
+}
+
+fn decode_sse_event_name(value: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(value) {
+        Ok(name) => Cow::Borrowed(name),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(value).into_owned()),
+    }
 }
 
 impl UsageScanner {
@@ -1265,14 +1295,19 @@ impl UsageScanner {
     }
 
     fn process_event(state: &mut ScannerState, event: &[u8]) {
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
+        let event_name = event_name.as_deref().unwrap_or("");
 
-        match event_name.as_str() {
+        match event_name {
             "message_start" => {
                 if !state.seen_start {
-                    match serde_json::from_slice::<MessageDeltaUsageEnvelope>(&joined) {
+                    match serde_json::from_slice::<MessageDeltaUsageEnvelope>(data.as_ref()) {
                         Ok(env) => {
                             if let Some(u) = env.into_usage() {
                                 state.start = Some(u);
@@ -1298,7 +1333,7 @@ impl UsageScanner {
                 // authoritative totals (code-review final round C5).
                 // A delta whose `usage` block is missing/absent keeps
                 // the previous value (the `if let Some(..)` below).
-                match serde_json::from_slice::<MessageDeltaUsageEnvelope>(&joined) {
+                match serde_json::from_slice::<MessageDeltaUsageEnvelope>(data.as_ref()) {
                     Ok(env) => {
                         if let Some(u) = env.into_usage() {
                             state.delta = Some(u);
@@ -1419,11 +1454,16 @@ impl ResponsesUsageScanner {
         // Responses API repeats the type inside the payload, and spec
         // clients only read the payload. Falling back to the SSE name
         // tolerates an upstream that omits `type` from the JSON.
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
+        let event_name = event_name.as_deref().unwrap_or("");
 
-        let Ok(peek) = serde_json::from_slice::<ResponsesPeek>(&joined) else {
+        let Ok(peek) = serde_json::from_slice::<ResponsesPeek>(data.as_ref()) else {
             // Fail-soft: a payload we cannot parse is not a reason to
             // fail the stream, and there is nothing to lift from it.
             tracing::debug!("responses scanner: unparseable event payload; ignoring");
@@ -1435,7 +1475,7 @@ impl ResponsesUsageScanner {
                 None => seq,
             });
         }
-        let kind = peek.event_type.as_deref().unwrap_or(event_name.as_str());
+        let kind = peek.event_type.as_deref().unwrap_or(event_name);
 
         match kind {
             "response.completed" | "response.incomplete" => {
@@ -1545,21 +1585,26 @@ impl ChatUsageScanner {
     }
 
     fn process_event(state: &mut ChatScannerState, event: &[u8]) {
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
-        if joined.as_slice() == b"[DONE]" {
+        let event_name = event_name.as_deref().unwrap_or("");
+        if data.as_ref() == b"[DONE]" {
             state.terminal_seen = true;
             return;
         }
         // The `event:` name is an identity signal in its own right: some
         // gateways send `event: error` with a payload that carries no
         // `error` key (or no JSON at all).
-        if matches!(event_name.as_str(), "error" | "response.failed") {
+        if matches!(event_name, "error" | "response.failed") {
             state.error_seen = true;
             state.terminal_seen = true;
         }
-        let Ok(peek) = serde_json::from_slice::<ChatPeek>(&joined) else {
+        let Ok(peek) = serde_json::from_slice::<ChatPeek>(data.as_ref()) else {
             // Fail-soft: a payload we cannot parse is not a reason to fail
             // the stream, and there is nothing to lift from it.
             tracing::debug!("chat scanner: unparseable event payload; ignoring");
@@ -1698,6 +1743,161 @@ mod tests {
 
     fn scanner() -> UsageScanner {
         UsageScanner::new()
+    }
+
+    #[test]
+    fn parse_sse_event_borrows_single_lf_data_and_valid_event_name() {
+        let raw = b"id: 7\nevent: message_start\ndata: {\"x\":1}\n\n";
+        let parsed = parse_sse_event(raw);
+        let Some(Cow::Borrowed(name)) = parsed.event else {
+            panic!("valid LF event name should borrow the input");
+        };
+        assert_eq!(name, "message_start");
+        let Some(Cow::Borrowed(data)) = parsed.data else {
+            panic!("single LF data line should borrow the input");
+        };
+        assert_eq!(data, br#"{"x":1}"#);
+    }
+
+    #[test]
+    fn parse_sse_event_owns_crlf_and_multiline_data_and_replaces_invalid_names() {
+        let crlf = parse_sse_event(b"event: message_start\r\ndata: {\"x\":1}\r\n\r\n");
+        assert!(matches!(
+            crlf.event,
+            Some(Cow::Owned(ref name)) if name == "message_start"
+        ));
+        assert!(matches!(
+            crlf.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"{\"x\":1}"
+        ));
+
+        let multiline = parse_sse_event(
+            b"event: message_start\ndata: first\ndata: second\ndata: third\n\n",
+        );
+        assert!(matches!(
+            multiline.event,
+            Some(Cow::Borrowed("message_start"))
+        ));
+        assert!(matches!(
+            multiline.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"first\nsecond\nthird"
+        ));
+
+        let crlf_multiline = parse_sse_event(b"event: delta\r\ndata: a\r\ndata: b\r\n\r\n");
+        assert!(matches!(
+            crlf_multiline.event,
+            Some(Cow::Owned(ref name)) if name == "delta"
+        ));
+        assert!(matches!(
+            crlf_multiline.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"a\nb"
+        ));
+
+        let invalid_name = parse_sse_event(b"event: bad\xffname\ndata: x\n\n");
+        assert!(matches!(
+            invalid_name.event,
+            Some(Cow::Owned(ref name)) if name == "bad\u{FFFD}name"
+        ));
+        assert!(matches!(
+            invalid_name.data,
+            Some(Cow::Borrowed(data)) if data == b"x"
+        ));
+
+        let multibyte = parse_sse_event(
+            "event: événement\ndata: {\"text\":\"héllo 世界\"}\n\n".as_bytes(),
+        );
+        assert!(matches!(
+            multibyte.event,
+            Some(Cow::Borrowed("événement"))
+        ));
+        assert!(matches!(
+            multibyte.data,
+            Some(Cow::Borrowed(data)) if data == "{\"text\":\"héllo 世界\"}".as_bytes()
+        ));
+    }
+
+    #[test]
+    fn parse_sse_event_preserves_tolerant_field_rules() {
+        let mixed = parse_sse_event(
+            b": comment\n\nid: 1\nevent: first\nevent:  second\nretry: 5\ndata:  two spaces\n\n",
+        );
+        assert!(matches!(
+            mixed.event,
+            Some(Cow::Borrowed(" second"))
+        ));
+        assert!(matches!(
+            mixed.data,
+            Some(Cow::Borrowed(data)) if data == b" two spaces"
+        ));
+
+        let no_colon_field = parse_sse_event(b"banner\ndata: x\n\n");
+        assert!(matches!(no_colon_field.event, None));
+        assert!(matches!(
+            no_colon_field.data,
+            Some(Cow::Borrowed(data)) if data == b"x"
+        ));
+
+        let no_colon_data = parse_sse_event(b"data\n\n");
+        assert!(matches!(no_colon_data.event, None));
+        assert!(matches!(
+            no_colon_data.data,
+            Some(Cow::Borrowed(data)) if data.is_empty()
+        ));
+
+        let empty_data = parse_sse_event(b"data:\n\n");
+        assert!(matches!(empty_data.event, None));
+        assert!(matches!(
+            empty_data.data,
+            Some(Cow::Borrowed(data)) if data.is_empty()
+        ));
+
+        let missing_data = parse_sse_event(b"event: ping\n\n");
+        assert!(matches!(missing_data.event, Some(Cow::Borrowed("ping"))));
+        assert!(matches!(missing_data.data, None));
+
+        let comment_only = parse_sse_event(b": nothing\n   \n");
+        assert!(matches!(comment_only.event, None));
+        assert!(matches!(comment_only.data, None));
+
+        let lone_cr = parse_sse_event(b"data: trimmed\r");
+        assert!(matches!(lone_cr.event, None));
+        assert!(matches!(
+            lone_cr.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"trimmed"
+        ));
+    }
+
+    #[test]
+    fn framer_borrow_ends_before_carry_compaction() {
+        let mut framer = SseFramer::default();
+        let mut first = None;
+        framer.observe(&Bytes::from_static(b"event: ping\ndata: first\n\n"), |event| {
+            let parsed = parse_sse_event(event);
+            first = Some((
+                parsed.event.as_deref().unwrap_or("").to_string(),
+                parsed.data.as_deref().unwrap_or(&[]).to_vec(),
+            ));
+        });
+        assert_eq!(first, Some(("ping".to_string(), b"first".to_vec())));
+
+        let mut large = Vec::with_capacity(5009);
+        large.extend_from_slice(b"data: ");
+        large.extend_from_slice(&vec![b'x'; 5_000]);
+        large.extend_from_slice(b"\n\n");
+        let mut borrowed_len = 0;
+        framer.observe(&Bytes::from(large), |event| {
+            let parsed = parse_sse_event(event);
+            let Some(Cow::Borrowed(data)) = parsed.data else {
+                panic!("large LF-only event data should borrow the carry buffer");
+            };
+            borrowed_len = data.len();
+        });
+        assert_eq!(borrowed_len, 5_000);
+        assert_eq!(
+            framer.carry_start, 0,
+            "carry should compact only after the callback returns"
+        );
+        assert!(framer.carry.is_empty());
     }
 
     #[test]
