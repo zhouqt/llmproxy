@@ -24,6 +24,9 @@ use crate::anthropic::{
     ContentBlock, MessageContent, MessagesRequest, MessagesResponse, ResponseBlock, SystemPrompt,
     ToolChoice,
 };
+use crate::conversion::blocks::{
+    classify_assistant_block, classify_user_block, AssistantBlock, UserBlock,
+};
 use crate::conversion::derive_cache_hints;
 use crate::conversion::util::{build_usage, strictify_schema};
 use crate::error::{ProxyError, Result};
@@ -318,16 +321,16 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
             // blocks merge into a single user message with Parts content.
             let mut parts: Vec<ResponseInputPart> = Vec::new();
             for b in blocks {
-                match b {
-                    ContentBlock::Text { text, .. } => {
+                match classify_user_block(b) {
+                    UserBlock::Text(text) => {
                         parts.push(
                             KnownInputPart::InputText {
-                                text: text.clone(),
+                                text: text.to_string(),
                             }
                             .into(),
                         );
                     }
-                    ContentBlock::Image { source, .. } => {
+                    UserBlock::Image(source) => {
                         let url = format!("data:{};base64,{}", source.media_type, source.data);
                         parts.push(
                             KnownInputPart::InputImage {
@@ -337,18 +340,17 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                             .into(),
                         );
                     }
-                    ContentBlock::ToolResult {
+                    UserBlock::ToolResult {
                         tool_use_id,
                         content,
-                        ..
                     } => {
                         // Tool results are siblings, not children, in Responses input[].
                         out.push(KnownInputItem::FunctionCallOutput {
-                            call_id: tool_use_id.clone(),
+                            call_id: tool_use_id.to_string(),
                             output: tool_result_to_responses_output(content),
                         });
                     }
-                    ContentBlock::Document { source, title, .. } => {
+                    UserBlock::Document { source, title } => {
                         // A document is user content. Forward it when the
                         // source is representable as an input_file part;
                         // otherwise say so instead of dropping it.
@@ -363,7 +365,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                             }
                             None => {
                                 tracing::warn!(
-                                    title = title.as_deref().unwrap_or(""),
+                                    title = title.unwrap_or(""),
                                     "user document attachment dropped in the Responses conversion (unrepresentable source); inserted a placeholder"
                                 );
                                 parts.push(
@@ -376,22 +378,7 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                             }
                         }
                     }
-                    ContentBlock::ToolUse { .. }
-                    | ContentBlock::Thinking { .. }
-                    | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::SearchResult { .. }
-                    | ContentBlock::ServerToolUse { .. }
-                    | ContentBlock::WebSearchToolResult { .. }
-                    | ContentBlock::WebFetchToolResult { .. }
-                    | ContentBlock::CodeExecutionToolResult { .. }
-                    | ContentBlock::BashCodeExecutionToolResult { .. }
-                    | ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                    | ContentBlock::ToolSearchToolResult { .. }
-                    | ContentBlock::ContainerUpload { .. }
-                    | ContentBlock::MidConversationSystem { .. } => {
-                        // Skip — only valid in assistant turns.
-                    }
-                    ContentBlock::Unknown(_) => {}
+                    UserBlock::Omitted => {}
                 }
             }
             if !parts.is_empty() {
@@ -417,41 +404,25 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
             let mut text_acc = String::new();
             let mut tool_calls: Vec<(String, String, String)> = Vec::new(); // (call_id, name, args)
             for b in blocks {
-                match b {
-                    ContentBlock::Text { text, .. } => {
+                match classify_assistant_block(b) {
+                    AssistantBlock::Text(text) => {
                         if !text_acc.is_empty() {
                             text_acc.push('\n');
                         }
                         text_acc.push_str(text);
                     }
-                    ContentBlock::Thinking { .. } => {
+                    AssistantBlock::Thinking(_) => {
                         // Reasoning isn't replayed in subsequent turns via
                         // the Responses input[] — drop it.
                     }
-                    ContentBlock::ToolUse {
-                        id, name, input, ..
-                    } => {
+                    AssistantBlock::ToolUse { id, name, input } => {
                         tool_calls.push((
-                            id.clone(),
-                            name.clone(),
+                            id.to_string(),
+                            name.to_string(),
                             serde_json::to_string(input).unwrap_or_else(|_| "{}".into()),
                         ));
                     }
-                    ContentBlock::Image { .. }
-                    | ContentBlock::ToolResult { .. }
-                    | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Document { .. }
-                    | ContentBlock::SearchResult { .. }
-                    | ContentBlock::ServerToolUse { .. }
-                    | ContentBlock::WebSearchToolResult { .. }
-                    | ContentBlock::WebFetchToolResult { .. }
-                    | ContentBlock::CodeExecutionToolResult { .. }
-                    | ContentBlock::BashCodeExecutionToolResult { .. }
-                    | ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                    | ContentBlock::ToolSearchToolResult { .. }
-                    | ContentBlock::ContainerUpload { .. }
-                    | ContentBlock::MidConversationSystem { .. }
-                    | ContentBlock::Unknown(_) => {}
+                    AssistantBlock::Omitted => {}
                 }
             }
             if !text_acc.is_empty() {
