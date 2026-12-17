@@ -263,6 +263,63 @@ impl AnthropicProvider {
         }
     }
 
+    /// Roll back a field this proxy injected after a 400 rejection and
+    /// return whether the caller should retry. The guard and the
+    /// field-specific matcher are intentionally narrow: a client-sent
+    /// field is never removed, and each arm removes only the field it
+    /// added.
+    fn try_rollback_injected_param(
+        &self,
+        injected: InjectedParam,
+        body: &mut Value,
+        client_model: &str,
+        attempt: u32,
+        max_attempts: u32,
+        status_code: u16,
+        rejection_text: &str,
+    ) -> bool {
+        if attempt >= max_attempts || status_code != 400 {
+            return false;
+        }
+        match injected {
+            InjectedParam::ThinkingDisabled if has_thinking_param_error(rejection_text) => {
+                tracing::debug!(
+                    provider = %self.name,
+                    client_model = %client_model,
+                    attempt = attempt,
+                    "upstream rejected injected thinking:{{type:disabled}}; \
+                     dropping it and retrying once. NOTE: the retry runs at \
+                     the upstream's DEFAULT reasoning setting, so this \
+                     request gets no latency benefit."
+                );
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("thinking");
+                }
+                true
+            }
+            InjectedParam::EffortLow if has_effort_param_error(rejection_text) => {
+                // WARN, unlike the `disabled` rollback above: every
+                // observed MiniMax build accepts `effort:low`, so this
+                // arm firing means the upstream schema drifted — a
+                // signal an operator needs to see.
+                tracing::warn!(
+                    provider = %self.name,
+                    client_model = %client_model,
+                    attempt = attempt,
+                    "upstream rejected injected output_config:{{effort:low}}; \
+                     dropping it and retrying once. NOTE: the retry runs \
+                     at the upstream's DEFAULT effort setting, so this \
+                     request gets no latency benefit."
+                );
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("output_config");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn messages_url(&self) -> String {
         // api_base defaults to e.g. https://openrouter.ai/api/v1.
         // Strip the trailing /v1 and POST to /v1/messages.
@@ -655,51 +712,19 @@ impl Provider for AnthropicProvider {
                 continue;
             }
 
-            // 400 fallback for OUR OWN injection. Both injected shapes
-            // are first-class in the Anthropic spec (so these are no-ops
-            // against the real API), but third-party compat backends
-            // routinely reject one or the other. Guard on "we injected
-            // it" so a client-sent field is never silently dropped;
-            // each arm removes exactly the field it added.
-            if attempt < max_attempts && status_code == 400 {
-                match injected {
-                    InjectedParam::ThinkingDisabled if has_thinking_param_error(&text) => {
-                        tracing::debug!(
-                            provider = %self.name,
-                            client_model = %req.model,
-                            attempt = attempt,
-                            "upstream rejected injected thinking:{{type:disabled}}; \
-                             dropping it and retrying once. NOTE: the retry runs at \
-                             the upstream's DEFAULT reasoning setting, so this \
-                             request gets no latency benefit."
-                        );
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("thinking");
-                        }
-                        continue;
-                    }
-                    InjectedParam::EffortLow if has_effort_param_error(&text) => {
-                        // WARN, unlike the `disabled` rollback above:
-                        // every observed MiniMax build accepts
-                        // `effort:low`, so this arm firing means the
-                        // upstream schema drifted — a signal an
-                        // operator needs to see.
-                        tracing::warn!(
-                            provider = %self.name,
-                            client_model = %req.model,
-                            attempt = attempt,
-                            "upstream rejected injected output_config:{{effort:low}}; \
-                             dropping it and retrying once. NOTE: the retry runs \
-                             at the upstream's DEFAULT effort setting, so this \
-                             request gets no latency benefit."
-                        );
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("output_config");
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
+            // 400 fallback for OUR OWN injection. Guarded on "we
+            // injected it" so a client-sent field is never silently
+            // dropped.
+            if self.try_rollback_injected_param(
+                injected,
+                &mut body,
+                &req.model,
+                attempt,
+                max_attempts,
+                status_code,
+                &text,
+            ) {
+                continue;
             }
 
             tracing::warn!(
@@ -850,44 +875,19 @@ impl Provider for AnthropicProvider {
                 }
             }
 
-            // 400 fallback for OUR OWN injection — see the matching block
-            // in `complete()`. Guarded on "we injected it" so a
-            // client-sent field is never silently dropped; each arm
-            // removes exactly the field it added.
-            if attempt < max_attempts && status.as_u16() == 400 {
-                match injected {
-                    InjectedParam::ThinkingDisabled if has_thinking_param_error(&text) => {
-                        tracing::debug!(
-                            provider = %self.name,
-                            client_model = %req.model,
-                            attempt = attempt,
-                            "upstream rejected injected thinking:{{type:disabled}}; \
-                             dropping it and retrying once. NOTE: the retry runs at \
-                             the upstream's DEFAULT reasoning setting, so this \
-                             request gets no latency benefit."
-                        );
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("thinking");
-                        }
-                        continue;
-                    }
-                    InjectedParam::EffortLow if has_effort_param_error(&text) => {
-                        tracing::warn!(
-                            provider = %self.name,
-                            client_model = %req.model,
-                            attempt = attempt,
-                            "upstream rejected injected output_config:{{effort:low}}; \
-                             dropping it and retrying once. NOTE: the retry runs \
-                             at the upstream's DEFAULT effort setting, so this \
-                             request gets no latency benefit."
-                        );
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("output_config");
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
+            // 400 fallback for OUR OWN injection — see
+            // `try_rollback_injected_param`. Guarded on "we injected it"
+            // so a client-sent field is never silently dropped.
+            if self.try_rollback_injected_param(
+                injected,
+                &mut body,
+                &req.model,
+                attempt,
+                max_attempts,
+                status.as_u16(),
+                &text,
+            ) {
+                continue;
             }
 
             // Streaming keeps the original friendly-error path on purpose:
@@ -4340,6 +4340,167 @@ mod tests {
         expect_variant!(output, ProviderOutput::Stream(mut stream) => {
             while let Some(_) = stream.next().await {}
         });
+    }
+
+    fn rollback_provider() -> AnthropicProvider {
+        AnthropicProvider::new_for_test(
+            "qwen".to_string(),
+            secret_string("k"),
+            "http://127.0.0.1:1".to_string(),
+            HashMap::new(),
+            None,
+            false,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rollback_rejects_none_injection_even_on_matching_text() {
+        let p = rollback_provider();
+        let mut body = json!({"thinking": {"type": "disabled"}});
+        let original = body.clone();
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::None,
+            &mut body,
+            "m",
+            0,
+            1,
+            400,
+            r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+        ));
+        assert_eq!(body, original);
+    }
+
+    #[test]
+    fn rollback_thinking_disabled_removes_only_injected_key() {
+        let p = rollback_provider();
+        let mut body = json!({
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "custom": {"keep": true},
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        assert!(p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut body,
+            "m",
+            0,
+            1,
+            400,
+            r#"{"error":{"message":"thinking.type is not supported"}}"#,
+        ));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+        assert_eq!(body["custom"], json!({"keep": true}));
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+
+        let mut untouched = json!({"thinking": {"type": "disabled"}});
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut untouched,
+            "m",
+            0,
+            1,
+            400,
+            r#"{"error":{"message":"output_config is not supported"}}"#,
+        ));
+        assert_eq!(untouched["thinking"], json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn rollback_effort_low_removes_only_injected_key() {
+        let p = rollback_provider();
+        let mut body = json!({
+            "output_config": {"effort": "low"},
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "custom": "keep",
+        });
+        assert!(p.try_rollback_injected_param(
+            InjectedParam::EffortLow,
+            &mut body,
+            "m",
+            0,
+            1,
+            400,
+            r#"{"error":{"message":"Unknown parameter: output_config"}}"#,
+        ));
+        assert!(body.get("output_config").is_none());
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+        assert_eq!(body["custom"], json!("keep"));
+
+        let mut untouched = json!({"output_config": {"effort": "low"}});
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::EffortLow,
+            &mut untouched,
+            "m",
+            0,
+            1,
+            400,
+            r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+        ));
+        assert_eq!(untouched["output_config"], json!({"effort": "low"}));
+    }
+
+    #[test]
+    fn rollback_guards_and_non_object_body_preserve_retry_gate() {
+        let p = rollback_provider();
+        let text = r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#;
+        let mut body = json!({"thinking": {"type": "disabled"}});
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut body,
+            "m",
+            1,
+            1,
+            400,
+            text,
+        ));
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut body,
+            "m",
+            2,
+            1,
+            400,
+            text,
+        ));
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut body,
+            "m",
+            0,
+            1,
+            429,
+            text,
+        ));
+        assert!(!p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut body,
+            "m",
+            0,
+            1,
+            500,
+            text,
+        ));
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+
+        let mut non_object = json!([1, 2, 3]);
+        let original = non_object.clone();
+        assert!(p.try_rollback_injected_param(
+            InjectedParam::ThinkingDisabled,
+            &mut non_object,
+            "m",
+            1,
+            2,
+            400,
+            text,
+        ));
+        assert_eq!(non_object, original);
     }
 
     /// Unit-level guard for the effort-parameter 400 matcher.
