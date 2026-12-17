@@ -25,6 +25,9 @@ use crate::conversion::{
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
 use crate::openai::{looks_like_error_envelope, ChatMessage, ChatRequest};
+use crate::providers::sse::{
+    encode_anthropic_event, AnthropicSseDriver, AnthropicSsePipeline, SseStep,
+};
 use crate::providers::{Provider, ProviderOutput};
 
 pub struct OpenAiCompatProvider {
@@ -866,13 +869,8 @@ impl Provider for OpenAiCompatProvider {
     }
 }
 
-/// Adapter: reads an OpenAI SSE byte stream and emits Anthropic SSE byte stream.
-pub struct OpenAiSseToAnthropic<S> {
-    inner: S,
+struct ChatSsePipeline {
     translator: Option<crate::conversion::stream::StreamTranslator>,
-    pending: BytesMut,
-    finished: bool,
-    output_buffer: VecDeque<Bytes>,
     /// The value of `server.expose_upstream_details` (default `true`).
     ///
     /// When the upstream sends `{"error":{...}}` inside a 200 SSE stream, this
@@ -882,21 +880,113 @@ pub struct OpenAiSseToAnthropic<S> {
     expose_upstream_details: bool,
 }
 
+impl ChatSsePipeline {
+    fn new(model: &str) -> Self {
+        Self {
+            translator: Some(crate::conversion::stream::StreamTranslator::new(
+                make_message_id(),
+                model,
+            )),
+            expose_upstream_details: true,
+        }
+    }
+
+    fn set_expose_upstream_details(&mut self, expose: bool) {
+        self.expose_upstream_details = expose;
+    }
+}
+
+impl AnthropicSsePipeline for ChatSsePipeline {
+    fn on_data(&mut self, payload: &str, out: &mut VecDeque<Bytes>) -> SseStep {
+        if payload == "[DONE]" {
+            if let Some(mut t) = self.translator.take() {
+                for ev in t.finalize() {
+                    out.push_back(encode_anthropic_event(&ev));
+                }
+            }
+            return SseStep::Stop;
+        }
+        let parsed = match serde_json::from_str::<Value>(payload) {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::debug!(
+                    "skipping malformed SSE line: {} ({e})",
+                    crate::util::summarize_for_log(payload, "<empty payload>")
+                );
+                return SseStep::Continue;
+            }
+        };
+        // `chat_stream_error` recognises every in-stream error
+        // shape: a nested object, a bare string (`{"error":"..."}`),
+        // a top-level `{"type":"error",...}` and vLLM's
+        // `{"object":"error",...}`. The old `looks_like_error_envelope`
+        // check required an object-valued `error`, so the other
+        // shapes fell through to the ChatChunk parse (every field
+        // defaults) and finished as a successful empty response.
+        if let Some((message, _code)) = chat_stream_error(&parsed) {
+            // `expose_upstream_details=false` keeps upstream text from the client
+            // (this frame is Ok(bytes), invisible to the server-level handling).
+            let message = if self.expose_upstream_details {
+                message
+            } else {
+                crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
+            };
+            let event = StreamEvent::Error {
+                error: serde_json::json!({
+                    "type": "upstream_error",
+                    "message": message,
+                }),
+            };
+            out.push_back(encode_anthropic_event(&event));
+            self.translator.take();
+            return SseStep::Stop;
+        }
+        match serde_json::from_value::<crate::openai::ChatChunk>(parsed) {
+            Ok(c) => {
+                if c.extra.get("x-opencode-type").is_some() {
+                    tracing::trace!(
+                        extra = %c.extra,
+                        "absorbing upstream metadata line (not a ChatChunk)"
+                    );
+                }
+                if let Some(t) = self.translator.as_mut() {
+                    for ev in t.push_chunk(&c) {
+                        out.push_back(encode_anthropic_event(&ev));
+                    }
+                }
+                SseStep::Continue
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "skipping malformed SSE line: {} ({e})",
+                    crate::util::summarize_for_log(payload, "<empty payload>")
+                );
+                SseStep::Continue
+            }
+        }
+    }
+
+    fn on_eof(&mut self, out: &mut VecDeque<Bytes>) {
+        if let Some(mut t) = self.translator.take() {
+            for ev in t.finalize() {
+                out.push_back(encode_anthropic_event(&ev));
+            }
+        }
+    }
+}
+
+/// Adapter: reads an OpenAI SSE byte stream and emits Anthropic SSE byte stream.
+pub struct OpenAiSseToAnthropic<S> {
+    driver: AnthropicSseDriver<S, ChatSsePipeline>,
+}
+
 impl<S> OpenAiSseToAnthropic<S>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
     pub fn new(inner: S, model: &str) -> Self {
         Self {
-            inner,
-            translator: Some(crate::conversion::stream::StreamTranslator::new(
-                make_message_id(),
-                model,
-            )),
-            pending: BytesMut::new(),
-            finished: false,
-            output_buffer: VecDeque::new(),
-            expose_upstream_details: true,
+            driver: AnthropicSseDriver::new(inner, ChatSsePipeline::new(model)),
         }
     }
 
@@ -906,99 +996,10 @@ where
     /// longer carry upstream text; they use `ProxyError::GENERIC_UPSTREAM_MESSAGE`.
     /// The default (`true`) leaves the wire bytes unchanged, character for character.
     pub fn with_expose_upstream_details(mut self, expose: bool) -> Self {
-        self.expose_upstream_details = expose;
+        self.driver
+            .pipeline_mut()
+            .set_expose_upstream_details(expose);
         self
-    }
-
-    fn encode(ev: &StreamEvent) -> Bytes {
-        let payload = serde_json::to_string(ev).unwrap_or_default();
-        Bytes::from(format!("event: {}\ndata: {}\n\n", event_name(ev), payload))
-    }
-
-    fn process_lines(&mut self) {
-        // Drain complete `\n`-terminated lines and feed to translator.
-        loop {
-            let Some(pos) = self.pending.iter().position(|&b| b == b'\n') else {
-                break;
-            };
-            let line_bytes = self.pending.split_to(pos);
-            self.pending.advance(1); // consume the '\n'
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim_end_matches('\r');
-            let Some(rest) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.trim();
-            if payload.is_empty() {
-                continue;
-            }
-            if payload == "[DONE]" {
-                if let Some(mut t) = self.translator.take() {
-                    for ev in t.finalize() {
-                        self.output_buffer.push_back(Self::encode(&ev));
-                    }
-                }
-                self.finished = true;
-                return;
-            }
-            let parsed = match serde_json::from_str::<Value>(payload) {
-                Ok(value) => value,
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping malformed SSE line: {} ({e})",
-                        crate::util::summarize_for_log(payload, "<empty payload>")
-                    );
-                    continue;
-                }
-            };
-            // `chat_stream_error` recognises every in-stream error
-            // shape: a nested object, a bare string (`{"error":"..."}`),
-            // a top-level `{"type":"error",...}` and vLLM's
-            // `{"object":"error",...}`. The old `looks_like_error_envelope`
-            // check required an object-valued `error`, so the other
-            // shapes fell through to the ChatChunk parse (every field
-            // defaults) and finished as a successful empty response.
-            if let Some((message, _code)) = chat_stream_error(&parsed) {
-                // `expose_upstream_details=false` keeps upstream text from the client
-                // (this frame is Ok(bytes), invisible to the server-level handling).
-                let message = if self.expose_upstream_details {
-                    message
-                } else {
-                    crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
-                };
-                let event = StreamEvent::Error {
-                    error: serde_json::json!({
-                        "type": "upstream_error",
-                        "message": message,
-                    }),
-                };
-                self.output_buffer.push_back(Self::encode(&event));
-                self.translator.take();
-                self.finished = true;
-                return;
-            }
-            match serde_json::from_value::<crate::openai::ChatChunk>(parsed) {
-                Ok(c) => {
-                    if c.extra.get("x-opencode-type").is_some() {
-                        tracing::trace!(
-                            extra = %c.extra,
-                            "absorbing upstream metadata line (not a ChatChunk)"
-                        );
-                    }
-                    if let Some(t) = self.translator.as_mut() {
-                        for ev in t.push_chunk(&c) {
-                            self.output_buffer.push_back(Self::encode(&ev));
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping malformed SSE line: {} ({e})",
-                        crate::util::summarize_for_log(payload, "<empty payload>")
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1009,60 +1010,7 @@ where
     type Item = Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(b) = self.output_buffer.pop_front() {
-            return Poll::Ready(Some(Ok(b)));
-        }
-        if self.finished {
-            return Poll::Ready(None);
-        }
-
-        loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    self.pending.extend_from_slice(&chunk);
-                    self.process_lines();
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    if self.finished {
-                        return Poll::Ready(None);
-                    }
-                    // No events yet — keep reading.
-                    continue;
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    self.finished = true;
-                    return Poll::Ready(Some(Err(ProxyError::Http(e))));
-                }
-                Poll::Ready(None) => {
-                    // EOF: close translator if not already.
-                    if let Some(mut t) = self.translator.take() {
-                        for ev in t.finalize() {
-                            self.output_buffer.push_back(Self::encode(&ev));
-                        }
-                    }
-                    self.finished = true;
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-fn event_name(ev: &StreamEvent) -> &'static str {
-    match ev {
-        StreamEvent::MessageStart { .. } => "message_start",
-        StreamEvent::ContentBlockStart { .. } => "content_block_start",
-        StreamEvent::Ping => "ping",
-        StreamEvent::ContentBlockDelta { .. } => "content_block_delta",
-        StreamEvent::ContentBlockStop { .. } => "content_block_stop",
-        StreamEvent::MessageDelta { .. } => "message_delta",
-        StreamEvent::MessageStop => "message_stop",
-        StreamEvent::Error { .. } => "error",
+        Pin::new(&mut self.driver).poll_next(cx)
     }
 }
 
@@ -1290,6 +1238,7 @@ mod tests {
     use super::*;
     use crate::expect_variant;
     use crate::openai::{ChatTool, FunctionCall, FunctionDef, ToolCall, UserContent};
+    use crate::providers::sse::anthropic_event_name as event_name;
     use crate::secrets::secret_string;
     use futures_util::{stream, StreamExt};
     use serde_json::json;
