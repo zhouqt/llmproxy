@@ -2514,16 +2514,27 @@ fn ts(s: &str) -> Timestamp {
     Timestamp::parse_rfc3339(s).unwrap()
 }
 
-fn mk_record(
-    started_at: &str,
-    provider: &str,
-    model: &str,
+struct RecordTokenCounts {
     input: Option<u32>,
     output: Option<u32>,
     cache_read: Option<u32>,
     cache_creation: Option<u32>,
     reasoning: Option<u32>,
+}
+
+fn mk_record(
+    started_at: &str,
+    provider: &str,
+    model: &str,
+    counts: RecordTokenCounts,
 ) -> UsageRecord {
+    let RecordTokenCounts {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+        reasoning,
+    } = counts;
     let sa = ts(started_at);
     let usage = StreamUsage {
         input_tokens: input,
@@ -2620,11 +2631,13 @@ async fn admin_usage_shape_snapshot_when_records_present() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(0),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(0),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2706,31 +2719,37 @@ async fn admin_usage_filter_by_since_until_half_open() {
         "2026-09-07T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-08T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2774,31 +2793,37 @@ async fn admin_usage_filter_by_model_and_provider() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p2",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m2",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2835,31 +2860,37 @@ async fn admin_usage_group_by_model_only() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p2",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m2",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2892,11 +2923,13 @@ async fn admin_usage_cache_read_ratio_when_cache_hit_present() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(40),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(40),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2932,11 +2965,13 @@ async fn admin_usage_cache_read_ratio_is_one_for_fully_cached_request() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(100),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(100),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2974,11 +3009,13 @@ async fn admin_usage_cache_read_ratio_absent_when_no_cache_hits() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -3025,11 +3062,13 @@ async fn admin_usage_limit_caps_records_but_not_rollup() {
             &stamp,
             "p1",
             "m1",
-            Some(10),
-            Some(2),
-            None,
-            None,
-            None,
+            RecordTokenCounts {
+                input: Some(10),
+                output: Some(2),
+                cache_read: None,
+                cache_creation: None,
+                reasoning: None,
+            },
         ));
     }
     let app = build_app_with_usage(
@@ -3132,11 +3171,13 @@ async fn admin_usage_since_greater_than_until_returns_empty() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -3169,31 +3210,37 @@ async fn admin_usage_evicted_total_surfaces_in_body() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     assert_eq!(usage.evicted_total(), 1);
     let app = build_app_with_usage(

@@ -67,6 +67,26 @@ pub struct AnthropicProvider {
     expose_upstream_details: bool,
 }
 
+#[cfg(test)]
+struct AnthropicProviderTestInit {
+    name: String,
+    api_key: SecretString,
+    api_base: String,
+    model_rewrite: HashMap<String, String>,
+    routing: Option<ProviderRouting>,
+    force_openrouter: bool,
+    thinking_when_absent: ThinkingWhenAbsent,
+    http: reqwest::Client,
+}
+
+struct RollbackAttempt<'a> {
+    client_model: &'a str,
+    attempt: u32,
+    max_attempts: u32,
+    status_code: u16,
+    rejection_text: &'a str,
+}
+
 /// Which field `apply_thinking_when_absent` wrote into the outbound
 /// body, if any. The 400 rollback is armed on this value so it removes
 /// exactly the field the proxy injected — and nothing else. In
@@ -175,16 +195,17 @@ impl AnthropicProvider {
     /// `true`, the gate permits injection regardless of `api_base`;
     /// when `false`, the gate suppresses injection.
     #[cfg(test)]
-    fn new_for_test(
-        name: String,
-        api_key: SecretString,
-        api_base: String,
-        model_rewrite: HashMap<String, String>,
-        routing: Option<ProviderRouting>,
-        force_openrouter: bool,
-        thinking_when_absent: ThinkingWhenAbsent,
-        http: reqwest::Client,
-    ) -> Result<Self> {
+    fn new_for_test(init: AnthropicProviderTestInit) -> Result<Self> {
+        let AnthropicProviderTestInit {
+            name,
+            api_key,
+            api_base,
+            model_rewrite,
+            routing,
+            force_openrouter,
+            thinking_when_absent,
+            http,
+        } = init;
         let api_base = api_base.trim_end_matches('/').to_string();
         Ok(Self {
             name,
@@ -270,12 +291,15 @@ impl AnthropicProvider {
         &self,
         injected: InjectedParam,
         body: &mut Value,
-        client_model: &str,
-        attempt: u32,
-        max_attempts: u32,
-        status_code: u16,
-        rejection_text: &str,
+        attempt: RollbackAttempt<'_>,
     ) -> bool {
+        let RollbackAttempt {
+            client_model,
+            attempt,
+            max_attempts,
+            status_code,
+            rejection_text,
+        } = attempt;
         if attempt >= max_attempts || status_code != 400 {
             return false;
         }
@@ -694,11 +718,13 @@ impl Provider for AnthropicProvider {
             if self.try_rollback_injected_param(
                 injected,
                 &mut body,
-                &req.model,
-                attempt,
-                max_attempts,
-                status_code,
-                &text,
+                RollbackAttempt {
+                    client_model: &req.model,
+                    attempt,
+                    max_attempts,
+                    status_code,
+                    rejection_text: &text,
+                },
             ) {
                 continue;
             }
@@ -857,11 +883,13 @@ impl Provider for AnthropicProvider {
             if self.try_rollback_injected_param(
                 injected,
                 &mut body,
-                &req.model,
-                attempt,
-                max_attempts,
-                status.as_u16(),
-                &text,
+                RollbackAttempt {
+                    client_model: &req.model,
+                    attempt,
+                    max_attempts,
+                    status_code: status.as_u16(),
+                    rejection_text: &text,
+                },
             ) {
                 continue;
             }
@@ -2748,16 +2776,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Inceptron"], &[]),
-            true, // force_openrouter
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Inceptron"], &[]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -2790,16 +2818,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "deepseek".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Inceptron"], &[]),
-            false, // force_openrouter
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "deepseek".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Inceptron"], &[]),
+            force_openrouter: false,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -2830,16 +2858,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            None,
-            true, // force_openrouter — but empty list still means no injection
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -2889,16 +2917,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/v1", server.uri()),
-            HashMap::new(),
-            routing(&["Inceptron", "Azure"], &[]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/v1", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Inceptron", "Azure"], &[]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -2940,16 +2968,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            server.uri(),
-            HashMap::new(),
-            routing(&["Inceptron"], &[]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: server.uri(),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Inceptron"], &[]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -3023,16 +3051,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            true, // force_openrouter
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3070,16 +3098,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra", "Together"]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra", "Together"]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3160,16 +3188,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            Some(full_routing()),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: Some(full_routing()),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3226,16 +3254,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra"]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra"]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         // `provider` is not a typed field, so it lands in `extra`.
@@ -3285,16 +3313,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            true,
-            ThinkingWhenAbsent::Disabled,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Disabled,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         // The request carries no `thinking` key, so the provider injects
@@ -3348,19 +3376,19 @@ mod tests {
             "CoreWeave".to_string(),
             "Phala".to_string(),
         ];
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            Some(ProviderRouting {
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: Some(ProviderRouting {
                 only: Some(allow.clone()),
                 ..Default::default()
             }),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3411,16 +3439,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&["Inceptron"], &[]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Inceptron"], &[]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3458,16 +3486,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            None,
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3499,16 +3527,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "deepseek".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false, // force_openrouter
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "deepseek".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            force_openrouter: false,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3556,16 +3584,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            format!("{}/v1", server.uri()),
-            HashMap::new(),
-            routing(&[], &["DeepInfra", "Together"]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/v1", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra", "Together"]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3607,16 +3635,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "openrouter_ds".to_string(),
-            secret_string("k"),
-            server.uri(),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "openrouter_ds".to_string(),
+            api_key: secret_string("k"),
+            api_base: server.uri(),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -3679,16 +3707,16 @@ mod tests {
         server: &MockServer,
         setting: ThinkingWhenAbsent,
     ) -> AnthropicProvider {
-        AnthropicProvider::new_for_test(
-            "qwen".to_string(),
-            secret_string("k"),
-            format!("{}/", server.uri()),
-            HashMap::new(),
-            None,
-            false,
-            setting,
-            reqwest::Client::new(),
-        )
+        AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "qwen".to_string(),
+            api_key: secret_string("k"),
+            api_base: format!("{}/", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            force_openrouter: false,
+            thinking_when_absent: setting,
+            http: reqwest::Client::new(),
+        })
         .unwrap()
     }
 
@@ -4316,16 +4344,16 @@ mod tests {
     }
 
     fn rollback_provider() -> AnthropicProvider {
-        AnthropicProvider::new_for_test(
-            "qwen".to_string(),
-            secret_string("k"),
-            "http://127.0.0.1:1".to_string(),
-            HashMap::new(),
-            None,
-            false,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "qwen".to_string(),
+            api_key: secret_string("k"),
+            api_base: "http://127.0.0.1:1".to_string(),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            force_openrouter: false,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap()
     }
 
@@ -4337,11 +4365,13 @@ mod tests {
         assert!(!p.try_rollback_injected_param(
             InjectedParam::None,
             &mut body,
-            "m",
-            0,
-            1,
-            400,
-            r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+            },
         ));
         assert_eq!(body, original);
     }
@@ -4358,11 +4388,13 @@ mod tests {
         assert!(p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut body,
-            "m",
-            0,
-            1,
-            400,
-            r#"{"error":{"message":"thinking.type is not supported"}}"#,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: r#"{"error":{"message":"thinking.type is not supported"}}"#,
+            },
         ));
         assert!(body.get("thinking").is_none());
         assert_eq!(body["output_config"], json!({"effort": "high"}));
@@ -4373,11 +4405,13 @@ mod tests {
         assert!(!p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut untouched,
-            "m",
-            0,
-            1,
-            400,
-            r#"{"error":{"message":"output_config is not supported"}}"#,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: r#"{"error":{"message":"output_config is not supported"}}"#,
+            },
         ));
         assert_eq!(untouched["thinking"], json!({"type": "disabled"}));
     }
@@ -4393,11 +4427,13 @@ mod tests {
         assert!(p.try_rollback_injected_param(
             InjectedParam::EffortLow,
             &mut body,
-            "m",
-            0,
-            1,
-            400,
-            r#"{"error":{"message":"Unknown parameter: output_config"}}"#,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: r#"{"error":{"message":"Unknown parameter: output_config"}}"#,
+            },
         ));
         assert!(body.get("output_config").is_none());
         assert_eq!(
@@ -4410,11 +4446,13 @@ mod tests {
         assert!(!p.try_rollback_injected_param(
             InjectedParam::EffortLow,
             &mut untouched,
-            "m",
-            0,
-            1,
-            400,
-            r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: r#"{"error":{"message":"thinking: extra inputs are not permitted"}}"#,
+            },
         ));
         assert_eq!(untouched["output_config"], json!({"effort": "low"}));
     }
@@ -4427,38 +4465,46 @@ mod tests {
         assert!(!p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut body,
-            "m",
-            1,
-            1,
-            400,
-            text,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 1,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: text,
+            },
         ));
         assert!(!p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut body,
-            "m",
-            2,
-            1,
-            400,
-            text,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 2,
+                max_attempts: 1,
+                status_code: 400,
+                rejection_text: text,
+            },
         ));
         assert!(!p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut body,
-            "m",
-            0,
-            1,
-            429,
-            text,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 429,
+                rejection_text: text,
+            },
         ));
         assert!(!p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut body,
-            "m",
-            0,
-            1,
-            500,
-            text,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 0,
+                max_attempts: 1,
+                status_code: 500,
+                rejection_text: text,
+            },
         ));
         assert_eq!(body["thinking"], json!({"type": "disabled"}));
 
@@ -4467,11 +4513,13 @@ mod tests {
         assert!(p.try_rollback_injected_param(
             InjectedParam::ThinkingDisabled,
             &mut non_object,
-            "m",
-            1,
-            2,
-            400,
-            text,
+            RollbackAttempt {
+                client_model: "m",
+                attempt: 1,
+                max_attempts: 2,
+                status_code: 400,
+                rejection_text: text,
+            },
         ));
         assert_eq!(non_object, original);
     }
@@ -4569,16 +4617,16 @@ mod tests {
     }
 
     fn openrouter_provider(server: &MockServer, routing: ProviderRouting) -> AnthropicProvider {
-        AnthropicProvider::new_for_test(
-            "or_ds".to_string(),
-            secret_string("test-key"),
-            format!("{}/v1", server.uri()),
-            HashMap::new(),
-            Some(routing),
-            true,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "or_ds".to_string(),
+            api_key: secret_string("test-key"),
+            api_base: format!("{}/v1", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: Some(routing),
+            force_openrouter: true,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap()
     }
 
@@ -4966,16 +5014,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = AnthropicProvider::new_for_test(
-            "plain".to_string(),
-            secret_string("test-key"),
-            format!("{}/v1", server.uri()),
-            HashMap::new(),
-            Some(only_routing()),
-            false,
-            ThinkingWhenAbsent::Omit,
-            reqwest::Client::new(),
-        )
+        let provider = AnthropicProvider::new_for_test(AnthropicProviderTestInit {
+            name: "plain".to_string(),
+            api_key: secret_string("test-key"),
+            api_base: format!("{}/v1", server.uri()),
+            model_rewrite: HashMap::new(),
+            routing: Some(only_routing()),
+            force_openrouter: false,
+            thinking_when_absent: ThinkingWhenAbsent::Omit,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let err = match provider.complete(&request(false), &HashMap::new()).await {
             Ok(_) => panic!("expected a 400"),

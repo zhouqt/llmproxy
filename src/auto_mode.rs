@@ -504,9 +504,8 @@ where
 }
 
 /// Keep the trailing lines that fit `max_bytes` as owned strings.
-/// Thin adapter over [`tail_line_views`] for callers and tests that
-/// need owned lines.
-pub(crate) fn tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
+#[cfg(test)]
+fn tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
     tail_line_views(lines.iter().map(String::as_str), max_bytes)
         .into_iter()
         .map(Cow::into_owned)

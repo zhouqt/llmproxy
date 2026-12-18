@@ -64,6 +64,18 @@ pub struct OpenAiCompatProvider {
     identity: OutboundIdentity,
 }
 
+#[cfg(test)]
+struct OpenAiCompatProviderTestInit {
+    name: String,
+    api_base: String,
+    api_key: SecretString,
+    model_rewrite: HashMap<String, String>,
+    routing: Option<ProviderRouting>,
+    reasoning_echo: bool,
+    force_openrouter: bool,
+    http: reqwest::Client,
+}
+
 impl OpenAiCompatProvider {
     pub fn new(
         name: String,
@@ -194,16 +206,17 @@ impl OpenAiCompatProvider {
     /// `true`, the gate permits injection regardless of `api_base`;
     /// when `false`, the gate suppresses injection.
     #[cfg(test)]
-    fn new_for_test(
-        name: String,
-        api_base: String,
-        api_key: SecretString,
-        model_rewrite: HashMap<String, String>,
-        routing: Option<ProviderRouting>,
-        reasoning_echo: bool,
-        force_openrouter: bool,
-        http: reqwest::Client,
-    ) -> Result<Self> {
+    fn new_for_test(init: OpenAiCompatProviderTestInit) -> Result<Self> {
+        let OpenAiCompatProviderTestInit {
+            name,
+            api_base,
+            api_key,
+            model_rewrite,
+            routing,
+            reasoning_echo,
+            force_openrouter,
+            http,
+        } = init;
         let api_base = api_base.trim_end_matches('/').to_string();
         Ok(Self {
             name,
@@ -3554,16 +3567,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3587,16 +3600,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "deepseek-proxy".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            false, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "deepseek-proxy".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3629,16 +3642,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "deepseek-proxy".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]), // non-empty list
-            false,
-            false, // force_openrouter=false → gate suppresses injection
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "deepseek-proxy".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3661,16 +3674,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            true, // force_openrouter (even so, empty list means no injection)
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3708,16 +3721,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3783,16 +3796,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         // Build a request that exercises the response_format downgrade
@@ -3850,16 +3863,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure", "Together"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure", "Together"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -3931,16 +3944,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3971,16 +3984,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra", "Together"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra", "Together"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4030,19 +4043,19 @@ mod tests {
             "CoreWeave".to_string(),
             "Phala".to_string(),
         ];
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            Some(ProviderRouting {
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: Some(ProviderRouting {
                 only: Some(allow.clone()),
                 ..Default::default()
             }),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4085,16 +4098,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4124,16 +4137,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4157,16 +4170,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            false, // force_openrouter = false → gate suppresses injection
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4202,16 +4215,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra", "Together"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra", "Together"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4264,16 +4277,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let req: MessagesRequest = serde_json::from_value(json!({
@@ -4324,16 +4337,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -4355,16 +4368,16 @@ mod tests {
     #[test]
     fn inject_provider_routing_merges_allow_and_ignore_into_one_object() {
         // Both lists set → one object with both keys.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
@@ -4374,32 +4387,32 @@ mod tests {
         );
 
         // Allow only → no `ignore` key.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
         assert_eq!(req.extra["provider"], json!({"only": ["DeepInfra"]}));
 
         // Both empty → no `provider` key at all.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            None,
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
@@ -4409,16 +4422,16 @@ mod tests {
         );
 
         // `extra: Value::Null` → defensive no-op, no panic.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = Value::Null;
@@ -4432,16 +4445,16 @@ mod tests {
     /// pre-existing object untouched.
     #[test]
     fn inject_provider_routing_replaces_an_existing_provider_object() {
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = json!({"provider": {"only": ["ClientChoice"], "sort": "latency"}});
@@ -4453,16 +4466,16 @@ mod tests {
         );
 
         // Gate OFF → the pre-existing object is left alone.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            false,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = json!({"provider": {"only": ["ClientChoice"]}});
@@ -5086,16 +5099,16 @@ data: [DONE]\n\n";
             ignore: Some(vec!["Azure".to_string()]),
             ..Default::default()
         };
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            Some(routing),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: Some(routing),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let mut raw = chat_body("m");

@@ -530,8 +530,8 @@ impl UsageStats {
             // monotonic across racing writers — if multiple streams
             // evict concurrently we don't double-advance.
             let threshold = self.evict_warn_at.load(Ordering::Relaxed);
-            if new_total >= threshold {
-                if self
+            if new_total >= threshold
+                && self
                     .evict_warn_at
                     .compare_exchange(
                         threshold,
@@ -540,13 +540,12 @@ impl UsageStats {
                         Ordering::Relaxed,
                     )
                     .is_ok()
-                {
-                    tracing::warn!(
-                        evicted_total = new_total,
-                        capacity = self.capacity,
-                        "usage stats buffer saturated; oldest entry evicted (rate-limited warn every capacity/10 evictions)"
-                    );
-                }
+            {
+                tracing::warn!(
+                    evicted_total = new_total,
+                    capacity = self.capacity,
+                    "usage stats buffer saturated; oldest entry evicted (rate-limited warn every capacity/10 evictions)"
+                );
             }
         }
         guard.push_back(rec);

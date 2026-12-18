@@ -133,11 +133,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                &req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: &req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -211,11 +213,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    req.stream,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: req.stream,
+                        is_all_providers_failed,
+                    },
                     format!("router.stream failed: {e}"),
                 );
                 return Err(e);
@@ -262,11 +266,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                &extract_provider_label(&e),
-                &req.model,
-                &failed,
-                req.stream,
-                is_all_providers_failed,
+                ErroredRequest {
+                    provider: &extract_provider_label(&e),
+                    model: &req.model,
+                    failed_providers: &failed,
+                    is_stream: req.stream,
+                    is_all_providers_failed,
+                },
                 format!("router.complete failed: {e}"),
             );
             return Err(e);
@@ -295,11 +301,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
                 record_errored(
                     &state.usage,
                     &start,
-                    &provider_label,
-                    &req.model,
-                    &failed_providers,
-                    req.stream,
-                    false,
+                    ErroredRequest {
+                        provider: &provider_label,
+                        model: &req.model,
+                        failed_providers: &failed_providers,
+                        is_stream: req.stream,
+                        is_all_providers_failed: false,
+                    },
                     format!("MessagesResponse parse failed: {e}"),
                 );
                 return Err(ProxyError::Internal(format!(
@@ -311,11 +319,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -417,11 +427,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                &req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: &req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -457,11 +469,13 @@ async fn responses_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    true,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: true,
+                        is_all_providers_failed,
+                    },
                     format!("router.responses_stream failed: {e}"),
                 );
                 return Err(e);
@@ -499,11 +513,13 @@ async fn responses_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.responses_complete failed: {e}"),
                 );
                 return Err(e);
@@ -518,11 +534,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -548,11 +566,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 format!("ResponsesResponse parse failed: {e}"),
             );
             return Err(ProxyError::Internal(format!(
@@ -622,11 +642,13 @@ async fn chat_completions_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -662,11 +684,13 @@ async fn chat_completions_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    true,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: true,
+                        is_all_providers_failed,
+                    },
                     format!("router.chat_stream failed: {e}"),
                 );
                 return Err(e);
@@ -703,11 +727,13 @@ async fn chat_completions_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.chat_complete failed: {e}"),
                 );
                 return Err(e);
@@ -722,11 +748,13 @@ async fn chat_completions_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -802,11 +830,13 @@ async fn systemone_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                req.model,
-                &[],
-                false,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: req.model,
+                    failed_providers: &[],
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -837,11 +867,13 @@ async fn systemone_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.systemone_complete failed: {e}"),
                 );
                 return Err(e);
@@ -1194,16 +1226,27 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
 /// WARN before calling this helper. When that flag is `true`, this
 /// helper only writes the `UsageRecord` (still required for the
 /// `/admin/usage` rollups) and skips the redundant WARN emission.
+struct ErroredRequest<'a> {
+    provider: &'a str,
+    model: &'a str,
+    failed_providers: &'a [String],
+    is_stream: bool,
+    is_all_providers_failed: bool,
+}
+
 fn record_errored(
     stats: &UsageStats,
     start: &StartedAt,
-    provider: &str,
-    model: &str,
-    failed_providers: &[String],
-    is_stream: bool,
-    is_all_providers_failed: bool,
+    request: ErroredRequest<'_>,
     reason: String,
 ) {
+    let ErroredRequest {
+        provider,
+        model,
+        failed_providers,
+        is_stream,
+        is_all_providers_failed,
+    } = request;
     stats.record(UsageRecord {
         started_at: start.started_at(),
         ended_at: Timestamp::now(),
@@ -1503,11 +1546,13 @@ fn stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "stream_response: provider returned non-Stream output".to_string(),
         );
         return ProxyError::Internal("expected stream output".into()).into_response();
@@ -2498,11 +2543,13 @@ fn responses_stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "responses_stream_response: provider returned non-Stream output".to_string(),
         );
         return Err(ProxyError::Internal("expected stream output".into()));
@@ -2711,11 +2758,13 @@ fn chat_stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "chat_stream_response: provider returned non-Stream output".to_string(),
         );
         return Err(ProxyError::Internal("expected stream output".into()));
