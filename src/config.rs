@@ -404,18 +404,18 @@ pub struct AutoModeReviewConfig {
     /// `batched` (default) sends every proposed call in a single
     /// classifier request and reads one JSON verdict per request-local
     /// id back; `per_action` keeps the client's two-stage protocol (one
-    /// run per call, stage 1 pre-filter then stage 2). Both modes are
-    /// fail-safe identically: any failure is `unavailable`, never a
-    /// synthesized allow.
+    /// run per call, stage 1 pre-filter then stage 2, up to four calls in
+    /// flight concurrently). Both modes are fail-safe identically: any
+    /// failure is `unavailable`, never a synthesized allow.
     #[serde(default)]
     pub mode: AutoModeReviewMode,
     /// Budget for the whole review of one response, in milliseconds.
     ///
     /// The whole review runs against this one deadline. In `batched`
-    /// mode that is a single classifier call; in `per_action` mode the
-    /// calls run sequentially (each call's stage 1 must finish before
-    /// its stage 2 starts) and calls left when the budget is spent are
-    /// abandoned. A spent
+    /// mode that is a single classifier call; in `per_action` mode up to
+    /// four actions run concurrently, with each action's stage 1
+    /// finishing before its own stage 2 starts. Actions unfinished or
+    /// unstarted when the budget is spent become `unavailable`. A spent
     /// budget is a **fail-safe**: the verdicts come back `unavailable`,
     /// and the client falls back to its own local classifier. The value
     /// must be positive and at most 600000 (10 minutes).
@@ -425,9 +425,10 @@ pub struct AutoModeReviewConfig {
     ///
     /// In `batched` mode the count bounds the proposed-call list of the
     /// single classifier request; in `per_action` mode every reviewed
-    /// call costs one classifier round trip. Calls beyond the limit are
-    /// answered `unavailable` (the client
-    /// falls back to its local classifier), never silently approved.
+    /// call gets its own two-stage classifier run (up to four in flight
+    /// concurrently). Calls beyond the limit are answered `unavailable`
+    /// (the client falls back to its local classifier), never silently
+    /// approved.
     #[serde(default = "default_auto_mode_max_verdicts")]
     pub max_verdicts: usize,
     /// Upper bound on the transcript handed to the classifier, in bytes.

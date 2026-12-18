@@ -62,9 +62,12 @@ The classifier uses the two-stage templates captured from the client (`classifie
   only one round trip.
 - `mode: per_action`: keeps the client's original protocol — each `tool_use` block runs the
   two-stage classifier **separately**; the template reviews only the last transcript entry, with
-  earlier pending calls carried as context lines; all pending calls run sequentially, sharing one
-  total review budget (`timeout_ms`), and any remaining actions after it is exhausted are
-  directly `unavailable`.
+  earlier pending calls carried as context lines; up to 4 eligible actions of the same request
+  run concurrently (`PER_ACTION_CLASSIFIER_CONCURRENCY`), sharing one absolute total review
+  budget (`timeout_ms`), and actions not yet finished or not yet started when it is exhausted
+  become directly `unavailable`. Stage 2 is entered only after an action's stage 1 completes,
+  based on its result; verdicts are written into output slots in original action order, so
+  completion order does not affect verdict output order.
 
 The transcript the classifier sees is the recent tail of the session, truncated from oldest to
 newest per `transcript_max_bytes`; when the last line alone exceeds the budget it is truncated on
@@ -93,7 +96,7 @@ Top-level block (off by default):
 ```yaml
 auto_mode_review:
   enabled: true
-  # mode: batched               # batched (default: one call judges all) | per_action (two-stage, one by one)
+  # mode: batched               # batched (default: one call judges all) | per_action (two-stage per action, up to 4 concurrent)
   # timeout_ms: 8000            # total budget for the whole review (all pending calls), 1..=600000
   # max_verdicts: 16            # max tool_use blocks reviewed per request
   # transcript_max_bytes: 32768 # transcript tail byte cap
@@ -155,7 +158,13 @@ Key points:
   no client-visible error path — every failure converges to `unavailable`.
 - Each classifier call records one `/admin/usage` line (Outcome::Success) and emits one INFO log
   `auto mode classifier call completed` (provider, model, elapsed); when the whole chain is
-  abandoned one WARN is emitted.
+  abandoned one WARN is emitted. With concurrent reviews these records interleave in call
+  completion order.
+- Concurrent `per_action` calls reuse the existing concurrency-safety machinery: the provider's
+  `rate_limit` RPM/TPM/concurrency slots are still shared by all calls, and each call settles or
+  releases its ticket independently; multiple failures writing the same provider cooldown at
+  once are recorded with the existing last-writer-wins semantics, with no new shared mutable
+  state introduced.
 
 ## Known limitations and follow-ups
 

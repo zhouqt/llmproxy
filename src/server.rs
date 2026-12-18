@@ -229,14 +229,16 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         // mirrors the wire timeline (header → first byte → last byte
         // → done).
         return Ok(stream_response(
-            provider.name(),
-            req.model.as_str(),
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model.as_str(),
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
             review,
         ));
     }
@@ -466,14 +468,16 @@ async fn responses_inner(
             }
         };
         return responses_stream_response(
-            provider.name(),
-            req.model.as_str(),
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model.as_str(),
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
         );
     }
 
@@ -669,14 +673,16 @@ async fn chat_completions_inner(
             }
         };
         return chat_stream_response(
-            provider.name(),
-            req.model,
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model,
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
         );
     }
 
@@ -1424,18 +1430,30 @@ fn log_streaming_aborted(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_response(
-    provider_name: &str,
-    model: &str,
-    output: ProviderOutput,
+struct StreamResponseContext<'a> {
+    provider_name: &'a str,
+    model: &'a str,
     attempts: Vec<crate::router::RouteStep>,
     start: StartedAt,
     stats: UsageStats,
     expose_upstream_details: bool,
     ticket: Option<RateTicket>,
+}
+
+fn stream_response(
+    context: StreamResponseContext<'_>,
+    output: ProviderOutput,
     review: Option<crate::auto_mode::ReviewPlan>,
 ) -> Response {
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
     // Even when the router returns Ok with a non-Stream output
     // (a provider that ignores `stream` mode and hands back JSON),
     // the 500 guard MUST record a row — otherwise the request vanishes
@@ -1534,7 +1552,7 @@ fn stream_response(
         None => (inner, ticket),
     };
 
-    let body = Body::from_stream(MappedStream::new(
+    let body = Body::from_stream(MappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -1542,8 +1560,8 @@ fn stream_response(
         stats,
         failed_providers, // moved into the stream wrapper
         expose_upstream_details,
-        mapped_ticket, // settles the TPM estimate at the terminal frame
-    ));
+        ticket: mapped_ticket, // settles the TPM estimate at the terminal frame
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -1722,6 +1740,17 @@ impl<S: StreamUsageScan> StreamRecorder<S> {
 /// when the upstream is an Anthropic-shaped SSE source. Scanner state
 /// lives here (not in the upstream provider) so adding a new provider
 /// never has to thread a usage channel through the converter layer.
+pub(crate) struct MappedStreamInit<'a> {
+    provider_name: &'a str,
+    model: &'a str,
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+    start: StartedAt,
+    stats: UsageStats,
+    failed_providers: Vec<String>,
+    expose_upstream_details: bool,
+    ticket: Option<RateTicket>,
+}
+
 pub struct MappedStream {
     inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
     done: bool,
@@ -1733,22 +1762,23 @@ pub struct MappedStream {
 }
 
 impl MappedStream {
-    pub(crate) fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
+    pub(crate) fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
+            inner,
+            start,
+            stats,
+            failed_providers,
+            expose_upstream_details,
+            ticket,
+        } = init;
         Self {
             inner,
             done: false,
             expose_upstream_details,
             recorder: StreamRecorder::new(
-                provider,
+                provider_name,
                 model,
                 start,
                 stats,
@@ -2436,15 +2466,18 @@ impl Stream for AutoModeReviewStream {
 /// serving provider), same contract-violation guard when a provider
 /// returns JSON for a `stream: true` request.
 fn responses_stream_response(
-    provider_name: &str,
-    model: &str,
+    context: StreamResponseContext<'_>,
     output: ResponsesOutput,
-    attempts: Vec<crate::router::RouteStep>,
-    start: StartedAt,
-    stats: UsageStats,
-    expose_upstream_details: bool,
-    ticket: Option<RateTicket>,
 ) -> Result<Response> {
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
     let failed_providers = filter_failed_providers_for(&attempts, provider_name);
     let ResponsesOutput::Stream(stream) = output else {
         if let Some(t) = ticket {
@@ -2487,7 +2520,7 @@ fn responses_stream_response(
         FailedProvidersView::HistoryExcludingServing(&failed_providers),
     );
 
-    let body = Body::from_stream(ResponsesMappedStream::new(
+    let body = Body::from_stream(ResponsesMappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -2496,7 +2529,7 @@ fn responses_stream_response(
         failed_providers,
         expose_upstream_details,
         ticket,
-    ));
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -2523,23 +2556,23 @@ struct ResponsesMappedStream {
 }
 
 impl ResponsesMappedStream {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
+    fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
+            inner,
+            start,
+            stats,
+            failed_providers,
+            expose_upstream_details,
+            ticket,
+        } = init;
         Self {
             inner,
             done: false,
             expose_upstream_details,
             recorder: StreamRecorder::new(
-                provider,
+                provider_name,
                 model,
                 start,
                 stats,
@@ -2646,15 +2679,18 @@ fn format_responses_stream_error(
 /// JSON for a `stream: true` request. Its `x-llmproxy-failed-providers`
 /// header lists upstream failures only, minus the serving provider.
 fn chat_stream_response(
-    provider_name: &str,
-    model: &str,
+    context: StreamResponseContext<'_>,
     output: ChatOutput,
-    attempts: Vec<crate::router::RouteStep>,
-    start: StartedAt,
-    stats: UsageStats,
-    expose_upstream_details: bool,
-    ticket: Option<RateTicket>,
 ) -> Result<Response> {
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
     let failed_providers = filter_failed_providers_for(&attempts, provider_name);
     let ChatOutput::Stream(stream) = output else {
         if let Some(t) = ticket {
@@ -2700,7 +2736,7 @@ fn chat_stream_response(
         },
     );
 
-    let body = Body::from_stream(ChatMappedStream::new(
+    let body = Body::from_stream(ChatMappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -2709,7 +2745,7 @@ fn chat_stream_response(
         failed_providers,
         expose_upstream_details,
         ticket,
-    ));
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -2744,24 +2780,24 @@ struct ChatMappedStream {
 }
 
 impl ChatMappedStream {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
+    fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
+            inner,
+            start,
+            stats,
+            failed_providers,
+            expose_upstream_details,
+            ticket,
+        } = init;
         Self {
             inner,
             done: false,
             terminal: false,
             expose_upstream_details,
             recorder: StreamRecorder::new(
-                provider,
+                provider_name,
                 model,
                 start,
                 stats,
@@ -3592,16 +3628,16 @@ mod tests {
     }
 
     fn fresh_mapped() -> MappedStream {
-        MappedStream::new(
-            "test",
-            "test",
-            make_stream(vec![]),
-            StartedAt::now(),
-            UsageStats::new(8),
-            Vec::new(),
-            true,
-            None,
-        )
+        MappedStream::new(MappedStreamInit {
+            provider_name: "test",
+            model: "test",
+            inner: make_stream(vec![]),
+            start: StartedAt::now(),
+            stats: UsageStats::new(8),
+            failed_providers: Vec::new(),
+            expose_upstream_details: true,
+            ticket: None,
+        })
     }
 
     #[test]
@@ -4127,17 +4163,19 @@ mod tests {
         let ticket = lim.acquire(600).await.expect("600 admits under tpm 1000");
 
         let resp = stream_response(
-            "test",
-            "test",
+            StreamResponseContext {
+                provider_name: "test",
+                model: "test",
+                attempts: Vec::new(),
+                start: StartedAt::now(),
+                stats: UsageStats::new(8),
+                expose_upstream_details: true,
+                ticket: Some(ticket),
+            },
             ProviderOutput::Json(json!({
                 "content": [{"type": "text", "text": "x"}],
                 "usage": {"input_tokens": 30, "output_tokens": 40},
             })),
-            Vec::new(),
-            StartedAt::now(),
-            UsageStats::new(8),
-            true,
-            Some(ticket),
             None,
         );
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);

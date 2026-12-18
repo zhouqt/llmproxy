@@ -47,7 +47,12 @@ The proxy classifies the pending `tool_use` blocks on a provider's
   `<thinking>` is `Unparsable`); stage 2 runs only on `yes` with
   `max_tokens: 10240`, no stop sequence; each block gets its own run with
   earlier pending calls riding along as context lines (the template judges only
-  the last transcript entry).
+  the last transcript entry). Up to `PER_ACTION_CLASSIFIER_CONCURRENCY` (4)
+  eligible actions run concurrently; each action finishes stage 1 before
+  deciding whether to run stage 2, and all share one absolute `timeout_ms`
+  deadline. Verdicts fill indexed slots, so output order stays the original
+  action order regardless of completion order, while usage rows and INFO logs
+  can interleave in completion order.
 
 Real-log replay (155 actions, 56 responses) measured batched recognition on par
 with per-action at one round trip per response.
@@ -101,12 +106,15 @@ retry accounting and cooldown as a client request; the model is patched verbatim
 from `auto_mode_model` (**not** through `model_rewrite`), so it must be an
 upstream id (`/admin/models`); the provider's own outbound fixes apply unchanged
 (thinking injection, identity headers, OpenRouter provider block); the whole
-review runs against a single `timeout_ms` deadline set when the review starts (in
-`per_action` mode the actions run sequentially against it and leftover actions
-are `unavailable`; in `batched` mode the one call either lands before the
-deadline or every eligible action is `unavailable`); and a cooldown the
-classifier earns benches the provider for the parent request too (cooldown is
-keyed by provider name).
+review runs against a single absolute `timeout_ms` deadline set when the review
+starts (in `per_action` mode up to four actions are in flight concurrently
+against it, and actions unfinished or unstarted when it expires are
+`unavailable`; in `batched` mode the one call either lands before the deadline
+or every eligible action is `unavailable`). Concurrent per-action calls share
+the existing provider rate-limit and cooldown state: every ticket settles or
+releases independently, and cooldown writes remain last-writer-wins with no new
+shared mutable state in the review. A cooldown the classifier earns benches the
+provider for the parent request too (cooldown is keyed by provider name).
 
 The classifier request is our own template, so an upstream `Advance`/`Abort`
 outcome just ends the attempt — there is no client-facing error path and never a
