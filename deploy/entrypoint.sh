@@ -41,7 +41,7 @@
 # test knob, and it is also a switch for turning the tmpfs check off.
 # See docs/tpm-sealed-secrets-deploy.md.
 #
-# See plans/feat-vault-secret-backend.md (A-Phase 3) for the design.
+# See docs/tpm-sealed-secrets-deploy.md for the design.
 
 set -eu
 
@@ -74,7 +74,7 @@ SCRATCH=${LLMPROXY_SCRATCH:-$(dirname "$KEYS")/seal.ctx}
 #
 # WARNING: production must **not** set this variable. It exists only so the
 # tmpfs check can be exercised on a host (see
-# docs/tpm-sealed-secrets-deploy.md). It is also a switch that turns the T12
+# docs/tpm-sealed-secrets-deploy.md). It is also a switch that turns the tmpfs
 # check off: point it at a file with no tmpfs for the target directory and
 # the entrypoint treats the target as a non-tmpfs (more conservative on the
 # plaintext path); point it at a forged mount table instead and plaintext can

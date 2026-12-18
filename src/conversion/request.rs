@@ -53,7 +53,7 @@ pub fn anthropic_to_openai_request(
     let stream_options = if req.stream {
         Some(crate::openai::StreamOptions {
             include_usage: true,
-            // PR-9: no Anthropic source for include_obfuscation — kept
+            // No Anthropic source for include_obfuscation — kept
             // None so the wire stays absent (upstream default false).
             include_obfuscation: None,
         })
@@ -183,12 +183,12 @@ pub fn anthropic_to_openai_request(
         reasoning_effort,
         prompt_cache_key: hints.prompt_cache_key,
         prompt_cache_retention,
-        // PR-7: Anthropic `service_tier` → OpenAI `service_tier`.
+        // Anthropic `service_tier` → OpenAI `service_tier`.
         // Anthropic enum: `auto` / `standard_only`. OpenAI enum:
         // `auto` / `default` / `flex` / `scale` / `priority` / `fast`.
         // Map:
         //   Anthropic `auto` → OpenAI `auto` (same-value passthrough;
-        //     `auto` is a spec-legal OpenAI value, v0.7 correction).
+        //     `auto` is a spec-legal OpenAI value).
         //   Anthropic `standard_only` → drop — OpenAI has no equivalent
         //     (standard_only is a routing preference; scale/flex/priority
         //     are pricing tiers). Sending it would 400.
@@ -197,7 +197,7 @@ pub fn anthropic_to_openai_request(
             // "standard_only" → None (drop the field; documented gap).
             _ => None,
         }),
-        // PR-8: Anthropic `tool_choice.disable_parallel_tool_use=true`
+        // Anthropic `tool_choice.disable_parallel_tool_use=true`
         // → OpenAI `parallel_tool_calls=false`. Anthropic's
         // ToolChoice::Tool carries the field; absent/false → None
         // (OpenAI's wire default is true, so leaving the field absent
@@ -210,7 +210,7 @@ pub fn anthropic_to_openai_request(
             }) if *disable_parallel_tool_use == Some(true) => Some(false),
             _ => None,
         },
-        // PR-8: `safety_identifier` — string passthrough from
+        // `safety_identifier` — string passthrough from
         // `metadata.user_id` (Anthropic's user-identity surface; max
         // length 64 per spec).
         safety_identifier: req
@@ -218,19 +218,20 @@ pub fn anthropic_to_openai_request(
             .as_ref()
             .and_then(|m| m.user_id.as_deref())
             .map(|u| crate::conversion::responses::truncate_user(u)),
-        // PR-8: `verbosity` — string passthrough from
+        // `verbosity` — string passthrough from
         // `output_config.verbosity` (Anthropic spec). Same enum on the
         // Responses path via text.verbosity.
         verbosity: req
             .output_config
             .as_ref()
             .and_then(|oc| oc.verbosity.clone()),
-        // PR-9 P2 fields. Anthropic has no direct equivalent for any of
-        // these — pass through only if the client somehow attached
-        // them. We don't synthesize them; their defaults are None so the
-        // wire stays absent unless a future PR injects from a Claude
-        // Code extension surface (currently no source on the Anthropic
-        // schema side, hence not wired into request translation yet).
+        // Optional OpenAI fields. Anthropic has no direct equivalent for
+        // any of these — pass through only if the client somehow
+        // attached them. We don't synthesize them; their defaults are
+        // None so the wire stays absent unless a future feature injects
+        // from a Claude Code extension surface (currently no source on
+        // the Anthropic schema side, hence not wired into request
+        // translation yet).
         n: None,
         logit_bias: None,
         logprobs: None,
@@ -990,7 +991,7 @@ mod tests {
         assert_eq!(converted.messages.len(), 1);
     }
 
-    /// T13: Chat Completions request for a gpt-5 family model must
+    /// Chat Completions request for a gpt-5 family model must
     /// escalate `in_memory` prompt-cache retention to `24h` (same as
     /// the Responses path). Non-gpt-5 models must keep `in_memory`.
     #[test]
@@ -1043,7 +1044,7 @@ mod tests {
         );
     }
 
-    /// T11: Chat Completions for a gpt-5 family model emits only
+    /// Chat Completions for a gpt-5 family model emits only
     /// `max_completion_tokens` (not `max_tokens`).
     #[test]
     fn chat_completions_emits_only_max_completion_tokens_for_gpt5() {
@@ -1078,7 +1079,7 @@ mod tests {
         );
     }
 
-    /// T12: Chat Completions for a non-gpt-5 model emits only
+    /// Chat Completions for a non-gpt-5 model emits only
     /// `max_tokens` (not `max_completion_tokens`).
     #[test]
     fn chat_completions_emits_only_max_tokens_for_non_gpt5() {
@@ -1246,13 +1247,12 @@ mod tests {
         assert_eq!(out, input);
     }
 
-    // ── PR-7 · service_tier request mapping ─────────────────────────────
+    // ── service_tier request mapping ─────────────────────────────
 
-    /// PR-7: Anthropic `service_tier: "auto"` must pass through to
+    /// Anthropic `service_tier: "auto"` must pass through to
     /// OpenAI `service_tier: "auto"` (same-value passthrough — `auto`
-    /// is a spec-legal OpenAI value per plan v0.7 correction; v0.2
-    /// erroneously listed only default/priority/flex and was missing
-    /// auto/scale/fast).
+    /// is a spec-legal OpenAI value alongside default, priority, flex,
+    /// scale, and fast).
     #[test]
     fn chat_request_service_tier_auto_passes_through() {
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
@@ -1266,7 +1266,7 @@ mod tests {
         assert_eq!(out.service_tier.as_deref(), Some("auto"));
     }
 
-    /// PR-7: Anthropic `service_tier: "standard_only"` has no OpenAI
+    /// Anthropic `service_tier: "standard_only"` has no OpenAI
     /// equivalent (Anthropic routing preference ≠ OpenAI pricing tier)
     /// — must be dropped, not coerced to a default. Coercing would 400
     /// on tier-strict upstreams.
@@ -1287,9 +1287,9 @@ mod tests {
         );
     }
 
-    // ── PR-8 · safety_identifier / verbosity / parallel_tool_calls ──
+    // ── safety_identifier / verbosity / parallel_tool_calls ──
 
-    /// PR-8: Anthropic `tool_choice.disable_parallel_tool_use=true`
+    /// Anthropic `tool_choice.disable_parallel_tool_use=true`
     /// maps to OpenAI `parallel_tool_calls=false`. Absent/false →
     /// None (OpenAI wire default is true; emitting an explicit true
     /// would be noisier).
@@ -1311,7 +1311,7 @@ mod tests {
         );
     }
 
-    /// PR-8: disable_parallel_tool_use=false (or absent) → None on the
+    /// Disable_parallel_tool_use=false (or absent) → None on the
     /// wire (default true at OpenAI is the desired behavior).
     #[test]
     fn chat_request_disable_parallel_tool_use_unset_or_false_leaves_field_absent() {
@@ -1339,7 +1339,7 @@ mod tests {
         }
     }
 
-    /// PR-8: `safety_identifier` is sourced from `metadata.user_id`
+    /// `safety_identifier` is sourced from `metadata.user_id`
     /// (Anthropic's user-identity surface; maxLength 64 enforced by
     /// `truncate_user`).
     #[test]
@@ -1354,7 +1354,7 @@ mod tests {
         assert_eq!(out.safety_identifier.as_deref(), Some("user-42"));
     }
 
-    /// PR-8: `verbosity` is sourced from `output_config.verbosity` and
+    /// `verbosity` is sourced from `output_config.verbosity` and
     /// passes through verbatim.
     #[test]
     fn chat_request_verbosity_passes_through() {
@@ -1368,17 +1368,16 @@ mod tests {
         assert_eq!(out.verbosity.as_deref(), Some("low"));
     }
 
-    // ── PR-9 · P2 fields stay absent on the wire ───────────────────────
+    // ── optional fields stay absent on the wire ──────────────────
 
-    /// PR-9: the nine P2 fields (plan M3c "write" list minus
-    /// include_obfuscation) have no Anthropic source, so the conversion
-    /// layer must leave them None and, critically, absent from the
-    /// serialized body — a bare `null` on the wire would confuse strict
-    /// upstreams. This is the plan M3c "explicitly not write" contract at the
-    /// conversion boundary (plan line 538: assert via to_value, not just
-    /// field access).
+    /// These optional fields have no Anthropic source, so the
+    /// conversion layer must leave them None and, critically, absent
+    /// from the serialized body — a bare `null` on the wire would
+    /// confuse strict upstreams. Asserting on the serialized value,
+    /// not just field access, locks the contract at the conversion
+    /// boundary.
     #[test]
-    fn chat_request_pr9_p2_fields_absent_from_serialized_body() {
+    fn chat_request_optional_fields_absent_from_serialized_body() {
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "gpt-4o", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]

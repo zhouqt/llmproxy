@@ -452,7 +452,7 @@ pub enum ToolChoice {
     Any,
     Tool {
         name: String,
-        /// PR-8: when set, the model is disallowed from calling the
+        /// When set, the model is disallowed from calling the
         /// named tool in parallel. Maps to OpenAI
         /// `parallel_tool_calls: false`; absent/unset → None (OpenAI's
         /// wire default is true, so leaving it absent is correct).
@@ -498,7 +498,7 @@ pub struct OutputConfig {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Value>,
-    /// PR-8: spec `Verbosity` (low/medium/high, default medium).
+    /// Spec `Verbosity` (low/medium/high, default medium).
     /// Forwarded to OpenAI Chat `verbosity` and Responses
     /// `text.verbosity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -45,13 +45,12 @@ pub fn openai_to_anthropic_response(
         }
     }
 
-    // PR-7 (refusal inbound, Chat non-stream): surface `AssistantMessage
-    // .refusal` (OpenAI spec field, modeled in PR-6a) as an Anthropic
-    // Text block. The Anthropic wire has no refusal-specific block;
-    // clients read it as text and the stop_reason (set by the
+    // Surface `AssistantMessage.refusal` (OpenAI spec field) as an
+    // Anthropic Text block. The Anthropic wire has no refusal-specific
+    // block; clients read it as text and the stop_reason (set by the
     // `content_filter` arm above) tells Claude Code to treat it as a
-    // refusal rather than user content. Parity with PR-5 (Responses
-    // refusal inbound).
+    // refusal rather than user content. Same as Responses refusal
+    // inbound.
     if let Some(refusal) = &choice.message.refusal {
         if !refusal.is_empty() {
             content.push(ResponseBlock::Text {
@@ -83,7 +82,7 @@ pub fn openai_to_anthropic_response(
         .usage
         .as_ref()
         .map(|u| {
-            // PR-11: build_usage consolidates the cached_tokens +
+            // Build_usage consolidates the cached_tokens +
             // reasoning_tokens (OpenAI read key) → Anthropic write
             // keys (cache_read_input_tokens / output_tokens_details
             // .thinking_tokens) construction that used to be inline
@@ -108,7 +107,7 @@ pub fn openai_to_anthropic_response(
         })
         .unwrap_or_default();
 
-    // R6: when reasoning models (DeepSeek-R1, claude-sonnet-4-5 with
+    // When reasoning models (DeepSeek-R1, claude-sonnet-4-5 with
     // thinking enabled) burn most or all of `max_tokens` on internal
     // reasoning, the client gets back a response with stop_reason =
     // max_tokens and zero visible text — which looks like an empty
@@ -149,7 +148,7 @@ pub fn openai_to_anthropic_response(
         // (`content_filter` → refusal) turn keeps its reason: the tool
         // call is incomplete, and forcing `tool_use` would execute it
         // with whatever arguments happened to arrive (often `{}`). This
-        // mirrors the Responses translator's T1 priority.
+        // mirrors the Responses translator's stop-reason priority.
         stop_reason: {
             let reported = choice
                 .finish_reason
@@ -180,13 +179,11 @@ pub fn map_stop_reason(reason: &str) -> Result<Option<String>> {
         "stop" => "end_turn",
         "length" => "max_tokens",
         "tool_calls" | "function_call" => "tool_use",
-        // PR-7: content_filter → refusal (was "end_turn"). Anthropic has
-        // `stop_reason:"refusal"` (litellm commit 8b4a74a69c / PR
-        // #23899 confirms `refusal ≡ content_filter`). Anthropic's own
-        // API emits refusal when content filtering fires, so compliant
-        // clients (Claude Code) already handle this stop reason.
-        // Mapping to `end_turn` would silently hide the refusal from
-        // the client (litellm's prior bug).
+        // Content_filter → refusal. Anthropic has
+        // `stop_reason:"refusal"` and its own API emits refusal when
+        // content filtering fires, so compliant clients (Claude Code)
+        // already handle this stop reason. Mapping to `end_turn` would
+        // silently hide the refusal from the client.
         "content_filter" => "refusal",
         other => {
             tracing::debug!("unknown finish_reason: {other}");
@@ -281,7 +278,7 @@ mod tests {
             map_stop_reason("tool_calls").unwrap(),
             Some("tool_use".into())
         );
-        // PR-7: content_filter → refusal (was "end_turn"). See the
+        // Content_filter → refusal (was "end_turn"). See the
         // `map_stop_reason` doc comment and litellm PR #23899.
         assert_eq!(
             map_stop_reason("content_filter").unwrap(),
@@ -301,7 +298,7 @@ mod tests {
 
     #[test]
     fn maps_unknown_finish_reason_to_none() {
-        // PR-7 regression: `content_filter` is a *known* finish reason
+        // `content_filter` is a *known* finish reason
         // (mapped to refusal), not unknown — the unknown arm is reserved
         // for spec values the converter has never seen. Asserting on a
         // truly-unknown value here keeps the unknown→None behavior
@@ -309,9 +306,9 @@ mod tests {
         assert_eq!(map_stop_reason("totally_unknown_reason").unwrap(), None);
     }
 
-    /// PR-7 response side: upstream OpenAI `service_tier` (e.g. `scale`)
-    /// echoes back as Anthropic `Usage.service_tier` — passthrough
-    /// string, no enum validation (plan v0.12 P1-B).
+    /// Upstream OpenAI `service_tier` (e.g. `scale`) echoes back as
+    /// Anthropic `Usage.service_tier` — passthrough string, no enum
+    /// validation.
     #[test]
     fn usage_service_tier_passes_through() {
         let resp: ChatResponse = serde_json::from_value(serde_json::json!({
@@ -498,8 +495,8 @@ mod tests {
         // DeepSeek-R1 / claude-sonnet-4-5 with thinking enabled return
         // completion_tokens_details.reasoning_tokens. The proxy must
         // accept the field (not fail the parse) even when the
-        // reasoning_tokens count is high — we use it only for the
-        // R6 warning path. See fix-R6 in docs/TEST_ISSUES.md.
+        // reasoning_tokens count is high; it is used only to warn when
+        // reasoning dominates the completion.
         let resp: ChatResponse = serde_json::from_value(serde_json::json!({
             "id": "x", "object": "chat.completion", "created": 0, "model": "m",
             "choices": [{
@@ -561,7 +558,7 @@ mod tests {
 
     #[test]
     fn reasoning_dominates_output_does_not_break_conversion() {
-        // R6: when reasoning_tokens equals completion_tokens, the
+        // When reasoning_tokens equals completion_tokens, the
         // model burned every output token on internal thinking and
         // the client sees no visible text. The conversion must
         // succeed (so the Thinking block reaches the client) and the
@@ -602,9 +599,9 @@ mod tests {
         assert_eq!(out.usage.output_tokens, 20);
     }
 
-    // ── PR-6b · output_tokens_details.thinking_tokens (Chat non-stream) ──
+    // ── output_tokens_details.thinking_tokens (Chat non-stream) ──
 
-    /// PR-6b: when the upstream returns `completion_tokens_details.
+    /// When the upstream returns `completion_tokens_details.
     /// reasoning_tokens` (OpenAI read key), the Anthropic write key is
     /// `output_tokens_details.thinking_tokens` (different key on the
     /// other side — never leak `reasoning_tokens` into the Anthropic
@@ -684,11 +681,11 @@ mod tests {
         );
     }
 
-    // ── PR-7 · content_filter → refusal + Chat refusal inbound ─────────
+    // ── content_filter → refusal + Chat refusal inbound ─────────
 
-    /// PR-7: `finish_reason: "content_filter"` from an OpenAI Chat
-    /// completion must map to Anthropic `stop_reason: "refusal"` (was
-    /// `end_turn` before PR-7). The Anthropic API itself emits
+    /// `finish_reason: "content_filter"` from an OpenAI Chat
+    /// completion must map to Anthropic `stop_reason: "refusal"`.
+    /// The Anthropic API itself emits
     /// `refusal` when content filtering fires; Claude Code already
     /// handles it. Mapping to `end_turn` would silently hide the
     /// refusal — litellm PR #23899 documents the same fix.
@@ -716,9 +713,8 @@ mod tests {
         );
     }
 
-    /// PR-7 (refusal inbound, Chat non-stream): `AssistantMessage.refusal`
-    /// (OpenAI spec field, modeled in PR-6a) must surface as an
-    /// Anthropic Text block. Empty refusal is filtered out (parity with
+    /// `AssistantMessage.refusal` (OpenAI spec field) must surface as
+    /// an Anthropic Text block. Empty refusal is filtered out (parity with
     /// `content`).
     #[test]
     fn chat_non_stream_refusal_content_part_maps_to_text_block() {
@@ -748,7 +744,7 @@ mod tests {
         assert_eq!(out.stop_reason.as_deref(), Some("refusal"));
     }
 
-    /// PR-7: empty refusal strings are filtered out (parity with how
+    /// Empty refusal strings are filtered out (parity with how
     /// `content: ""` is filtered) — Anthropic clients don't expect
     /// empty Text blocks.
     #[test]

@@ -5,7 +5,7 @@ Latency benchmark for llmproxy + mock-upstream.
 Measures end-to-end latency (non-streaming) and TTFT / token-interval
 (streaming) for both the proxy path and the direct-to-mock path. The
 subtraction `proxy − direct` is the proxy overhead, modulo mock-constant
-latency (see plans/debug-env-mock-perf.md §1).
+latency.
 
 Usage:
     bench.py --mode nonstream --model mock-anthropic --target proxy

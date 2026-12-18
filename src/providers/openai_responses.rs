@@ -241,7 +241,7 @@ impl Provider for OpenaiResponsesProvider {
     ///
     /// This is *not* a bare forward: the per-request outbound identity
     /// (`identity.apply_with_session`) is applied here exactly as on the
-    /// Messages path (D13).
+    /// Messages path.
     async fn responses_complete(
         &self,
         req: &ResponsesRequest,
@@ -455,7 +455,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Wire-level matcher + wire fixtures shared with openai_compat
-    /// (PR-10 consolidated them into crate::test_support).
+    /// (consolidated into crate::test_support).
     use crate::test_support::{cache_request_with, openai_request as request, JsonFieldAbsent};
 
     fn responses_body() -> Value {
@@ -1276,7 +1276,7 @@ mod tests {
         );
     }
 
-    /// T2: P0-2 regression — when the upstream emits
+    /// When the upstream emits
     /// `response.completed` but never sends `[DONE]` and keeps the TCP
     /// connection open, the adapter must still finalize and emit
     /// `message_stop`. Without this fix, the adapter would wait forever
@@ -1333,7 +1333,7 @@ mod tests {
         assert!(after_none.is_none(), "expected None after stream ended");
     }
 
-    /// T7: P0-A regression — after a terminal event (response.completed)
+    /// After a terminal event (response.completed)
     /// without [DONE], the adapter must terminate immediately instead of
     /// hanging on the inner stream, which is chained with stream::pending()
     /// so it would never return on its own.
@@ -1374,7 +1374,7 @@ mod tests {
         );
     }
 
-    /// T10: P1-B regression — an upstream `error` SSE event must
+    /// An upstream `error` SSE event must
     /// surface as `event: error` with `type_:"upstream_error"` and
     /// immediately terminate the stream (no hang, no message_stop).
     #[tokio::test]
@@ -1464,7 +1464,7 @@ mod tests {
         );
     }
 
-    /// T14: P1-E regression — the error SSE envelope must use `"type"`
+    /// The error SSE envelope must use `"type"`
     /// not `"type_"`, and match the Anthropic error wire shape exactly.
     #[test]
     fn error_event_envelope_uses_type_not_type_under_score() {

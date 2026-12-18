@@ -15,8 +15,8 @@
 //!   for tests that mutate process-global env vars (`XDG_DATA_HOME`,
 //!   `HOME`, `LLMPROXY_TEST_GITHUB_BASE_URL`).
 //!
-//! Consolidating this from `openai_compat.rs` and `openai_responses.rs`
-//! — both files previously carried identical inline copies (PR-10).
+//! Shared fixtures for the `openai_compat.rs` and `openai_responses.rs`
+//! provider tests.
 //!
 //! Lives behind `#[cfg(test)]` so it does not bloat the release binary.
 
@@ -58,8 +58,7 @@ impl Match for HeaderAbsent {
 
 /// Minimal Anthropic Messages request — the shared shape the
 /// OpenAI-family provider tests (openai_compat / openai_responses) send
-/// through conversion. Consolidated from two identical inline `request`
-/// copies (PR-10).
+/// through conversion.
 pub fn openai_request(streaming: bool) -> MessagesRequest {
     serde_json::from_value(json!({
         "model": "claude-sonnet-4-20250514",
@@ -71,7 +70,6 @@ pub fn openai_request(streaming: bool) -> MessagesRequest {
 }
 
 /// Minimal OpenAI Chat Completions response body in wire JSON shape.
-/// Consolidated from the inline copy in `openai_compat.rs` (PR-10).
 pub fn chat_response() -> Value {
     json!({
         "id": "chatcmpl-1",
@@ -92,8 +90,7 @@ pub fn chat_response() -> Value {
 }
 
 /// Anthropic request with a `cache_control` block, optionally carrying
-/// `metadata.user_id`. Consolidated from two identical inline copies in
-/// `openai_compat.rs` / `openai_responses.rs` (PR-10).
+/// `metadata.user_id`.
 pub fn cache_request_with(cache_type: &str, user_id: Option<&str>) -> MessagesRequest {
     let mut v = json!({
         "model": "claude-sonnet-4.6",

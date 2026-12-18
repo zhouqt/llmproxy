@@ -28,10 +28,10 @@ pub enum ProxyError {
         /// chain entry) or an upstream `Failed`.
         /// Populated by `Router::complete`/`stream` at the terminal arm
         /// so the `fail_reason=` log field, the `/admin/usage` row and
-        /// the response header can all be derived from it (plan §Phase 1
-        /// Empty-slice semantics: a chain of length > 0 always pushes at least one
-        /// step before reaching this arm; an empty chain leaves this
-        /// field empty and the terminal label defaults to `cooldown`).
+        /// the response header can all be derived from it. A chain of
+        /// length > 0 always pushes at least one step before reaching
+        /// this arm; an empty chain leaves this field empty and the
+        /// terminal label defaults to `cooldown`.
         attempts: Vec<RouteStep>,
         /// `Retry-After` hint (seconds) for the caller. `None` means
         /// every candidate provider was skipped locally — cooldown,
@@ -141,15 +141,14 @@ pub enum ProxyError {
     /// Router-side all-unmappable terminal: every chain entry was
     /// excluded by `model_rewrite`, so no upstream call could fire.
     /// Carries `attempts` so the header/log/UsageRecord paths can
-    /// share the same shape as `AllProvidersFailed` — see plan
-    /// §Phase 1 commit 4 (`BadRequest` split, round-6 BLOCKER fix).
+    /// share the same shape as `AllProvidersFailed`.
     #[error("{message}")]
     RouterBadRequest {
         message: String,
         attempts: Vec<RouteStep>,
     },
 
-    /// PR-13: a schema that cannot be strictified for OpenAI strict mode
+    /// A schema that cannot be strictified for OpenAI strict mode
     /// (external URI `$ref`, circular `$ref`) is a client-side request
     /// problem — surface it as a 400 rather than forwarding a schema the
     /// upstream will reject.
@@ -625,7 +624,7 @@ impl IntoResponse for OpenAiError {
             .into_response();
             // The header names the backends that failed — deployment
             // topology. It exists only when the deployment chose to
-            // expose upstream details (plan D5: this route must not
+            // expose upstream details (this route must not
             // reuse the Anthropic-shaped `without_upstream_details`,
             // which would also rewrite an `Internal` 500 into a 502).
             if self.expose && !attempts.is_empty() {
@@ -795,7 +794,7 @@ mod tests {
             ProxyError::Config("x".into()).status_code(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        // PR-13: an un-strictifiable schema (external/circular $ref) is a
+        // An un-strictifiable schema (external/circular $ref) is a
         // client request problem → 400.
         assert_eq!(
             ProxyError::Schema(crate::conversion::util::SchemaError {
@@ -1063,7 +1062,7 @@ mod tests {
         assert!(!err.is_cooldownable());
     }
 
-    /// A2: an error carrying upstream text (`UpstreamText`) becomes the generic
+    /// An error carrying upstream text (`UpstreamText`) becomes the generic
     /// wording when the switch is off; `Http` (Display names the transport
     /// fault) and `Internal` are genericised as well; a client-side `Other`
     /// stays readable.
@@ -1096,7 +1095,7 @@ mod tests {
             .contains("bootstrap already in progress"));
     }
 
-    /// A2: `without_upstream_details()` genericises the variants that carry
+    /// `without_upstream_details()` genericises the variants that carry
     /// upstream text while keeping the status semantics.
     #[tokio::test]
     async fn without_upstream_details_sanitizes_upstream_carrying_variants() {

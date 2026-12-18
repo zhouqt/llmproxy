@@ -7,8 +7,7 @@ overhead via the equation:
 
     measured_latency − mock_fixed_latency = proxy_overhead
 
-Hence deterministic latency is the load-bearing invariant. See
-`plans/debug-env-mock-perf.md` §5 for the full design.
+Hence deterministic latency is the load-bearing invariant.
 
 Routes (mounted under optional persona prefix; default persona is "" with no prefix):
   POST [/{persona}/]v1/messages             # Anthropic Messages
@@ -419,7 +418,7 @@ async def jittered_sleep(persona: Persona, ms: int) -> float:
     """Sleep `ms` plus persona jitter. Returns actual sleep time in ms.
 
     The returned value is added to `sleep_ms_total` so /__mock/stats can
-    distinguish genuine mock jitter from wall-clock backpressure (see plan §5.6).
+    distinguish genuine mock jitter from wall-clock backpressure.
     """
     if ms <= 0 and persona.jitter_ms <= 0:
         return 0.0
@@ -707,7 +706,7 @@ async def handle_models_anthropic(request: web.Request) -> web.Response:
     state.persona_for(extract_persona(request.path)[0]).requests_by_endpoint["models"] = (
         state.persona_for(extract_persona(request.path)[0]).requests_by_endpoint.get("models", 0) + 1
     )
-    # No sleep — keep /v1/models fast (see plan §12 item 6).
+    # No sleep — keep /v1/models fast.
     return web.Response(body=render_anthropic_models_list(), content_type="application/json")
 
 

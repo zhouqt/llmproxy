@@ -10,8 +10,6 @@
 #
 # Then run bench/bench.py against 127.0.0.1:1025 (proxy) and 127.0.0.1:9000
 # (mock direct, baseline).
-#
-# See plans/debug-env-mock-perf.md §7.3.
 
 version: "3.8"
 
@@ -46,7 +44,7 @@ services:
     ports:
       - "127.0.0.1:1025:1025"
     volumes:
-      # Shared with the dev compose file — see plan §7.3.
+      # Shared with the dev compose file.
       - ./config.dev.yaml:/etc/llmproxy/config.yaml:ro
     environment:
       # Explicit override so the YAML's ${MOCK_BASE:-...} resolves inside

@@ -22,14 +22,12 @@ deploy/secrets/seal/llmproxy.NNNN.* ┐
 
 ## Layout
 
-| Path | Role |
-|---|---|
-| `deploy/entrypoint.sh` | Unseals (or copies) the secrets, then `exec`s the proxy |
-| `deploy/seal.sh` | Host-side: seals a plaintext `.env` into the chunked blob, then verifies the round trip |
-| `deploy/secrets/seal/llmproxy.NNNN.{pub,priv}` | The sealed chunks — **ciphertext only**, gitignored |
-| `deploy/secrets/seal/llmproxy.env.sha256` | The digest of the sealed plaintext; the entrypoint verifies the unsealed payload against it |
-| `deploy/secrets/llmproxy.env` | Fallback plaintext — **empty in normal operation**, gitignored |
-| `deploy/secrets/llmproxy.env.example` | Template for the fallback file (tracked) |
+- `deploy/entrypoint.sh`: unseals (or copies) the secrets, then `exec`s the proxy.
+- `deploy/seal.sh`: host-side; seals a plaintext `.env` into the chunked blob, then verifies the round trip.
+- `deploy/secrets/seal/llmproxy.NNNN.{pub,priv}`: the sealed chunks — **ciphertext only**, gitignored.
+- `deploy/secrets/seal/llmproxy.env.sha256`: the digest of the sealed plaintext; the entrypoint verifies the unsealed payload against it.
+- `deploy/secrets/llmproxy.env`: fallback plaintext — **empty in normal operation**, gitignored.
+- `deploy/secrets/llmproxy.env.example`: template for the fallback file (tracked).
 
 ### Why the blob is chunked
 
@@ -206,10 +204,8 @@ start.
 
 The policy is bound to PCR 0 and 7:
 
-| PCR | Meaning | Changes on |
-|---|---|---|
-| 0 | Firmware code | BIOS/UEFI update |
-| 7 | Secure Boot policy | Secure Boot mode / key change |
+- **PCR 0**: firmware code; changes on BIOS/UEFI update.
+- **PCR 7**: Secure Boot policy; changes on Secure Boot mode / key change.
 
 Deliberately **not** bound to PCR 2/4 (kernel, initramfs), so ordinary
 kernel upgrades keep working. The trade-off: an unseal fails after a
@@ -245,10 +241,8 @@ on the host that will run the container**.
 To make that diagnosis possible instead of guesswork, `seal.sh` records
 two extra files next to the chunks:
 
-| File | Content |
-|---|---|
-| `llmproxy.pcrs` | The PCR 0/7 values the policy is bound to, one `sha256:<index>=<hex>` line each |
-| `llmproxy.host` | The SHA-256 of `/etc/machine-id` — a fingerprint of the machine that made the seal |
+- `llmproxy.pcrs`: the PCR 0/7 values the policy is bound to, one `sha256:<index>=<hex>` line each.
+- `llmproxy.host`: the SHA-256 of `/etc/machine-id`, a fingerprint of the machine that made the seal.
 
 A seal made by an older `seal.sh` has neither file; the checks are
 skipped for it (with a warning) and the unseal is attempted as before.
@@ -306,7 +300,7 @@ endpoint).
 ## Container hardening
 
 The compose service runs with a read-only root filesystem, every Linux
-capability dropped, and `no-new-privileges` set (security audit L5):
+capability dropped, and `no-new-privileges` set:
 
 ```yaml
 read_only: true
@@ -465,7 +459,7 @@ where the target directory may or may not be on a tmpfs — i.e. so the
 refusal path can be rehearsed without a container.
 
 It is not a configuration knob, and setting it in a deployment is a way
-to turn the check (T12) off. Pointing it at a mount table that does not
+to turn the tmpfs check off. Pointing it at a mount table that does not
 put the target on a tmpfs makes the entrypoint believe the target is
 not a tmpfs; pointing it at a *forged* table that does makes the
 entrypoint believe the opposite — and the unsealed plaintext then lands
@@ -486,22 +480,20 @@ misconfiguration.
 
 Run through this after the first deploy and after any seal change.
 
-| Check | Expected |
-|---|---|
-| `podman inspect <c> \| grep -i 'sk-'` | empty |
-| `podman inspect <c>` → `Config.Env` | `RUST_LOG=...` only |
-| `podman inspect <c>` → `Mounts` | seal dir + empty placeholder, no `.env` |
-| `podman exec <c> ls -l /run/llmproxy/` | `llmproxy.env`, `0400` |
-| `podman exec <c> env \| grep -i key` | empty (nothing came via the environment) |
-| `podman logs <c>` | no key material; at most `from=file` source markers, plus `OK: the unsealed payload matches the sealed digest` |
-| `podman exec <c> mount \| grep ' /run '` | **`tmpfs on /run`** — see below |
-| `podman diff <c>` | no `/run/llmproxy/llmproxy.env` |
-| `grep -rl 'sk-' ~/.local/share/containers/storage/overlay/` | empty |
-| `podman-compose restart llmproxy` (twice in a row) | both starts succeed |
-| `tpm2_getcap handles-persistent` (host) | `0x81000001` present |
-| `ls deploy/secrets/seal/llmproxy.*.pub \| wc -l` (host) | the chunk count (a 1.7 kB `.env` → 14) |
+- `podman inspect <c> | grep -i 'sk-'` — empty.
+- `podman inspect <c>` → `Config.Env` — `RUST_LOG=...` only.
+- `podman inspect <c>` → `Mounts` — seal dir + empty placeholder, no `.env`.
+- `podman exec <c> ls -l /run/llmproxy/` — `llmproxy.env`, `0400`.
+- `podman exec <c> env | grep -i key` — empty (nothing came via the environment).
+- `podman logs <c>` — no key material; at most `from=file` source markers, plus `OK: the unsealed payload matches the sealed digest`.
+- `podman exec <c> mount | grep ' /run '` — **`tmpfs on /run`** — see below.
+- `podman diff <c>` — no `/run/llmproxy/llmproxy.env`.
+- `grep -rl 'sk-' ~/.local/share/containers/storage/overlay/` — empty.
+- `podman-compose restart llmproxy` (twice in a row) — both starts succeed.
+- `tpm2_getcap handles-persistent` (host) — `0x81000001` present.
+- `ls deploy/secrets/seal/llmproxy.*.pub | wc -l` (host) — the chunk count (a 1.7 kB `.env` → 14).
 
-The `tmpfs` row is not optional, even though podman gives the container
+The `tmpfs` check is not optional, even though podman gives the container
 a tmpfs at `/run` anyway (measured on podman 5.4.2, rootless): the
 compose entry is what pins that tmpfs's options — `noexec`, `nosuid`,
 `nodev` and a 4 MB ceiling — instead of leaving them to a runtime
@@ -514,26 +506,24 @@ writable layer (i.e. onto the host disk, at
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| `Could not load tcti, got: "(null)"` | Device TCTI package missing | Install the TCTI package (`tpm2-tss-tcti-device` on Alpine, `libtss2-tcti-device0` on Debian) |
-| `tpm2_load` fails, handle invalid | Persistent `0x81000001` gone (vTPM state lost) | Re-seal, then recreate the container |
-| `tpm2_unseal` fails, policy check | PCR 0/7 changed (firmware or Secure Boot update) | Confirm with `tpm2_pcrread sha256:0,7`, re-seal |
-| `Esys_Unseal(0x99D) - a policy check failed` | The boot state moved after the seal (firmware update, Secure Boot/dbx change), or the seal directory came from another machine | Run `deploy/seal-check.sh deploy/secrets/seal`; it prints the sealed and the current PCR values. Re-seal on this host and recreate the container |
-| `deploy/seal-check.sh` reports `NOT enforced` | The sealed objects accept a policy-less unseal (the tool version that sealed them kept `userwithauth`), so the PCR binding is advisory only | Re-seal on this host with the current `deploy/seal.sh`, which passes the policy-only attribute set explicitly |
-| Third consecutive start fails, `0x902` | Transient slots leaked | The entrypoint flushes on exit; if it recurs, check for other `tpm2_*` users on the host |
-| `ERROR: /run/llmproxy is not on a tmpfs` | `tmpfs:` missing from the compose service | Restore it; do not "fix" this by disabling the check |
-| `ERROR: /run/llmproxy is on a read-only mount` | The payload path sits under a mount podman reserves (`/run/secrets`, `/run/.containerenv`) | Move the payload to a directory of your own (`/run/llmproxy`) and point `LLMPROXY_KEYS` and `secrets.file.path` at it |
-| `ERROR: tpm2_load failed for ...` | The private half is unreadable, or the scratch file's directory is not writable | Check the seal directory's permissions and that `LLMPROXY_SCRATCH` points at a writable directory |
-| Container restart-loops every second, log shows only `name: ...` | The compose file sets `entrypoint:` (podman-compose 1.3 then drops the image CMD, leaving the entrypoint nothing to exec) | Remove the `entrypoint:` override; keep `command:` |
-| `ERROR: ... is empty or contains no NAME=VALUE lines` | Unseal or copy produced nothing | Check the seal with the round-trip command above, then re-seal |
-| Container restarts with empty API keys | `secrets.file.required: false` | Set it back to `true` |
-| `Permission denied` on `/dev/tpmrm0` | `keep-groups` unsupported (runc) or user not in `tss` | Use crun; re-login after `usermod -aG tss` |
-| `ERROR: no sealed blob ... and no fallback` | Neither mode is provisioned | Run the seal step, or fill the fallback file |
-| `File "..." size is larger than buffer, got 1704 expected less than or equal to 256` | The whole `.env` was handed to one `tpm2_create` | Seal it in chunks — `deploy/seal.sh` does that; a single object holds at most 128 bytes |
-| The TPM rejects a payload of 129 bytes | `TPM2B_SENSITIVE_DATA` is 128 bytes on Infineon parts | Same as above: chunk the file |
-| `ERROR: <file>.priv is missing (private half of <file>.pub)` | A chunk pair was deleted | Re-seal; the pairs are useless on their own |
-| The unsealed file is one key too long / truncated | A chunk is missing or the index order is broken | Re-seal; `seal.sh` verifies the round trip by digest |
+- `Could not load tcti, got: "(null)"` — **Cause:** device TCTI package missing. **Fix:** install the TCTI package (`tpm2-tss-tcti-device` on Alpine, `libtss2-tcti-device0` on Debian).
+- `tpm2_load` fails, handle invalid — **Cause:** persistent `0x81000001` gone (vTPM state lost). **Fix:** re-seal, then recreate the container.
+- `tpm2_unseal` fails, policy check — **Cause:** PCR 0/7 changed (firmware or Secure Boot update). **Fix:** confirm with `tpm2_pcrread sha256:0,7`, re-seal.
+- `Esys_Unseal(0x99D) - a policy check failed` — **Cause:** the boot state moved after the seal (firmware update, Secure Boot/dbx change), or the seal directory came from another machine. **Fix:** run `deploy/seal-check.sh deploy/secrets/seal`; it prints the sealed and the current PCR values. Re-seal on this host and recreate the container.
+- `deploy/seal-check.sh` reports `NOT enforced` — **Cause:** the sealed objects accept a policy-less unseal (the tool version that sealed them kept `userwithauth`), so the PCR binding is advisory only. **Fix:** re-seal on this host with the current `deploy/seal.sh`, which passes the policy-only attribute set explicitly.
+- Third consecutive start fails, `0x902` — **Cause:** transient slots leaked. **Fix:** the entrypoint flushes on exit; if it recurs, check for other `tpm2_*` users on the host.
+- `ERROR: /run/llmproxy is not on a tmpfs` — **Cause:** `tmpfs:` missing from the compose service. **Fix:** restore it; do not "fix" this by disabling the check.
+- `ERROR: /run/llmproxy is on a read-only mount` — **Cause:** the payload path sits under a mount podman reserves (`/run/secrets`, `/run/.containerenv`). **Fix:** move the payload to a directory of your own (`/run/llmproxy`) and point `LLMPROXY_KEYS` and `secrets.file.path` at it.
+- `ERROR: tpm2_load failed for ...` — **Cause:** the private half is unreadable, or the scratch file's directory is not writable. **Fix:** check the seal directory's permissions and that `LLMPROXY_SCRATCH` points at a writable directory.
+- Container restart-loops every second, log shows only `name: ...` — **Cause:** the compose file sets `entrypoint:` (podman-compose 1.3 then drops the image CMD, leaving the entrypoint nothing to exec). **Fix:** remove the `entrypoint:` override; keep `command:`.
+- `ERROR: ... is empty or contains no NAME=VALUE lines` — **Cause:** unseal or copy produced nothing. **Fix:** check the seal with the round-trip command above, then re-seal.
+- Container restarts with empty API keys — **Cause:** `secrets.file.required: false`. **Fix:** set it back to `true`.
+- `Permission denied` on `/dev/tpmrm0` — **Cause:** `keep-groups` unsupported (runc) or user not in `tss`. **Fix:** use crun; re-login after `usermod -aG tss`.
+- `ERROR: no sealed blob ... and no fallback` — **Cause:** neither mode is provisioned. **Fix:** run the seal step, or fill the fallback file.
+- `File "..." size is larger than buffer, got 1704 expected less than or equal to 256` — **Cause:** the whole `.env` was handed to one `tpm2_create`. **Fix:** seal it in chunks — `deploy/seal.sh` does that; a single object holds at most 128 bytes.
+- The TPM rejects a payload of 129 bytes — **Cause:** `TPM2B_SENSITIVE_DATA` is 128 bytes on Infineon parts. **Fix:** same as above: chunk the file.
+- `ERROR: <file>.priv is missing (private half of <file>.pub)` — **Cause:** a chunk pair was deleted. **Fix:** re-seal; the pairs are useless on their own.
+- The unsealed file is one key too long / truncated — **Cause:** a chunk is missing or the index order is broken. **Fix:** re-seal; `seal.sh` verifies the round trip by digest.
 
 A plain restart does **not** lose the seal: the persistent handle lives
 in the vTPM's NV state, which survives VM reboots. Rebuilding the vTPM

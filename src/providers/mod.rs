@@ -318,7 +318,7 @@ pub(crate) fn is_openrouter_api_base(api_base: &str) -> bool {
 /// the wire body never carries an empty `provider: {}`. The block maps
 /// 1:1 onto `ProviderPreferences`: no merging, no intersection, no local
 /// transformation — the operator's policy is forwarded verbatim, and
-/// OpenRouter applies its own ordering (plan §4).
+/// OpenRouter applies its own ordering.
 ///
 /// The gating (OpenRouter host, injection point) stays with the provider:
 /// this helper is pure serialization so both providers — and their tests —
@@ -336,7 +336,7 @@ pub(crate) fn openrouter_provider_object(
 /// One-line, secret-free summary of a routing block for the startup log:
 /// `sort:{"by":"throughput"},only:2,ignore:5`. Lists render as counts,
 /// scalars verbatim; the API key is not part of the block and never
-/// appears (plan §7.1).
+/// appears.
 pub(crate) fn routing_summary(routing: &crate::config::ProviderRouting) -> String {
     let Ok(serde_json::Value::Object(map)) = serde_json::to_value(routing) else {
         return "<unserializable>".to_string();
@@ -744,9 +744,9 @@ pub fn build(
                         }
                         crate::config::OpenAiApi::Responses => {
                             // The Responses passthrough has no OpenRouter
-                            // `provider` injection (D6): the routing block
-                            // is not passed, and config validation emits
-                            // the one-shot warning.
+                            // `provider` injection: the routing block is
+                            // not passed, and config validation emits the
+                            // one-shot warning.
                             let mut inner = openai_responses::OpenaiResponsesProvider::new(
                                 name.clone(),
                                 endpoint.api_base.clone(),
@@ -804,7 +804,7 @@ pub fn build(
 /// Everything else is the client's own bytes — passthrough means the body
 /// is not reshaped by conversion, not that the provider's outbound fixes
 /// are skipped. The caller then applies those fixes (OpenRouter `provider`
-/// injection, Copilot's PR-9 strip) to the returned value.
+/// injection, Copilot's high-risk field strip) to the returned value.
 pub(crate) fn chat_passthrough_body(
     raw: &serde_json::Value,
     merged_rewrite: &HashMap<String, String>,

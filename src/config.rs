@@ -105,8 +105,7 @@ pub struct Config {
     /// pre-existing behavior, unchanged. `provider: file` adds a
     /// `.env`-format file as the **highest-priority** source, which is
     /// how the container deployment feeds the proxy keys that its
-    /// entrypoint unsealed from a TPM sealed object. See
-    /// `plans/feat-vault-secret-backend.md` §5.5.
+    /// entrypoint unsealed from a TPM sealed object.
     #[serde(default, deserialize_with = "deserialize_secrets_config")]
     pub secrets: SecretsConfig,
 }
@@ -226,8 +225,7 @@ pub struct ProxyConfig {
 /// client reports when driven as an external agent — the `claude-cli/`
 /// format the binary emits for agent-sdk / vscode integrations
 /// (`claude-cli/${VERSION} (external, ${CLAUDE_CODE_ENTRYPOINT}, ...)`,
-/// extracted from its embedded JS — see
-/// plans/simulate-claude-code-identity.md). Providers classify by this
+/// extracted from its embedded JS). Providers classify by this
 /// exact string; the bare `claude-code/<ver>` CLI format is NOT
 /// recognized (observed on OpenRouter). The value tracks the operator's
 /// actual Claude Code identity and is overridable via the top-level
@@ -251,10 +249,9 @@ pub fn default_user_agent() -> String {
 /// OpenAI-family upstreams need a different vocabulary entirely
 /// (`reasoning_effort:"none"` vs. `thinking:{type:"disabled"}`, and
 /// `none` is rejected outright by o-series / gpt-5 / Kimi K3). That
-/// separate enum is deferred along with the `openai_compat` /
-/// `openai_responses` phases of
-/// `plans/feat-disable-thinking-when-absent.md` §3.7 — do not widen this
-/// one to cover them; the legal value sets differ per provider type.
+/// separate enum is deferred for `openai_compat` / `openai_responses` —
+/// do not widen this one to cover them; the legal value sets differ
+/// per provider type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingWhenAbsent {
@@ -488,8 +485,7 @@ impl Default for AutoModeReviewConfig {
 ///   explicit `false` (`allow_fallbacks`, `zdr`, ...) is meaningful and
 ///   is therefore emitted.
 /// - `only` / `ignore` absorb the former top-level `provider_allow` /
-///   `provider_ignore` fields using OpenRouter's own keywords
-///   (plans/openrouter-provider-routing-plan.md §3.3).
+///   `provider_ignore` fields using OpenRouter's own keywords.
 /// - The hard filters (`max_price`, `zdr`, `data_collection`,
 ///   `quantizations`, `require_parameters`) can leave zero eligible
 ///   endpoints; OpenRouter then answers 503, which the router cools
@@ -582,7 +578,7 @@ impl ProviderRouting {
 /// `untagged` is used only here (never on the wire types' config path);
 /// the config tests pin that a typo still produces an actionable
 /// message — if serde-saphyr cannot do that through `untagged`, this
-/// type is replaced by the raw value plus validation (plan §3.1).
+/// type is replaced by the raw value plus validation.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum SortPreference {
@@ -610,7 +606,7 @@ pub enum SortKey {
     Throughput,
     Latency,
     /// OpenRouter-defined strategy listed alongside the other three;
-    /// its exact semantics are not in the spec (plan §3.1).
+    /// its exact semantics are not in the spec.
     Exacto,
 }
 
@@ -1006,8 +1002,7 @@ pub enum ProviderConfig {
         /// as "reasoning ON by default". Typical case: Claude Code Auto
         /// Mode's non-streaming classifier request — it carries neither
         /// `thinking` nor `output_config`, so the upstream used to spend
-        /// a whole thinking pass on it. See
-        /// plans/feat-disable-thinking-when-absent.md.
+        /// a whole thinking pass on it.
         ///
         /// The trigger is strictly *field absence or null*: an explicit
         /// client-sent `enabled` / `adaptive` / `disabled` always passes
@@ -1287,8 +1282,7 @@ pub enum ProviderConfig {
     ///
     /// One provider name = one cooldown entry and one rate-limit window
     /// for both endpoints, because both belong to one upstream account.
-    /// `model_rewrite` is shared by both endpoints (see
-    /// plans/feat-dual-protocol-gateway.md, D1/D2).
+    /// `model_rewrite` is shared by both endpoints.
     #[serde(rename = "gateway")]
     Gateway {
         name: String,
@@ -1368,7 +1362,7 @@ pub enum ProviderConfig {
 /// is a native passthrough on the `/v1/responses` route while `Chat` is
 /// converted — so the operator states it rather than inheriting a lossy
 /// guess. A wrong choice surfaces as an upstream 400/404, never as a
-/// silent degradation (D3 in plans/feat-dual-protocol-gateway.md).
+/// silent degradation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiApi {
@@ -1457,8 +1451,7 @@ impl ProviderConfig {
     /// Stable machine-readable type label for this provider — the same
     /// string the serde `type` tag (`src/config.rs:63`) deserializes into,
     /// so the status endpoint and any consumer can identify provider kind
-    /// without re-deriving it from the enum. See
-    /// `plans/provider-status-endpoint.md`.
+    /// without re-deriving it from the enum.
     pub fn type_label(&self) -> &'static str {
         match self {
             ProviderConfig::GithubCopilot { .. } => "github_copilot",
@@ -1524,8 +1517,7 @@ impl ProviderConfig {
             // A gateway has up to two bases. Its only consumer today is
             // the router's 503-routing warning, which cannot tell which
             // endpoint served the request; report the Anthropic base
-            // first and the OpenAI base when there is no Anthropic side
-            // (plans/feat-dual-protocol-gateway.md, risk 7).
+            // first and the OpenAI base when there is no Anthropic side.
             ProviderConfig::Gateway {
                 anthropic, openai, ..
             } => anthropic
@@ -1694,8 +1686,8 @@ impl Config {
     /// 2. expand `${VAR}` against **overlay first, process environment
     ///    second**, then deserialize and validate.
     ///
-    /// With no `secrets:` block the overlay is empty and phase 2
-    /// behaves exactly as it did before the overlay existed.
+    /// With no `secrets:` block the overlay is empty and the second
+    /// step behaves exactly as it did before the overlay existed.
     pub fn parse(raw: &str) -> Result<Self> {
         let overlay = load_secrets_overlay(raw)?;
         let expanded = expand_env_vars_with_overlay(raw, &overlay);
@@ -2834,7 +2826,7 @@ models:
 
     #[test]
     fn upstream_details_are_exposed_unless_the_config_says_otherwise() {
-        // Audit R0: the switch exists to *reduce* what a client can
+        // The switch exists to *reduce* what a client can
         // see, so its default must keep today's behaviour.
         let raw = r#"
 providers:
@@ -2863,7 +2855,7 @@ models:
 
     #[test]
     fn config_rejects_a_provider_name_that_is_not_header_safe() {
-        // Audit R2: a provider name lands in the
+        // A provider name lands in the
         // `x-llmproxy-failed-providers` header, so it must be a legal
         // header value.
         let raw = r#"
@@ -2897,7 +2889,7 @@ models:
 
     #[test]
     fn config_rejects_unknown_copilot_account_type() {
-        // Audit L4: `account_type` is interpolated into the token host
+        // `account_type` is interpolated into the token host
         // (`https://api.{account_type}.githubcopilot.com`); a typo must
         // fail validation — naming the provider — instead of pointing
         // the GitHub token at an unintended subdomain.
@@ -3916,7 +3908,7 @@ models:
     fn gateway_accepts_an_empty_env_expanded_endpoint_key() {
         // Matches the existing provider types: an unset `${VAR}` expands
         // to "" and is accepted (only `server.api_key` rejects empty).
-        // Rejecting it here would break the no-migration promise (D5).
+        // Rejecting it here would break the no-migration promise.
         let raw = r#"
 providers:
   - name: gw
@@ -4140,7 +4132,7 @@ models:
 
     /// The pre-`provider_routing` top-level keys are removed, not
     /// aliased: a stale config refuses to start instead of silently
-    /// running unconstrained (plan §3.3). This is the migration guard.
+    /// running unconstrained. This is the migration guard.
     #[test]
     fn removed_top_level_routing_keys_are_a_parse_error() {
         for key in ["provider_allow", "provider_ignore"] {
@@ -4418,8 +4410,7 @@ models:
 
     /// The routing block is only accepted on the two variants that can
     /// drive OpenRouter's `provider` object. `github_copilot` and
-    /// `openai_responses` reject it (pins the Phase-1 surface; Phase 2
-    /// may extend `openai_responses`).
+    /// `openai_responses` reject it.
     #[test]
     fn provider_routing_is_rejected_on_variants_without_it() {
         for ty in [
@@ -4860,7 +4851,7 @@ models:
     }
 
     // ------------------------------------------------------------------
-    // A-Phase 5 — credentials must never appear in a `{:?}` dump or in a
+    // Credentials must never appear in a `{:?}` dump or in a
     // serialized config. Both are inspection formats: a log line, a
     // `/admin/status` snapshot, a bug report. A credential in one of
     // them is a credential in a log file that outlives the process.

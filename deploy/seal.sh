@@ -21,7 +21,7 @@
 #
 # Defaults: seal-dir = <directory of this script>/secrets/seal
 #
-# See plans/feat-vault-secret-backend.md (A-Phase 1) for the design.
+# See docs/tpm-sealed-secrets-deploy.md for the design.
 set -eu
 
 # Payload size per sealed object. 128 is the maximum this TPM accepts;

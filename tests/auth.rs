@@ -202,9 +202,9 @@ async fn malformed_authorization_header_rejected() {
 #[allow(dead_code)]
 async fn _with_state(State(_s): State<AppState>) {}
 
-// ---- failed-auth rate limiting (audit L7) ----
+// ---- failed-auth rate limiting ----
 
-/// Audit L7 T1: the first `AUTH_FAILURE_LIMIT` bad requests get 401; the
+/// The first `AUTH_FAILURE_LIMIT` bad requests get 401; the
 /// 31st and later get 429 with a `Retry-After` header and a
 /// `rate_limit_error` body.
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn auth_failures_are_rate_limited_after_the_limit() {
     assert_eq!(body["error"]["type"], "rate_limit_error");
 }
 
-/// Audit L7 T2: valid tokens never touch the limiter — they keep passing
+/// Valid tokens never touch the limiter — they keep passing
 /// even while bad requests are being throttled.
 #[tokio::test]
 async fn valid_token_unthrottled_while_failures_are_throttled() {
@@ -245,7 +245,7 @@ async fn valid_token_unthrottled_while_failures_are_throttled() {
     }
 }
 
-/// Audit L7 T4: the limiter lives behind an `Arc` inside `AppState`, so
+/// The limiter lives behind an `Arc` inside `AppState`, so
 /// clones of the state (fresh routers) share one failure window.
 #[tokio::test]
 async fn limiter_state_is_shared_across_app_state_clones() {

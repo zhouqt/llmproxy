@@ -4,8 +4,7 @@
 //! provider is `openai_compat`: the upstream answers in Chat Completions
 //! shape and the client must receive a Responses-shaped body.
 //!
-//! Field decisions: `plans/feat-openai-responses-inbound.md` (non-stream
-//! mapping table).
+//! Field decisions are documented inline.
 
 use serde_json::{json, Value};
 

@@ -23,7 +23,6 @@
 # layer is dead weight. On branches that declare benches (e.g.
 # feat/internal-usage-stats), this one stubs both src/ and benches/.
 # On branches without benches (e.g. main), it stubs src/ only.
-# See plans/debug-env-mock-perf.md §2.5 for the empirical reproduction.
 #
 # We only touch debug-env/, never the root Dockerfile, to avoid colliding
 # with other agents working in parallel.

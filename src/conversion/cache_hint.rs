@@ -68,7 +68,7 @@ pub fn derive_cache_hints(req: &MessagesRequest) -> CacheHints {
     }
 }
 
-/// PR-13: extract `cache_control` from any content-block variant that
+/// Extract `cache_control` from any content-block variant that
 /// carries one. Previously only `ContentBlock::Text` was consulted, so a
 /// cache_control marker on an image/document/tool block was silently
 /// ignored. Every Anthropic variant that has a `cache_control` field is
@@ -224,9 +224,9 @@ mod tests {
         assert_eq!(hints.prompt_cache_retention.as_deref(), Some("in_memory"));
     }
 
-    // ── PR-13 · cache_control on non-text blocks ────────────────────────
+    // ── cache_control on non-text blocks ────────────────────────
 
-    /// PR-13: a `cache_control` marker on an `image` block must be
+    /// A `cache_control` marker on an `image` block must be
     /// detected. Previously only `ContentBlock::Text` was inspected, so
     /// images with cache markers were silently ignored (no cache hints
     /// emitted).
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(hints.prompt_cache_retention.as_deref(), Some("in_memory"));
     }
 
-    /// PR-13: a `cache_control` marker on a `document` block must be
+    /// A `cache_control` marker on a `document` block must be
     /// detected and its `ephemeral_1h` TTL must escalate to the 24h
     /// retention tier — same semantics as a text block's marker.
     #[test]
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(hints.prompt_cache_retention.as_deref(), Some("24h"));
     }
 
-    /// PR-13: a `cache_control` marker on a `tool_use` block must be
+    /// A `cache_control` marker on a `tool_use` block must be
     /// detected. Tool-result caching (re-sending prior tool outputs
     /// across turns) is a common cache target, so the marker must not be
     /// lost.
@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(hints.prompt_cache_retention.as_deref(), Some("in_memory"));
     }
 
-    /// PR-13: every other `ContentBlock` variant that carries a
+    /// Every other `ContentBlock` variant that carries a
     /// `cache_control` field (search_result, tool_result, server_tool_use,
     /// the *_tool_result families, container_upload, mid_conversation_system)
     /// must be detected too. The `block_cache_control` match must not leave

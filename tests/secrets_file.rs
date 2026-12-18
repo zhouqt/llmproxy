@@ -1,6 +1,5 @@
 //! Integration test for the `secrets:` file provider — the llmproxy
-//! half of the TPM-sealed `.env` plan
-//! (`plans/feat-vault-secret-backend.md` §5.2 / §5.5).
+//! half of the TPM-sealed `.env` backend.
 //!
 //! The unit tests in `src/config.rs` drive `Config::parse` with an
 //! in-memory string; these drive `Config::load` with a real file on

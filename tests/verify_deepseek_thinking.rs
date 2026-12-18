@@ -429,9 +429,9 @@ async fn pure_thinking_history_message_removed_after_strip() {
     // the Anthropic Messages protocol.
     //
     // This test OBSERVES AND REPORTS the actual behavior. It does NOT
-    // assert that the behavior is correct — see P1 in the deferred-issues
-    // document. The test captures the retried request body and verifies
-    // the structural consequence (message removal + consecutive roles).
+    // assert that a real upstream accepts it. The test captures the
+    // retried request body and verifies the structural consequence
+    // (message removal + consecutive roles).
 
     let server = MockServer::start().await;
     let captured: Arc<std::sync::Mutex<Option<Value>>> = Arc::new(std::sync::Mutex::new(None));
@@ -525,7 +525,6 @@ async fn pure_thinking_history_message_removed_after_strip() {
     // mock returns 200 for observability. The observed behavior is:
     //   - Original: [user("hello"), assistant(thinking_only), user("continue")]
     //   - Stripped: [user("hello"), user("continue")]  ← consecutive users!
-    // This is a known issue (P1 in the deferred-issues document).
 }
 
 // ────────────────────────────────────────────────────────────────────────

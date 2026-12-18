@@ -28,8 +28,7 @@ use crate::providers::{PassthroughSse, Provider, ProviderOutput};
 /// is sent alongside. Note the real client does NOT send an
 /// `anthropic-client-platform` header — an earlier incorrect assumption
 /// (the `cP()` mapping exists in the binary but never reaches the wire);
-/// providers classify by the `claude-cli/...` User-Agent alone. See
-/// plans/simulate-claude-code-identity.md.
+/// providers classify by the `claude-cli/...` User-Agent alone.
 const X_APP: &str = "cli";
 
 pub struct AnthropicProvider {
@@ -53,8 +52,7 @@ pub struct AnthropicProvider {
     /// `effort_low` sends no `thinking` and injects
     /// `output_config:{effort:"low"}` for upstreams that force thinking
     /// on at their default effort but honor the effort knob (MiniMax
-    /// M3.1-Flash). See the same-named field in config and
-    /// plans/feat-disable-thinking-when-absent.md.
+    /// M3.1-Flash). See the same-named field in config.
     thinking_when_absent: ThinkingWhenAbsent,
     /// This provider's outbound identity (User-Agent override, referer,
     /// custom headers). Set by `providers::build` from the provider's
@@ -1401,7 +1399,7 @@ mod tests {
     #[test]
     fn can_serve_model_accepts_anything_when_rewrite_is_empty() {
         // An empty model_rewrite means "pass names through verbatim" —
-        // the provider exposes its own catalog. See fix-R11.
+        // the provider exposes its own catalog.
         let p = provider_with_rewrite(HashMap::new());
         assert!(p.can_serve_model("any-random-name"));
         assert!(p.can_serve_model("claude-sonnet-4.5"));
@@ -1808,12 +1806,10 @@ mod tests {
 
     #[test]
     fn should_strip_and_retry_matches_thinking_and_redacted_thinking() {
-        // P3: the strip gate must cover exactly the block types
+        // The strip gate must cover exactly the block types
         // `strip_thinking_blocks` removes (Thinking + RedactedThinking).
-        // Before the P3 fix this test fails on the redacted_thinking
-        // case — the gate only matched Thinking, so a history carrying
-        // only a redacted_thinking block was passed through as a 400
-        // instead of being stripped and retried.
+        // A history carrying only a redacted_thinking block must be
+        // stripped and retried rather than passed through as a 400.
         let thinking_400 = r#"{"error":{"message":"The `content[].thinking` in the thinking mode must be passed back to the API."}}"#;
 
         // Assistant history carries a Thinking block -> gate fires.
@@ -3002,8 +2998,7 @@ mod tests {
     // `provider_allow` is the allowlist half of the same `provider` object
     // `provider_ignore` writes (OpenRouter's wire field is `only`). Both
     // lists are forwarded verbatim into ONE `provider` key; the proxy
-    // never computes their intersection locally. See
-    // plans/openrouter-provider-allow-plan.md §1.4 for why.
+    // never computes their intersection locally.
 
     /// `provider_allow` + `is_openrouter=true` → wire body carries
     /// `provider: {only: [...]}`.

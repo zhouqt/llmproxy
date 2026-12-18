@@ -156,8 +156,7 @@ pub fn anthropic_to_responses_request(
                             // bounds token budget — but Anthropic
                             // doesn't have a direct equivalent. This
                             // mapping is approximate; a future change
-                            // may drop the field entirely (see
-                            // docs/PLANS/web-search-followup.md).
+                            // may drop the field entirely.
                             t.extra.get("max_uses").and_then(|v| v.as_u64()).map(|u| {
                                 if u >= 10 {
                                     "high".to_string()
@@ -216,7 +215,7 @@ pub fn anthropic_to_responses_request(
             }
         },
         parallel_tool_calls: match req.tool_choice.as_ref() {
-            // PR-8: Anthropic `tool_choice.disable_parallel_tool_use=true`
+            // Anthropic `tool_choice.disable_parallel_tool_use=true`
             // → Responses `parallel_tool_calls=false`. Absent/false →
             // None (OpenAI wire default is true; emitting the field as
             // explicit `true` would be noisier than necessary).
@@ -242,10 +241,10 @@ pub fn anthropic_to_responses_request(
                 summary: Some(ReasoningSummary::Auto),
             })
             .or_else(|| req.thinking.as_ref().and_then(convert_thinking)),
-        // PR-3: keep OpenAI's default (Responses `store: true`) — do not
+        // Keep OpenAI's default (Responses `store: true`) — do not
         // send the field. See `ResponsesRequest.store` doc.
         store: None,
-        // PR-7: same mapping as Chat (auto→auto, standard_only→drop).
+        // Same mapping as Chat (auto→auto, standard_only→drop).
         // See `conversion/request.rs` for the full rationale.
         service_tier: req.service_tier.as_deref().and_then(|tier| match tier {
             "auto" => Some("auto".to_string()),
@@ -254,7 +253,7 @@ pub fn anthropic_to_responses_request(
         client_session: None,
         extra: {
             let mut e = Value::Object(Map::new());
-            // PR-8: Responses API carries verbosity under
+            // Responses API carries verbosity under
             // `text.verbosity` (same enum as Chat top-level `verbosity`).
             // Build the text object once and merge in format if any.
             let mut text_obj = serde_json::Map::new();
@@ -618,7 +617,7 @@ fn convert_thinking(t: &crate::anthropic::ThinkingConfig) -> Option<ReasoningCon
             .unwrap_or_else(|| "medium".to_string());
         Some(ReasoningConfig {
             effort: Some(effort),
-            // PR-4: request the reasoning summary so the upstream emits
+            // Request the reasoning summary so the upstream emits
             // `reasoning_summary_text` alongside `reasoning_text`.
             summary: Some(ReasoningSummary::Auto),
         })
@@ -654,11 +653,11 @@ pub fn responses_to_anthropic_response(
                                 });
                             }
                         }
-                        // PR-5 (G3/G4 inbound): a refusal content part maps
+                        // A refusal content part maps
                         // to an Anthropic Text block (the wire has no
                         // refusal-specific block type). The refusal text
                         // surfaces to the client as text; the upstream
-                        // `stop_reason=refusal` (PR-7 outbound, picked up
+                        // `stop_reason=refusal` (picked up
                         // via the incomplete_details path) tells Claude
                         // Code to treat it as a refusal, not user content.
                         OutputContentPart::Refusal { refusal } => {
@@ -679,7 +678,7 @@ pub fn responses_to_anthropic_response(
                 arguments,
                 ..
             } => {
-                // B3: inside an *incomplete* response, a function_call
+                // Inside an *incomplete* response, a function_call
                 // whose arguments don't parse (truncated mid-JSON) must not
                 // surface as an empty-input ToolUse — that would hand the
                 // client a phantom tool call. Skip it; the `max_tokens`
@@ -731,10 +730,10 @@ pub fn responses_to_anthropic_response(
         }
     }
 
-    // B2 (spec-confirmed): `incomplete_details.reason` is a two-value enum
+    // `incomplete_details.reason` is a two-value enum
     // (`max_output_tokens` / `content_filter`). Read it to map a content
     // filter refusal to `refusal` instead of the old blanket `max_tokens`.
-    // B3: `status == "incomplete"` takes priority over `has_tool_calls` — a
+    // `status == "incomplete"` takes priority over `has_tool_calls` — a
     // truncated function_call must read as `max_tokens`, never `tool_use`.
     let stop_reason = match resp.status.as_str() {
         "incomplete" => Some(
@@ -1009,7 +1008,7 @@ mod tests {
 
     #[test]
     fn reasoning_content_becomes_thinking_block_before_text() {
-        // B1: raw `reasoning_text` content maps to a Thinking block, and
+        // Raw `reasoning_text` content maps to a Thinking block, and
         // the reasoning item precedes the message item so the block order
         // is thinking → text. Multiple content parts concatenate.
         let raw = json!({
@@ -1153,9 +1152,9 @@ mod tests {
         assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
     }
 
-    /// PR-7 response side: upstream Responses `service_tier` (e.g.
-    /// `fast`) echoes back as Anthropic `Usage.service_tier` — passthrough
-    /// string, no enum validation (plan v0.12 P1-B).
+    /// Upstream Responses `service_tier` (e.g. `fast`) echoes back as
+    /// Anthropic `Usage.service_tier` — passthrough string, no enum
+    /// validation.
     #[test]
     fn usage_service_tier_passes_through() {
         let raw = json!({
@@ -1180,9 +1179,9 @@ mod tests {
         assert_eq!(out.usage.service_tier.as_deref(), Some("fast"));
     }
 
-    // ── PR-2 · B2 + B3 ──────────────────────────────────────────────────
+    // ── incomplete stop reasons ──────────────────────────────────
 
-    /// B2 (spec-confirmed): `incomplete_details.reason == "content_filter"`
+    /// `incomplete_details.reason == "content_filter"`
     /// must map to stop_reason `refusal`, not the old blanket `max_tokens`.
     #[test]
     fn incomplete_with_content_filter_reason_returns_refusal() {
@@ -1207,8 +1206,8 @@ mod tests {
         );
     }
 
-    /// B2 regression: `reason == "max_output_tokens"` (or absent) keeps the
-    /// old `max_tokens` mapping.
+    /// `reason == "max_output_tokens"` (or absent) keeps the
+    /// `max_tokens` mapping.
     #[test]
     fn incomplete_with_max_tokens_returns_max_tokens_stop_reason() {
         for details in [json!({"reason": "max_output_tokens"}), json!({})] {
@@ -1229,7 +1228,7 @@ mod tests {
         }
     }
 
-    /// B3 core (non-streaming): status="incomplete" takes priority over
+    /// Non-streaming: status="incomplete" takes priority over
     /// has_tool_calls. A truncated function_call must yield `max_tokens`
     /// (never `tool_use`) and its unparseable arguments must NOT surface
     /// as an empty-input ToolUse block.
@@ -1265,7 +1264,7 @@ mod tests {
         );
     }
 
-    /// B3 positive regression (non-streaming): a *completed* response with
+    /// Non-streaming positive case: a *completed* response with
     /// a function_call still maps to `tool_use`.
     #[test]
     fn completed_with_function_call_returns_tool_use() {
@@ -1373,9 +1372,9 @@ mod tests {
         assert_eq!(out.usage.cache_read_input_tokens, Some(60));
     }
 
-    // ── PR-6b · output_tokens_details.thinking_tokens (Responses non-stream) ──
+    // ── output_tokens_details.thinking_tokens (Responses non-stream) ──
 
-    /// PR-6b (Responses non-stream): forward `output_tokens_details.
+    /// Forward `output_tokens_details.
     /// reasoning_tokens` (OpenAI read key) as `output_tokens_details.
     /// thinking_tokens` (Anthropic write key). Different keys on each
     /// side — never leak `reasoning_tokens` into the Anthropic write
@@ -1976,11 +1975,11 @@ mod tests {
         );
     }
 
-    /// PR-13 v0.13 P2-G: when every system block is empty *text* but
-    /// still carries a `cache_control` marker, `instructions` must stay
-    /// absent (empty text → None) while the cache hint still fires (the
-    /// marker lives on the block, not the text). Regression for the
-    /// boundary where "no instructions" and "cache wanted" coexist.
+    /// When every system block is empty *text* but still carries a
+    /// `cache_control` marker, `instructions` must stay absent (empty
+    /// text → None) while the cache hint still fires (the marker lives
+    /// on the block, not the text). This covers the boundary where "no
+    /// instructions" and "cache wanted" coexist.
     #[test]
     fn cache_hint_escalates_when_all_system_blocks_empty() {
         let req: MessagesRequest = serde_json::from_value(json!({
@@ -2352,12 +2351,11 @@ mod tests {
 
     #[test]
     fn convert_thinking_still_produces_effort_after_struct_migration() {
-        // Regression sentinel (PR-1 + PR-4): ReasoningConfig changed from
-        // tagged enum `ReasoningConfig::Enabled { effort }` to plain struct
-        // `ReasoningConfig { effort, summary }`. Both construction paths
-        // (output_config.effort and thinking.budget_tokens) must still
-        // produce a struct with the expected effort and summary Auto (PR-4
-        // requests the reasoning summary on the wire).
+        // Regression sentinel for the `ReasoningConfig` struct
+        // representation: both construction paths (output_config.effort
+        // and thinking.budget_tokens) must still produce a struct with the
+        // expected effort and summary Auto (the reasoning summary on the
+        // wire).
         let via_output_config: MessagesRequest = serde_json::from_value(json!({
             "model": "gpt-5",
             "max_tokens": 64,
@@ -2441,13 +2439,13 @@ mod tests {
         assert!(matches!(out.content[0], ResponseBlock::Text { .. }));
     }
 
-    // ── PR-5 · refusal (non-streaming) ────────────────────────────────
+    // ── refusal (non-streaming) ────────────────────────────────
 
-    /// PR-5 (G3/G4 inbound): a `refusal` content part in a completed
+    /// A `refusal` content part in a completed
     /// response must surface as an Anthropic Text block. The Anthropic
     /// wire has no refusal-specific block; clients read it as text and
     /// the stop_reason (set by incomplete_details.content_filter on the
-    /// upstream path, PR-7 outbound) tells Claude Code to treat it as
+    /// upstream path) tells Claude Code to treat it as
     /// a refusal rather than user content.
     #[test]
     fn response_with_refusal_content_part_maps_to_text_block() {
@@ -2481,9 +2479,9 @@ mod tests {
         }
     }
 
-    /// PR-5: a refusal in an `incomplete` response whose reason is
-    /// `content_filter` carries both the refusal text (PR-5) and the
-    /// `refusal` stop_reason (B2 from PR-2). Both must be honored.
+    /// A refusal in an `incomplete` response whose reason is
+    /// `content_filter` carries both the refusal text and the
+    /// `refusal` stop_reason. Both must be honored.
     #[test]
     fn response_with_refusal_and_content_filter_reason_surfaces_refusal() {
         let raw = json!({
@@ -2545,8 +2543,8 @@ mod tests {
         assert_eq!(truncate_user(&exact), exact);
     }
 
-    /// T4: P0-4 regression — multibyte user_id must not panic from byte-
-    /// slicing across a character boundary.
+    /// Multibyte user_id must not panic from byte-slicing across a
+    /// character boundary.
     #[test]
     fn truncate_user_handles_multibyte_user_id_without_panic() {
         let user = "\u{7528}".repeat(30); // 90 bytes, 30 chars
@@ -2609,7 +2607,7 @@ mod tests {
         ));
     }
 
-    /// PR-13: an external URI `$ref` inside `output_config.format.schema`
+    /// An external URI `$ref` inside `output_config.format.schema`
     /// cannot be strictified — the conversion must fail with a `Schema`
     /// error rather than forwarding a schema the upstream will reject.
     #[test]
@@ -2718,9 +2716,9 @@ mod tests {
         assert_eq!(out.get("strict").and_then(|v| v.as_bool()), Some(true));
     }
 
-    // ── PR-7 · service_tier request mapping (Responses) ──────────────────
+    // ── service_tier request mapping (Responses) ──────────────────
 
-    /// PR-7: Anthropic `service_tier: "auto"` → Responses `service_tier:
+    /// Anthropic `service_tier: "auto"` → Responses `service_tier:
     /// "auto"` (same-value passthrough, parity with Chat path).
     #[test]
     fn responses_request_service_tier_auto_passes_through() {
@@ -2735,7 +2733,7 @@ mod tests {
         assert_eq!(out.service_tier.as_deref(), Some("auto"));
     }
 
-    /// PR-7: Anthropic `service_tier: "standard_only"` → Responses
+    /// Anthropic `service_tier: "standard_only"` → Responses
     /// drops the field (no OpenAI equivalent). Parity with Chat path.
     #[test]
     fn responses_request_service_tier_standard_only_is_dropped() {
@@ -2754,12 +2752,11 @@ mod tests {
         );
     }
 
-    // ── PR-8 · Responses parallel_tool_calls + verbosity ────────────────
+    // ── Responses parallel_tool_calls + verbosity ────────────────
 
-    /// PR-8: Responses `parallel_tool_calls=false` when Anthropic
+    /// Responses `parallel_tool_calls=false` when Anthropic
     /// `tool_choice.disable_parallel_tool_use=true`. Same logic as Chat
-    /// path; ResponsesRequest.parallel_tool_calls was modeled in PR-1,
-    /// this PR wires the injection.
+    /// path; conversion injects the field.
     #[test]
     fn responses_request_disable_parallel_tool_use_maps_to_parallel_tool_calls_false() {
         let req: MessagesRequest = serde_json::from_value(json!({
@@ -2774,9 +2771,8 @@ mod tests {
         assert_eq!(out.parallel_tool_calls, Some(false));
     }
 
-    /// PR-8: Responses `text.verbosity` is injected when
-    /// `output_config.verbosity` is set (plan v0.7 P1-3 dual-path).
-    /// Verbatim passthrough.
+    /// Responses `text.verbosity` is injected when
+    /// `output_config.verbosity` is set, as a verbatim passthrough.
     #[test]
     fn responses_request_verbosity_injected_into_text_extra() {
         let req: MessagesRequest = serde_json::from_value(json!({
@@ -2790,7 +2786,7 @@ mod tests {
         assert_eq!(out.extra["text"]["verbosity"], "high");
     }
 
-    /// PR-8: when no verbosity is set, the wire stays absent under
+    /// When no verbosity is set, the wire stays absent under
     /// `text` (don't inject an empty object either).
     #[test]
     fn responses_request_verbosity_absent_when_unset() {

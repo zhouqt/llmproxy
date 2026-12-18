@@ -598,7 +598,7 @@ impl Provider for OpenAiCompatProvider {
     /// the `response_format` downgrade retry below, and the per-request
     /// outbound identity. The reasoning-echo strip does not apply: a
     /// Responses request has no assistant `reasoning_content` history to
-    /// strip (D13).
+    /// strip.
     async fn responses_complete(
         &self,
         req: &crate::responses::ResponsesRequest,
@@ -1246,7 +1246,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Wire-level matcher + wire fixtures shared with openai_responses
-    /// (PR-10 consolidated them into crate::test_support).
+    /// (consolidated into crate::test_support).
     use crate::test_support::{
         cache_request_with, chat_response, openai_request as request, JsonFieldAbsent,
     };
@@ -1952,7 +1952,7 @@ mod tests {
     #[test]
     fn can_serve_model_accepts_anything_when_rewrite_is_empty() {
         // An empty model_rewrite means "this provider exposes its own
-        // model catalog; pass names through verbatim" — see fix-R11.
+        // model catalog; pass names through verbatim".
         let p = provider_with_rewrite(HashMap::new());
         assert!(p.can_serve_model("any-random-name"));
         assert!(p.can_serve_model("claude-sonnet-4.5"));
@@ -2158,7 +2158,7 @@ mod tests {
             .unwrap();
     }
 
-    /// T19: P1-4 — the openai_compat SSE malformed-line debug log uses
+    /// The openai_compat SSE malformed-line debug log uses
     /// `crate::util::summarize_for_log` so an HTML error page (e.g.
     /// Copilot 502) does not dump a full document into the log output.
     #[test]
@@ -2591,7 +2591,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_strips_and_retries() {
-        // C1: first 400 (reasoning_content wording) + second 200 → the proxy
+        // First 400 (reasoning_content wording) + second 200 → the proxy
         // strips the reasoning signals from the SAME request and retries once
         // (wiremock expect(2)). The retried body must keep the full message
         // structure (3 messages, assistant content == "previous answer", user
@@ -2672,11 +2672,11 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_surfaces_second_attempt_body() {
-        // C2: both attempts return the reasoning-echo 400. The proxy strips
+        // Both attempts return the reasoning-echo 400. The proxy strips
         // and retries exactly once (expect(2)), then surfaces the SECOND
         // attempt's raw body verbatim — not the first, not a friendly
         // envelope. The retried body is captured and asserted with the same
-        // "only reasoning signals stripped" checks as C1.
+        // "only reasoning signals stripped" checks.
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_for_responder = captured.clone();
@@ -2751,7 +2751,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_does_not_strip_non_reasoning_400() {
-        // C3: a non-reasoning 400 ("model not found") on a request that DOES
+        // A non-reasoning 400 ("model not found") on a request that DOES
         // carry reasoning_effort must NOT trigger strip-and-retry — the
         // two-substring gate rejects it — so the upstream is hit exactly once
         // (expect(1)) and the raw body passes through verbatim.
@@ -2789,7 +2789,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_success_path_with_reasoning_effort_unchanged() {
-        // C4: a plain 200 success on a thinking request keeps the existing
+        // A plain 200 success on a thinking request keeps the existing
         // behavior — exactly one request, reasoning_effort present on the
         // wire, normal response conversion. Strip-and-retry must not fire on
         // a success.
@@ -3093,7 +3093,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_downgrades_and_retries() {
-        // G1: first 400 (response_format ... unavailable) + second 200 → the
+        // First 400 (response_format ... unavailable) + second 200 → the
         // proxy downgrades `response_format` from json_schema to json_object
         // and retries once (wiremock expect(2)). The retried body must keep
         // the full message structure and carry the new response_format.
@@ -3161,7 +3161,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_surfaces_second_attempt_body() {
-        // G2: both attempts return the response_format 400. The proxy
+        // Both attempts return the response_format 400. The proxy
         // downgrades and retries exactly once (expect(2)), then surfaces
         // the SECOND attempt's body verbatim — not the first.
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3233,7 +3233,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_does_not_retry_other_400() {
-        // G3: a non-matching 400 (no "response_format" / no "unavailable"
+        // A non-matching 400 (no "response_format" / no "unavailable"
         // substring) must NOT trigger the downstream retry — the
         // two-substring gate rejects it. Wiremock counter == 1, raw body
         // passes through verbatim.
@@ -3271,7 +3271,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_both_reasoning_echo_and_format_downgrade_cascade() {
-        // G4: a request carrying BOTH thinking history AND json_schema
+        // A request carrying BOTH thinking history AND json_schema
         // format hits a 400 with reasoning_echo wording first, then a
         // 400 with response_format wording, then 200. The retry loop must
         // cascade: strip reasoning → downgrade response_format → succeed.
@@ -3613,8 +3613,8 @@ mod tests {
     /// that would 400 the strict upstream. Empty-list case is covered
     /// by `complete_omits_provider_field_on_non_openrouter_api_base`
     /// above; this test exercises the *non-empty* list specifically.
-    /// (Plan: "non-empty + non-OpenRouter host → no injection + startup
-    /// warn"; we assert the wire-side guarantee directly.)
+    /// (non-empty + non-OpenRouter host → no injection + startup warn;
+    /// this test asserts the wire-side guarantee directly.)
     #[tokio::test]
     async fn complete_omits_provider_when_nonempty_and_not_openrouter() {
         let server = MockServer::start().await;
@@ -3682,8 +3682,8 @@ mod tests {
     /// `provider_ignore` must survive the strip-and-retry loop: when
     /// the upstream first 400s on reasoning-echo wording and then 200s,
     /// the second attempt's body must still carry
-    /// `provider: {ignore:[…]}`. (Tests the plan's §6.1 guarantee that
-    /// the retry downgrades don't clear `extra` keys.)
+    /// `provider: {ignore:[…]}`. Retry downgrades must not clear
+    /// `extra` keys.
     #[tokio::test]
     async fn complete_provider_ignore_survives_reasoning_strip_retry() {
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3751,7 +3751,7 @@ mod tests {
     /// rewrites `extra.response_format` from json_schema to
     /// json_object, but must not touch `extra.provider` — otherwise
     /// the retry request loses the ignore list and OpenRouter routes
-    /// to the excluded backend on the second attempt. (Plan §5.2.)
+    /// to the excluded backend on the second attempt.
     #[tokio::test]
     async fn complete_provider_ignore_survives_response_format_downgrade_retry() {
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3914,8 +3914,7 @@ mod tests {
     // `provider_allow` is the allowlist half of the same `provider` object
     // `provider_ignore` writes (OpenRouter's wire field is `only`). Both
     // lists are forwarded verbatim into ONE `provider` key; the proxy
-    // never computes their intersection locally. See
-    // plans/openrouter-provider-allow-plan.md §1.4 for why.
+    // never computes their intersection locally.
 
     /// `provider_allow` + `is_openrouter=true` → wire body carries
     /// `provider: {only: [...]}`.

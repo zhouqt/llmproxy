@@ -104,14 +104,13 @@ impl StreamTranslator {
                     out.extend(self.push_thinking_delta(reasoning));
                 }
             }
-            // PR-7 (refusal inbound, Chat stream): map ChunkDelta.refusal
-            // (OpenAI spec field, modeled in PR-6a) to the same text-
-            // delta path as `content`. The Anthropic wire has no refusal-
-            // specific delta; clients read it as text, and the
+            // Map ChunkDelta.refusal (OpenAI spec field) to the same
+            // text-delta path as `content`. The Anthropic wire has no
+            // refusal-specific delta; clients read it as text, and the
             // `content_filter → refusal` stop_reason (set by the
             // terminal event) tells Claude Code to treat it as a refusal
-            // rather than user content. Parity with PR-5 (Responses
-            // refusal inbound).
+            // rather than user content. Same as Responses refusal
+            // inbound.
             if let Some(refusal) = &choice.delta.refusal {
                 if !refusal.is_empty() {
                     out.extend(self.push_text_delta(refusal));
@@ -160,8 +159,8 @@ impl StreamTranslator {
         out.extend(self.close_open_blocks());
 
         // Tool calls win over a *completed* turn's reason (same rule as
-        // the non-streaming converter and the Responses translator's T1
-        // fix): a `tool_use` block with stop_reason `end_turn` is
+        // the non-streaming converter and the Responses translator): a
+        // `tool_use` block with stop_reason `end_turn` is
         // ignored by Claude Code. A truncated (`max_tokens`) or filtered
         // (`refusal`) turn keeps its reason -- the tool call is partial
         // and must not be executed.
@@ -177,7 +176,7 @@ impl StreamTranslator {
         };
 
         let usage = self.final_usage.as_ref().map(|u| {
-            // PR-11: build_usage consolidates cached + reasoning
+            // Build_usage consolidates cached + reasoning
             // (OpenAI read keys) → Anthropic write keys.
             let cached = u
                 .prompt_tokens_details
@@ -1412,9 +1411,9 @@ mod tests {
         assert!(second.is_empty());
     }
 
-    // ── PR-6b · output_tokens_details.thinking_tokens (Chat stream) ──
+    // ── output_tokens_details.thinking_tokens (Chat stream) ──
 
-    /// PR-6b: chat-stream finalize() must forward `reasoning_tokens` as
+    /// Chat-stream finalize() must forward `reasoning_tokens` as
     /// `thinking_tokens` (Anthropic write key) when the chunk carries
     /// it, and omit the field entirely when absent or zero.
     #[test]
@@ -1528,15 +1527,13 @@ mod tests {
         );
     }
 
-    // ── PR-7 · Chat refusal inbound (streaming) ─────────────────────────
+    // ── Chat refusal inbound (streaming) ─────────────────────────
 
-    /// PR-7 (refusal inbound, Chat stream): `ChunkDelta.refusal` (OpenAI
-    /// spec field, modeled in PR-6a) must route through the same
-    /// text-delta path as `content`. The terminal `finish_reason=
-    /// "content_filter"` flips `map_stop_reason` to `"refusal"` (PR-7
-    /// content_filter→refusal change), so Claude Code sees the
-    /// combined signal: text body containing the refusal + stop_reason
-    /// `refusal`.
+    /// `ChunkDelta.refusal` (OpenAI spec field) must route through the
+    /// same text-delta path as `content`. The terminal
+    /// `finish_reason="content_filter"` flips `map_stop_reason` to
+    /// `"refusal"`, so Claude Code sees the combined signal: text body
+    /// containing the refusal + stop_reason `refusal`.
     #[test]
     fn chat_stream_refusal_routes_through_text_delta() {
         use crate::openai::{ChunkChoice, ChunkDelta};
@@ -1575,7 +1572,7 @@ mod tests {
         );
 
         // A terminal chunk with finish_reason=content_filter flips the
-        // stop_reason to `refusal` (PR-7 content_filter → refusal).
+        // stop_reason to `refusal`.
         let term = crate::openai::ChatChunk {
             id: Some("chatcmpl-rf2".into()),
             object: "chat.completion.chunk".into(),

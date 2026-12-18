@@ -196,8 +196,8 @@ impl ResponsesFromChatTranslator {
     ///
     /// Safe to call twice and safe to call on an empty stream (no chunk
     /// ever arrived): the response is started and completed with no
-    /// output, which is the tolerant behaviour the plan requires for an
-    /// EOF without `[DONE]`.
+    /// output, which is the tolerant behaviour required for an EOF
+    /// without `[DONE]`.
     pub fn finalize(&mut self) -> Vec<ResponsesStreamEvent> {
         if self.finalized {
             return Vec::new();

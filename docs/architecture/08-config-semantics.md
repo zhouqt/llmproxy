@@ -34,8 +34,8 @@ parses into `serde_json::Value`.
 `output_config.effort` (explicit) or `thinking.budget_tokens` (derived:
 ≥8000→high, ≥2000→medium, else low) → `reasoning_effort` on Chat Completions,
 `reasoning: {type:"enabled", effort}` on Responses. Passthrough forwards
-`output_config`/`thinking` verbatim. Known gaps tracked in
-`plans/model-effort-forwarding.md`.
+`output_config`/`thinking` verbatim. Known gaps remain for
+provider-specific effort forwarding.
 
 ### `thinking_when_absent`
 
@@ -55,8 +55,8 @@ sends) passes through untouched. If upstream 400s and the error blames the
 injected parameter (`thinking`, or `output_config`/`effort`), that field is
 dropped and retried once (stream is safe: 400 precedes SSE bytes).
 
-OpenAI-family providers need a different mechanism (`reasoning_effort:"none"`) —
-deferred, see `plans/feat-disable-thinking-when-absent.md` §3.7.
+OpenAI-family providers need a different mechanism (`reasoning_effort:"none"`)
+and do not support this key.
 
 ### Anthropic passthrough thinking retry
 
@@ -132,7 +132,7 @@ Available on both `openai_compat` and `anthropic` provider types; injected
 before any retry loop so it survives strip-think / strip-reasoning passes.
 
 The block **replaced** the former top-level `provider_allow` / `provider_ignore`
-keys (no alias: a stale config refuses to start, plan §3.3); `only`/`ignore` are
+keys (no alias: a stale config refuses to start); `only`/`ignore` are
 OpenRouter's own keywords.
 
 Startup errors: an empty block, an empty list, a blank/duplicate slug,

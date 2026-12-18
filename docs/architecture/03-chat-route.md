@@ -26,7 +26,7 @@ POST /v1/chat/completions (OpenAI Chat Completions shape, raw JSON)
 only for `model` via `model_rewrite`, `stream`, and — streaming only —
 `stream_options.include_usage` when the client did not specify it), plus
 provider-owned outbound fixes: OpenRouter `provider` injection, Copilot's raw
-PR-9 strip, identity headers and Copilot's token refresh. `openai_responses` and
+high-risk field strip, identity headers and Copilot's token refresh. `openai_responses` and
 `anthropic` inherit the trait default `ChatProtocolUnsupported` and are skipped;
 a gateway serves it only through an `api: chat` side (an `api: responses` side or
 an anthropic-only gateway is a skip).

@@ -20,8 +20,6 @@
 //! level under the `axum::rejection` target, which the default
 //! `RUST_LOG=llmproxy=info` filter drops. An inbound 4xx was
 //! therefore invisible to the operator.
-//!
-//! See fix-R4 in docs/TEST_ISSUES.md.
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequest, FromRequestParts, Query, Request};

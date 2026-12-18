@@ -21,7 +21,7 @@ use serde::Serialize;
 /// Detect "this upstream cannot serve the requested model" responses
 /// that arrive at runtime as a 400/404 `Upstream` error. Used by the
 /// router to skip such providers instead of returning the error to the
-/// client — see fix-R11 in docs/TEST_ISSUES.md.
+/// client.
 ///
 /// Heuristic: a 400 or 404 whose body *names the model in the same
 /// breath as the failure* — `model_not_*` codes, "model not found",
@@ -75,8 +75,8 @@ fn is_model_unsupported(err: &ProxyError) -> bool {
 /// 413/415/422 are deterministic client faults: the same request would
 /// be rejected by every provider in the chain the same way. They must
 /// surface to the client without a cooldown and without failing over;
-/// a FastAPI-style 422 whose `loc` names "model" used to be mistaken
-/// for a model-catalog mismatch and bench the provider (plan D9a).
+/// a FastAPI-style 422 whose `loc` names "model" must not be mistaken
+/// for a model-catalog mismatch and bench the provider.
 fn is_deterministic_client_fault(err: &ProxyError) -> bool {
     matches!(err, ProxyError::Upstream { status: 413 | 415 | 422, .. })
 }
@@ -105,10 +105,11 @@ pub struct Router {
 /// - `Failed`: an upstream call actually fired and returned a
 ///   cooldownable error (or a runtime model-unsupported 400). `body`
 ///   is the truncated, sanitized upstream body.
-/// - `LocalSkip::Cooldown`: the provider was skipped before any HTTP
-///   call because it was already on cooldown.
-/// - `LocalSkip::ModelUnmapped`: the provider was skipped because its
-///   `model_rewrite` table doesn't include the requested model.
+/// - `LocalSkip` with `LocalSkipReason::Cooldown`: the provider was
+///   skipped before any HTTP call because it was already on cooldown.
+/// - `LocalSkip` with `LocalSkipReason::ModelUnmapped`: the provider
+///   was skipped because its `model_rewrite` table doesn't include
+///   the requested model.
 ///
 /// `body` is captured at the push site (see `truncate_for_log` in
 /// `crate::util`); the cap exists so a 100 KiB Cloudflare page in the
@@ -183,12 +184,14 @@ pub enum FailReason {
     /// At least one `RouteStep::Failed` was recorded — a real upstream
     /// call returned an error.
     Upstream,
-    /// Every step was `LocalSkip::Cooldown` — no upstream call fired.
+    /// Every step was `LocalSkip` with `LocalSkipReason::Cooldown` — no
+    /// upstream call fired.
     Cooldown,
-    /// Every step was `LocalSkip::ModelUnmapped` — no upstream call
-    /// fired (configuration gap).
+    /// Every step was `LocalSkip` with `LocalSkipReason::ModelUnmapped` —
+    /// no upstream call fired (configuration gap).
     ModelSkip,
-    /// Every step was `LocalSkip::Throttled` — the chain's client-side
+    /// Every step was `LocalSkip` with `LocalSkipReason::Throttled` — the
+    /// chain's client-side
     /// rate limiters could not admit the request within `max_wait`.
     /// No upstream call fired and no cooldown was recorded.
     Throttled,
@@ -260,7 +263,7 @@ impl RouteStep {
 /// `crate::util::truncate_for_log` at the push site so a 100 KiB
 /// Cloudflare HTML page never reaches the WARN line. 4 KiB is the
 /// empirical "human-scannable upper bound" — anything longer was
-/// unreadable on the operator side anyway (plan §Phase 1 commit 7).
+/// unreadable on the operator side anyway.
 const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 
 /// Short bench for transient upstream/transport failures.
@@ -306,15 +309,15 @@ impl FailureCooldown {
 /// place: the cooldown check, the configured-name check and the
 /// model-mapping check are the same for all four paths.
 enum ChainEntry {
-    /// The provider is on cooldown. A `LocalSkip::Cooldown` step was
-    /// recorded.
+    /// The provider is on cooldown. A `LocalSkip` step with
+    /// `LocalSkipReason::Cooldown` was recorded.
     Cooling,
     /// The chain names a provider that is not configured. No step is
     /// recorded: an unknown name is a configuration bug, not a routing
     /// event (the pre-existing behaviour).
     Unknown,
     /// The provider's `model_rewrite` excludes the requested model. A
-    /// `LocalSkip::ModelUnmapped` step was recorded.
+    /// `LocalSkip` step with `LocalSkipReason::ModelUnmapped` was recorded.
     Unmappable,
     /// Ready to dispatch.
     Ready(SharedProvider),
@@ -398,8 +401,7 @@ fn classify_provider_error(err: &ProxyError) -> Option<ProtocolSkipReason> {
         // `Schema` is produced by the Responses→Chat conversion (a
         // schema that cannot be strictified). It is provider-specific:
         // a passthrough provider in the same chain can still serve the
-        // request verbatim, so this is a local skip, not a chain abort
-        // (plan D4).
+        // request verbatim, so this is a local skip, not a chain abort.
         ProxyError::Schema(_) => Some(ProtocolSkipReason::NotConvertible),
         _ => None,
     }
@@ -528,8 +530,7 @@ pub fn format_attempts_header(steps: &[RouteStep], served_by: Option<&str>) -> O
 }
 
 /// Serialized health state of a single provider for the `/admin/status`
-/// endpoint. Deliberately only two values — see
-/// `plans/provider-status-endpoint.md`. The proxy does not actively
+/// endpoint. Deliberately only two values. The proxy does not actively
 /// probe upstreams, so `CoolingDown` means "a cooldownable failure is
 /// still inside its TTL window (the router will skip this provider)",
 /// NOT a broader "unavailable" claim; consumers render it as 🔴.
@@ -742,7 +743,7 @@ impl Router {
         // Providers with a non-empty model_rewrite only accept names
         // that are keys in their table. Skip them here so we don't
         // forward an unmapped name upstream (which would surface as
-        // a misleading 400 and break the fallback chain) — see fix-R11.
+        // a misleading 400 and break the fallback chain).
         if !provider.can_serve_model(model) {
             tracing::debug!(
                 provider = name,
@@ -909,7 +910,7 @@ impl Router {
             // the requested model (HTTP 400 + body that mentions the
             // model). Treat it like a cooldownable error so the router
             // advances to the next provider instead of failing the whole
-            // request — see fix-R11. Use a short cooldown because the
+            // request. Use a short cooldown because the
             // upstream's view of its model catalog could change, but
             // record the attempt so the operator can see *why* this
             // provider was skipped.
@@ -1081,7 +1082,7 @@ impl Router {
 
             // `max_total` only counts real upstream calls (RouteStep::Failed).
             // Local skips (cooldown / model_rewrite miss) have no upstream
-            // cost and shouldn't trip the budget — plan §Phase 1.
+            // cost and shouldn't trip the budget.
             let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
             if failed_count >= max_total {
                 break;
@@ -1119,8 +1120,8 @@ impl Router {
         // fired a request, so no `last_error` exists and the 503 names
         // both possible causes ("cooling down or locally throttled").
         // The skipped chain is carried so the terminal WARN / /admin/usage
-        // row can show which providers were skipped and why (plan
-        // empty-slice semantics).
+        // row can show which providers were skipped and why (empty-slice
+        // semantics).
         Err(ProxyError::AllProvidersCoolingDown {
             model: model.name.clone(),
             attempts: std::mem::take(&mut attempts),
@@ -3005,8 +3006,7 @@ mod tests {
         // When every candidate provider is on cooldown, the router must
         // fail fast with 503 + Retry-After instead of calling the
         // soonest-expiring provider (which would just trip another
-        // cooldown and hand the client a generic 5xx) — see fix-R7
-        // in docs/TEST_ISSUES.md.
+        // cooldown and hand the client a generic 5xx).
         let router = build_test_router();
         let model = router.find_model("m").unwrap();
         router
@@ -3196,8 +3196,8 @@ mod tests {
     /// Streaming twin of `falls_back_on_429`: a 402 returned by primary's
     /// `stream()` before any bytes flow must (a) be recorded as a
     /// cooldownable attempt and (b) advance the router to backup. This
-    /// covers the copilot-402 plan's claim that `Router::stream()` uses
-    /// the same classification as `Router::complete()`.
+    /// verifies that `Router::stream()` uses the same classification as
+    /// `Router::complete()`.
     #[tokio::test]
     async fn stream_falls_back_on_402_quota() {
         let mut providers = HashMap::new();
@@ -3306,8 +3306,7 @@ mod tests {
     /// 403 must surface immediately and NOT enter cooldown — without
     /// this, a non-quota authorization failure could silently mask a
     /// policy misconfiguration by chaining the request to a provider
-    /// with different access controls. See copilot-402 plan: do not add
-    /// 403 globally.
+    /// with different access controls. Do not cooldown 403 globally.
     #[tokio::test]
     async fn stream_surfaces_403_without_cooldown() {
         let mut providers = HashMap::new();
@@ -3858,8 +3857,7 @@ mod tests {
         // When all providers are cooling down, the router must return
         // AllProvidersCoolingDown with retry_after_secs equal to the
         // soonest-remaining cooldown — here primary expires first, so
-        // the value comes from primary's 5s window. See fix-R7 in
-        // docs/TEST_ISSUES.md.
+        // the value comes from primary's 5s window.
         let router = build_test_router();
         let model = router.find_model("m").unwrap();
         router
@@ -3894,7 +3892,7 @@ mod tests {
         // When every candidate actually fires and returns an upstream
         // error, the router must surface the last one as
         // AllProvidersFailed (not AllProvidersCoolingDown) so operators
-        // can see the real cause — see fix-B in TEST_ISSUES.md.
+        // can see the real cause.
         let mut providers = HashMap::new();
         for name in ["primary", "backup"] {
             providers.insert(
@@ -4260,7 +4258,7 @@ mod tests {
 
     /// A provider that accepts a fixed allow-list of model names; every
     /// other model is rejected at dispatch time via `can_serve_model`.
-    /// Used by the R11 chain-skip tests.
+    /// Used by the chain-skip tests.
     struct RestrictedMockProvider {
         name: String,
         allowed: Vec<String>,
@@ -4391,7 +4389,7 @@ mod tests {
     async fn complete_skips_provider_that_cannot_serve_model_and_uses_next() {
         // Primary has a model_rewrite that excludes `m-allowed-1`.
         // Backup accepts it. The router must skip primary without
-        // calling it and succeed on backup — see fix-R11.
+        // calling it and succeed on backup.
         let (router, primary_count, backup_count) =
             build_restricted_router(vec!["other-model".into()], vec![]);
         let model = router.find_model("m").unwrap();
@@ -4411,8 +4409,8 @@ mod tests {
             "primary must be skipped, not called"
         );
         assert_eq!(backup_count.load(Ordering::SeqCst), 1);
-        // Skipped provider recorded as RouteStep::LocalSkip::ModelUnmapped
-        // (no upstream call fired against it). See plan §Phase 1 commit 2.
+        // Skipped provider recorded as RouteStep::LocalSkip with ModelUnmapped
+        // (no upstream call fired against it).
         assert!(
             attempts.iter().any(|s| matches!(
                 s,
@@ -4434,7 +4432,7 @@ mod tests {
         // Both providers have a rewrite that excludes `m-bad`. The router
         // must surface a 400-level BadRequest so the operator sees that
         // the configuration gap (not a transient upstream failure) is the
-        // cause — see fix-R11.
+        // cause.
         let (router, primary_count, backup_count) =
             build_restricted_router(vec!["unrelated-a".into()], vec!["unrelated-b".into()]);
         let model = router.find_model("m").unwrap();
@@ -4588,7 +4586,7 @@ mod tests {
         assert_eq!(provider.name(), "backup");
         // The streaming twin of `complete_skips_provider_...`:
         // primary is unmappable, so it's recorded as a
-        // RouteStep::LocalSkip::ModelUnmapped and never called.
+        // RouteStep::LocalSkip with LocalSkipReason::ModelUnmapped and never called.
         assert!(
             attempts.iter().any(|s| matches!(
                 s,
@@ -4754,7 +4752,7 @@ mod tests {
     /// A mock provider that always returns an upstream 400 whose body
     /// looks like a model-unsupported envelope (e.g. Copilot rejecting
     /// `claude-sonnet-4.5`). The router must treat this as a
-    /// "skip this provider, try the next one" signal — see fix-R11.
+    /// "skip this provider, try the next one" signal.
     struct ModelUnsupportedProvider {
         name: String,
         body: String,
@@ -4798,7 +4796,7 @@ mod tests {
     #[tokio::test]
     async fn complete_skips_provider_returning_runtime_model_unsupported() {
         // Primary returns 400 + model_not_supported body. The router must
-        // skip it and try backup. Backup succeeds. — see fix-R11.
+        // skip it and try backup. Backup succeeds.
         let primary = Arc::new(ModelUnsupportedProvider {
             name: "primary".into(),
             body: r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#.into(),
@@ -4896,7 +4894,7 @@ mod tests {
         // the router must record the attempt, cool the primary down, and
         // fall back to the backup's stream. Covers router.rs stream()
         // is_model_unsupported branch (the 400 skip on the streaming path)
-        // AND ModelUnsupportedProvider::stream. — see fix-R11.
+        // AND ModelUnsupportedProvider::stream.
         let primary = Arc::new(ModelUnsupportedProvider {
             name: "primary".into(),
             body: r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#.into(),
@@ -5265,7 +5263,7 @@ mod tests {
         Router::new(Arc::new(cfg), providers, CooldownCache::new())
     }
 
-    // --- OpenAI Responses chain walk (Phase 2) -------------------------
+    // --- OpenAI Responses chain walk -----------------------------------
 
     /// A provider whose `responses_complete`/`responses_stream` behaviour
     /// is configurable: it either serves the request, skips it for a
@@ -5637,7 +5635,7 @@ mod tests {
         let limiter = router.rate_limits.get("primary").expect("configured");
         assert_eq!(limiter.charged_tokens(), 0);
     }
-    // ─── provider_routing: 503 warning (plan §6.1) ────────────────────
+    // ─── provider_routing: 503 warning ────────────────────────────────
 
     /// A router whose primary fails with `status`, optionally carrying a
     /// `provider_routing` block on an OpenRouter host.
@@ -6705,7 +6703,7 @@ mod tests {
     /// A schema the Responses→Chat conversion cannot strictify is a
     /// provider-specific failure: a passthrough provider in the same
     /// chain can still serve the request. It must be a local skip, never
-    /// a chain abort (plan D4).
+    /// a chain abort.
     #[test]
     fn a_schema_failure_is_classified_as_a_not_convertible_skip() {
         let err = ProxyError::Schema(crate::conversion::util::SchemaError {
@@ -6890,7 +6888,7 @@ mod tests {
     async fn systemone_chain_aborts_on_a_model_blamed_422_without_cooldown() {
         // A real FastAPI validation body: `loc` contains the quoted token
         // `"model"`, which `is_model_unsupported` matches. The route must
-        // still abort — no cooldown, no fallback (plan D9a).
+        // still abort — no cooldown, no fallback.
         let body = r#"{"detail":[{"type":"string_type","loc":["body","model"],"msg":"Input should be a valid string"}]}"#;
         let primary =
             Arc::new(SystemOneMockProvider::failing_with_body("primary", 422, body));

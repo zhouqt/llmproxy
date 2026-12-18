@@ -12,7 +12,7 @@
 //! this matches GPT/Claude BPE output for English to within a few
 //! tokens. For non-Latin scripts the count drifts more, but those
 //! inputs are also where the client probably wants a "rough estimate"
-//! anyway. See fix-R5 in docs/TEST_ISSUES.md.
+//! anyway.
 
 use serde_json::Value;
 

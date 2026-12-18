@@ -49,7 +49,7 @@
 # the container's tmpfs at /run/llmproxy/llmproxy.env and the proxy reads
 # it from there — so the plaintext key never sits in the container's
 # process environment (`podman inspect` would show it there) and never
-# lands in an image layer. See plans/feat-vault-secret-backend.md.
+# lands in an image layer. See docs/tpm-sealed-secrets-deploy.md.
 #
 # Use a directory of your own under /run: podman reserves /run/secrets
 # (and /run/.containerenv) for its own per-container mounts, and with a
@@ -573,8 +573,7 @@ providers:
     # OpenAI-family providers (openai_compat / openai_responses) do NOT
     # support this key: their equivalent is `reasoning_effort:"none"` /
     # `reasoning:{effort:"none"}`, which has a different (and
-    # model-dependent) support matrix. See
-    # plans/feat-disable-thinking-when-absent.md §3.7.
+    # model-dependent) support matrix.
     # thinking_when_absent: omit
 
   - name: minimax

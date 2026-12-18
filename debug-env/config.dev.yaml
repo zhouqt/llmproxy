@@ -23,8 +23,7 @@ providers:
   # ── mock providers (debug-env/mock-upstream/mock_server.py) ──────────
   # api_base uses ${VAR:-default} so the same file works for both
   # `cargo run` (default 127.0.0.1) and `docker-compose.perf.yaml`
-  # (env sets MOCK_BASE=http://mock:9000). No trailing slash on MOCK_BASE
-  # (see plans/debug-env-mock-perf.md §7.2).
+  # (env sets MOCK_BASE=http://mock:9000). No trailing slash on MOCK_BASE.
   # model_rewrite left empty = any model name passes through verbatim.
   - name: mock_anthropic
     type: anthropic
@@ -54,7 +53,7 @@ models:
     cooldown_seconds: 300
     max_retries_per_provider: 2
 
-  # ── mock models (one per dialect chain; see plan §8.1) ───────────────
+  # ── mock models (one per dialect chain) ───────────────────────────────
   - name: mock-anthropic
     primary: mock_anthropic
     cooldown_seconds: 5

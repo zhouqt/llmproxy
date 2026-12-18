@@ -1,9 +1,7 @@
 # Auto mode server-side review (`auto_mode_review`)
 
 This document explains how llmproxy answers Claude Code auto mode's safety review requests on
-behalf of the upstream backend. For the design background and all empirical findings see
-`plans/20261214-140848-feat-auto-mode-review.md` (working notes, not committed); this document is
-the operator-facing reference.
+behalf of the upstream backend, and is the operator-facing reference.
 
 ## Background
 

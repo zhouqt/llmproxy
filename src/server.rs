@@ -109,7 +109,7 @@ async fn messages_handler(
 
 async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Response> {
     // StartedAt must be captured before find_model so even an
-    // "unknown model" early-return can record a row (Review #11).
+    // "unknown model" early-return can record a row.
     // The model label is what we have, so use it directly with no
     // resolved provider — `served_by` is None on this path.
     let start = StartedAt::now();
@@ -117,7 +117,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     let model_cfg = match state.router.find_model(&req.model) {
         Some(c) => c.clone(),
         None => {
-            // Phase 2: emit `request started` even on the 4xx path so
+            // Emit `request started` even on the 4xx path so
             // operators see every request that reached the handler.
             // Without this, unknown-model requests vanish from the
             // log entirely (only the terminal 400 surfaces). The
@@ -147,7 +147,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         }
     };
 
-    // Phase 2: emit `request started` on the success path. Placed
+    // Emit `request started` on the success path. Placed
     // BEFORE any router call so a long fallback chain can't push the
     // start line past the finish line in the log tail. `provider` is
     // the *intended* primary (not the eventual `served_by`) so the
@@ -166,7 +166,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     // then strip the field from the outbound body. Local synthesis owns
     // the verdicts; forwarding the field would only invite a compat
     // backend to 400 it, and an upstream 400 that names the safeguard
-    // makes the client retire the whole beta for the session (plan §7).
+    // makes the client retire the whole beta for the session.
     // With the feature off (or no safeguard on the request) the body
     // moves byte-identical to before.
     let review = crate::auto_mode::ReviewPlan::capture(
@@ -198,9 +198,8 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             Err(e) => {
                 // Router-level failure (e.g. AllProvidersCoolingDown)
                 // must still leave a row in /admin/usage — without
-                // this, the failure case disappears from rollups
-                // (Review #11). Carry the per-provider attempts so the
-                // row shows who failed (review final round C3).
+                // this, the failure case disappears from rollups. Carry
+                // the per-provider attempts so the row shows who failed.
                 let failed = extract_failed_providers(&e);
                 let is_all_providers_failed = matches!(
                     e,
@@ -222,11 +221,10 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
                 return Err(e);
             }
         };
-        // Commit 5: the streaming path no longer emits its own
-        // `request completed` INFO line — that vocabulary is now
-        // reserved for the non-streaming handler below. The streaming
-        // terminal lines (`streaming fallback` / `streaming completed`
-        // / `streaming aborted`) are emitted from `stream_response` /
+        // The streaming path does not emit its own `request completed`
+        // INFO line — that vocabulary is reserved for the non-streaming
+        // handler below. The streaming terminal lines (`streaming fallback` /
+        // `streaming completed` / `streaming aborted`) are emitted from `stream_response` /
         // `MappedStream::finalize_and_record` so the log order
         // mirrors the wire timeline (header → first byte → last byte
         // → done).
@@ -249,11 +247,8 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         Err(e) => {
             // Router-level failure (e.g. AllProvidersFailed) must
             // still leave a row in /admin/usage — every error path
-            // below this point calls `record_errored` already; this
-            // site used to be the lone leak (Review #5 partially
-            // addressed the post-resolution cases; #11 closes the
-            // last hole). Carry the per-provider attempts so the row
-            // shows who failed (review final round C3).
+            // below this point calls `record_errored` too. Carry the
+            // per-provider attempts so the row shows who failed.
             let failed = extract_failed_providers(&e);
             let is_all_providers_failed = matches!(
                 e,
@@ -371,7 +366,7 @@ async fn responses_handler(
             // carry upstream text, no topology header), so the
             // Anthropic-shaped `without_upstream_details` — which also
             // rewrites an `Internal` 500 into an `UpstreamText` 502 —
-            // must not run here (plan D5).
+            // must not run here.
             OpenAiError::new(e, state.expose_upstream_details)
         })
 }
@@ -380,7 +375,7 @@ async fn responses_handler(
 ///
 /// The body travels as **two views of the same JSON**: the raw
 /// [`serde_json::Value`] (what a passthrough provider forwards, patched
-/// only where the plan says so) and the typed [`ResponsesRequest`] (what
+/// only where the protocol requires it) and the typed [`ResponsesRequest`] (what
 /// the router's model lookup and the conversion path work from). Neither
 /// is derived from the other on the way out: the non-streaming body
 /// returned to the client is the upstream's own JSON with `model`
@@ -867,13 +862,13 @@ async fn systemone_inner(
 }
 
 /// Pair a monotonic `Instant` (for elapsed math) with the
-/// wall-clock `Timestamp` captured at the same moment. Review
-/// #4 forbids deriving wall-clock from `Instant` (NTP corrections
-/// and host suspend/resume would corrupt it). Review #1 caught that
-/// `start.elapsed()` was being read twice — once for `started_at`,
-/// once for `elapsed_ms` — causing `started_at + elapsed_ms > ended_at`.
-/// The pair is captured once and consumed by reference, so the
-/// monotonic read happens exactly once per record.
+/// wall-clock `Timestamp` captured at the same moment. Never derive
+/// wall-clock from `Instant` (NTP corrections and host suspend/resume
+/// would corrupt it). Capturing the pair once prevents reading
+/// `elapsed()` twice — once for `started_at`, once for `elapsed_ms`
+/// — which would allow `started_at + elapsed_ms > ended_at`. The
+/// pair is consumed by reference, so the monotonic read happens
+/// exactly once per record.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct StartedAt {
     pub instant: Instant,
@@ -889,14 +884,14 @@ impl StartedAt {
         Self { instant, wall }
     }
 
-    /// Wall-clock start of the request. Review #4: never derived from
-    /// `Instant`. This is the snapshot we took at entry.
+    /// Wall-clock start of the request. Never derived from `Instant`;
+    /// this is the snapshot taken at entry.
     pub fn started_at(&self) -> Timestamp {
         self.wall
     }
 
-    /// Milliseconds since `started_at`. Review #1: read `elapsed`
-    /// exactly once so `started_at + elapsed_ms == ended_at` (modulo
+    /// Milliseconds since `started_at`. Read `elapsed` exactly once
+    /// so `started_at + elapsed_ms == ended_at` (modulo
     /// the `as u64` truncation, which is the only acceptable
     /// rounding). Callers MUST NOT call this more than once per record.
     pub fn elapsed_ms(&self) -> u64 {
@@ -923,12 +918,11 @@ fn parse_failed_providers(attempts: &[crate::router::RouteStep]) -> Vec<String> 
 /// This is deliberately a SEPARATE filter from
 /// [`crate::router::format_attempts_header`] (which is
 /// upstream-only, for the `x-llmproxy-failed-providers` response
-/// header). Third-party policy, single source of truth for the policy: "the HTTP header's filter
-/// lives inside `router::format_attempts_header`... the `UsageRecord`
-/// `provider() != served_by` filter is inlined at the `record_errored` call site
-/// (it filters into a `Vec<String>` and passes it to `record_errored`).
-/// **The two do not share one `filter_*` function** -- different semantics, different abstractions. This comment
-/// covers and supersedes the C6 comment on current main".
+/// header). The two filters — the header's inside
+/// `router::format_attempts_header` and the `UsageRecord`
+/// `provider() != served_by` filter inlined at the `record_errored`
+/// call site — intentionally do not share one `filter_*` function:
+/// different semantics, different abstractions.
 
 const FAILED_PROVIDERS_HEADER: &str = "x-llmproxy-failed-providers";
 
@@ -1029,7 +1023,7 @@ fn filter_failed_providers_for(
 /// but keeps the structured Vec the record needs. All three
 /// router-terminal variants carry `attempts` and must surface them
 /// here so the `UsageRecord.failed_providers` rollup sees the full
-/// chain — plan §Phase 1 round-9 MINOR #1 fix.
+/// chain.
 fn extract_failed_providers(e: &ProxyError) -> Vec<String> {
     match e {
         ProxyError::AllProvidersFailed { attempts, .. } => parse_failed_providers(attempts),
@@ -1040,8 +1034,7 @@ fn extract_failed_providers(e: &ProxyError) -> Vec<String> {
 }
 
 /// Pick the `UsageRecord.provider` label for the row that
-/// `record_errored` writes on the `<router>` terminal path. Per plan
-/// §Phase 1 third-party policy (round-7 NIT #8 fix):
+/// `record_errored` writes on the `<router>` terminal path:
 ///
 /// - `AllProvidersFailed` → the **last** `RouteStep::Failed.provider`
 ///   in the chain. This is the provider whose upstream error the
@@ -1091,7 +1084,7 @@ fn extract_provider_label(e: &ProxyError) -> String {
 ///
 /// `last_error` is only attached when `fail_reason = upstream`; for
 /// `cooldown` / `model_skip` there's no real upstream body to log, so
-/// the field is absent (the schema contract per plan §Phase 1 commit 4).
+/// the field is absent (the schema contract).
 fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) {
     let (attempts, fail_reason) = match e {
         ProxyError::AllProvidersFailed { attempts, .. } => {
@@ -1106,9 +1099,9 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
             // reached after skips), both skip classes → `mixed`,
             // all cooldown → `cooldown`. An empty chain (empty model
             // chain or the admin `select_provider` path) has no steps
-            // to classify, so it defaults to `cooldown` -- the plan's empty-slice
-            // semantics round-6 decision: "AllProvidersCoolingDown + empty
-            // attempts defaults to cooldown, no upstream attempt information".
+            // to classify, so it defaults to `cooldown`: "AllProvidersCoolingDown
+            // + empty attempts defaults to cooldown, no upstream attempt
+            // information".
             let reason = crate::router::derive_fail_reason(attempts)
                 .unwrap_or(crate::router::FailReason::Cooldown);
             (attempts.as_slice(), reason.to_string())
@@ -1130,7 +1123,7 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
     };
     // `format_attempts` returns `None` for an empty chain, so the
     // `failed_providers=` field stays absent on the not-a-real-chain
-    // edge (empty model chain, admin select_provider) — commit 6's
+    // edge (empty model chain, admin select_provider) — the
     // Option-absent convention.
     let summary = format_attempts(attempts);
     if fail_reason == "upstream" {
@@ -1181,23 +1174,20 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
     }
 }
 
-/// Review #5: the non-streaming `?` paths used to short-circuit
-/// before `record()`, so an upstream that returned a stream when the
-/// client asked for JSON (or returned malformed JSON) left no row in
-/// `/admin/usage`. This helper writes an `Outcome::Errored` row at
-/// every such site so the row count matches the request count.
-/// `is_stream` mirrors the client's `stream` flag so a failed *streaming*
-/// request isn't mislabeled as non-streaming (verified in debug-env
-/// against the mock — router.stream failure rows used to say
-/// `stream: false`).
+/// Every non-streaming `?` path records before propagating. An
+/// upstream that returns a stream (or malformed JSON) when the
+/// client asked for JSON must still leave a row in `/admin/usage`,
+/// so the row count matches the request count. This helper writes
+/// an `Outcome::Errored` row at every such site. `is_stream` mirrors
+/// the client's `stream` flag so a failed *streaming* request isn't
+/// mislabeled as non-streaming.
 ///
 /// `is_all_providers_failed` is the suppression flag for the
 /// terminal-state WARN — `messages_handler`'s three all-failed paths
 /// already emit their own `all providers failed ... fail_reason=...`
 /// WARN before calling this helper. When that flag is `true`, this
-/// helper only writes the `UsageRecord` (still required by Review #11
-/// for the `/admin/usage` rollups) and skips the redundant WARN
-/// emission — plan §Phase 1 commit 3.
+/// helper only writes the `UsageRecord` (still required for the
+/// `/admin/usage` rollups) and skips the redundant WARN emission.
 fn record_errored(
     stats: &UsageStats,
     start: &StartedAt,
@@ -1226,14 +1216,14 @@ fn record_errored(
     if is_all_providers_failed {
         return;
     }
-    // Run the upstream body through `summarize_for_log` to keep
-    // multi-KB Cloudflare pages out of the log — was `reason = %reason`
-    // which emitted `status=503, body=<full Cloudflare page>` for a
-    // hundred-KiB HTML page (plan §Phase 1 commit 3).
+    // Run the upstream body through `summarize_for_log` to keep multi-KB
+    // Cloudflare pages out of the log (raw `reason = %reason` would emit
+    // `status=503, body=<full Cloudflare page>` for a hundred-KiB HTML
+    // page).
     let reason_summary = crate::util::summarize_for_log(&reason, "<empty error message>");
     // Field name `stream=` (not `is_stream=`) — keeps the operator's
     // `grep stream=` query consistent with every other log line
-    // emitted by `messages_handler`. Code review finding #2.
+    // emitted by `messages_handler`.
     tracing::warn!(
         provider,
         model,
@@ -1246,11 +1236,11 @@ fn record_errored(
 /// Render the attempt chain as `provider1:kind1,provider2:kind2` for
 /// use as a tracing field. Returns `None` when the chain is empty —
 /// the caller should skip the `failed_providers=` field entirely
-/// (commit 6's `Option`-absent convention) rather than emit a field
-/// with an empty value. The "render-once" half of commit 6: callers
-/// that need both the log field and the header derive both from a
-/// single render via [`router::format_attempts_header`] or by calling
-/// this once and reusing the result.
+/// (the `Option`-absent convention) rather than emit a field with an
+/// empty value. Callers that need both the log field and the header
+/// derive both from a single render via
+/// [`router::format_attempts_header`] or by calling this once and
+/// reusing the result.
 pub fn format_attempts(attempts: &[crate::router::RouteStep]) -> Option<String> {
     if attempts.is_empty() {
         return None;
@@ -1269,14 +1259,14 @@ pub fn format_attempts(attempts: &[crate::router::RouteStep]) -> Option<String> 
 // routes so the operator vocabulary stays identical regardless of which
 // client protocol the request came in on.
 //
-// Commit 6 Option-absent convention: `failed_providers=` appears only when
+// Option-absent convention: `failed_providers=` appears only when
 // the chain recorded something (a fallback that didn't happen must leave no
 // line-wide noise), and `last_error=` only when a real upstream fired — it
 // carries the sanitized body of the last upstream failure so the completion
 // line reads as a closed loop ("fell back to backup because primary returned
 // THIS"). A chain made only of local skips has no body to quote.
 //
-// Hot-path short-circuit (code-review finding #1/#2/#9): on the dominant
+// Hot-path short-circuit: on the dominant
 // traffic shape `attempts` is empty, and both `format_attempts` (a
 // Vec<String> + join) and `last_failed_body` (a sanitize scan) would produce
 // values the empty-chain arm discards. Skip them.
@@ -1335,42 +1325,39 @@ fn log_request_completed(
 }
 
 // ---------------------------------------------------------------------------
-// Streaming log helpers — plan §Phase 1 §3 (streaming helpers).
+// Streaming log helpers.
 //
 // All three consume the same `(model, provider, elapsed_ms)` core and only
 // vary in which optional fields they emit, so the vocabulary stays stable
 // across the three terminal events:
 //   * `log_streaming_fallback` — emitted at `stream_response` start when
 //     the router had to skip / fail providers before settling on the
-//     serving one. Only fires when `failed` is non-empty (the
-//     `Option`-absence convention from commit 6 — fallback that didn't
-//     happen has no log to leave behind).
+//     serving one. Only fires when `failed` is non-empty: fallback that
+//     didn't happen has no log to leave behind.
 //   * `log_streaming_completed` — emitted at `MappedStream::finalize`
 //     when the stream terminated cleanly (`Ready(None)`).
 //   * `log_streaming_aborted` — emitted at `MappedStream::finalize`
 //     when the stream terminated with an upstream error
-//     (`Ready(Some(Err))`) OR with a contract violation (Phase 2).
+//     (`Ready(Some(Err))`) OR with a contract violation.
 //
 // Token fields never appear on any streaming terminal log; only
-// `request completed` (non-streaming) carries them. This matches the
-// pre-Phase-1 §A.3 invariant and the explicit "no tokens" plan.
+// `request completed` (non-streaming) carries them.
 fn log_streaming_fallback(
     model: &str,
     provider: &str,
     elapsed_ms: u64,
     failed: &[crate::router::RouteStep],
 ) {
-    // Commit 6's Option-absent convention: a fallback that didn't happen
-    // has no log line. Otherwise we'd emit `failed_providers=` with an
-    // empty value, which is exactly the noise the rework is removing.
+    // A fallback that didn't happen has no log line. Otherwise we'd emit
+    // `failed_providers=` with an empty value, which is log noise.
     let summary = match format_attempts(failed) {
         Some(s) => s,
         None => return,
     };
     // `last_error` only meaningful when at least one upstream actually
     // fired — mirrors the `fail_reason=upstream` rule from the
-    // non-streaming terminal line (commit 4). Caller summarizes only
-    // when the field will actually be emitted (zero-cost when absent).
+    // non-streaming terminal line. Caller summarizes only when the
+    // field will actually be emitted (zero-cost when absent).
     let last_error = crate::router::last_failed_body(failed)
         .map(|b| crate::util::summarize_for_log(b, "<empty error message>"));
     if let Some(err) = last_error {
@@ -1449,11 +1436,11 @@ fn stream_response(
     ticket: Option<RateTicket>,
     review: Option<crate::auto_mode::ReviewPlan>,
 ) -> Response {
-    // C9: even when the router returns Ok with a non-Stream output
+    // Even when the router returns Ok with a non-Stream output
     // (a provider that ignores `stream` mode and hands back JSON),
     // the 500 guard MUST record a row — otherwise the request vanishes
-    // from /admin/usage (Review #5 spirit: every error path leaves a
-    // row). Compute failed_providers up-front so both the error row
+    // from /admin/usage (every error path leaves a row). Compute
+    // failed_providers up-front so both the error row
     // and the success stream path can share it.
     //
     // `provider_name` is the serving provider (router.stream
@@ -1472,19 +1459,17 @@ fn stream_response(
         if let Some(t) = ticket {
             t.settle(crate::router::Router::extract_output_usage_total(&output));
         }
-        // Phase 2 §3: contract-violation branch (router returned
+        // Contract-violation branch (router returned
         // `ProviderOutput::Json` for a `stream:true` request). The
         // request started line was already emitted in
         // `messages_handler`; this site must NOT emit
         // `streaming fallback` / `streaming completed` (we never
-        // reached the streaming path) — instead emit
-        // `streaming aborted (contract violation)` paired with an
-        // `ERROR` so operators can see the upstream misbehaviour, and
-        // `record_errored` writes the row (per round-2 MAJOR fix
-        // this branch still records with `is_all_providers_failed =
-        // false` so the existing
+        // reached the streaming path) — instead emit `streaming aborted
+        // (contract violation)` paired with an `ERROR` so operators can
+        // see the upstream misbehaviour, and `record_errored` writes the
+        // row with `is_all_providers_failed = false` so
         // `tests/server.rs::admin_usage_records_errored_when_stream_response_guard_fires`
-        // keeps passing).
+        // keeps passing.
         log_streaming_aborted(
             model,
             provider_name,
@@ -1513,13 +1498,12 @@ fn stream_response(
     let inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>> =
         Box::into_pin(stream);
 
-    // Commit 5: emit the streaming fallback snapshot BEFORE writing the
-    // response headers / wrapping the inner stream. Doing it here keeps
-    // log order = wire order (header → first byte → … → done) so
-    // operators see the fallback context before the first SSE event.
-    // Helper is no-op when `attempts` is empty (commit 6
-    // Option-absent convention) — no `failed_providers=` empty-string
-    // noise on the happy path.
+    // Emit the streaming fallback snapshot BEFORE writing the response
+    // headers / wrapping the inner stream. Doing it here keeps log order
+    // = wire order (header → first byte → … → done) so operators see
+    // the fallback context before the first SSE event. Helper is no-op
+    // when `attempts` is empty (the `Option`-absent convention) — no
+    // `failed_providers=` empty-string noise on the happy path.
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
@@ -1742,7 +1726,7 @@ pub struct MappedStream {
     inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
     done: bool,
     /// Whether the in-stream `event: error` may embed the upstream's
-    /// own words (audit R0). `false` replaces them with generic
+    /// own words. `false` replaces them with generic
     /// wording; the log line still carries the full text.
     expose_upstream_details: bool,
     recorder: StreamRecorder<UsageScanner>,
@@ -1818,13 +1802,10 @@ impl Stream for MappedStream {
 
 /// Encode a [`ProxyError`] as an Anthropic SSE `event: error` chunk.
 fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes {
-    // Code review finding #4: build the SSE error chunk in ONE pass.
-    // The previous shape paid for `serde_json::json!` (Value Map +
-    // nested Values) + `format!("data: {payload}")` (which calls
-    // Display on the Value, serializing it via `to_string()`) +
-    // `Bytes::from` (clones the resulting String). Now we write the
-    // JSON-shaped bytes via a single `write!` into a `BytesMut`, then
-    // freeze it once. One allocation, one walk, one conversion.
+    // Build the SSE error chunk in ONE pass: a single `write!` into a
+    // `BytesMut`, then freeze it once. Building a `serde_json::json!`
+    // value, formatting it into a String and converting to `Bytes`
+    // would allocate and walk the payload several times.
     use std::fmt::Write;
     let mut buf = bytes::BytesMut::with_capacity(96 + err.to_string().len());
     buf.extend_from_slice(b"event: error\ndata: ");
@@ -1855,7 +1836,7 @@ fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes
 /// no tool calls still receives the well-formed entry with an empty
 /// verdict map — the client only ever adds entries to it, and an
 /// absent field is what its session-pin logic treats as "the platform
-/// gave no classification" (probe F0).
+/// gave no classification".
 async fn inject_nonstreaming_verdicts(
     plan: &crate::auto_mode::ReviewPlan,
     resp: &mut MessagesResponse,
@@ -2661,9 +2642,9 @@ fn format_responses_stream_error(
 /// Build the SSE response for a `/v1/chat/completions` stream.
 ///
 /// The Chat twin of [`responses_stream_response`]: same header
-/// construction, same `x-llmproxy-failed-providers` view (full history
-/// minus the serving provider), same contract-violation guard when a
-/// provider returns JSON for a `stream: true` request.
+/// construction, same contract-violation guard when a provider returns
+/// JSON for a `stream: true` request. Its `x-llmproxy-failed-providers`
+/// header lists upstream failures only, minus the serving provider.
 fn chat_stream_response(
     provider_name: &str,
     model: &str,
@@ -3092,7 +3073,7 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
             let Some(obj) = entry.as_object_mut() else {
                 continue;
             };
-            // Invariant (plan §1.1): every aggregated entry carries the
+            // Invariant: every aggregated entry carries the
             // configured provider name in `owned_by`. Anything a provider
             // put in `owned_by` is upstream ownership — relocate it.
             if let Some(upstream) = obj.remove("owned_by") {
@@ -3220,7 +3201,7 @@ async fn all_models_handler(State(state): State<AppState>) -> impl IntoResponse 
 /// Report current health of every configured provider.
 ///
 /// The response shape is the contract for the Claude Code statusline
-/// hook — see `docs/PLANS/provider-status-endpoint.md`. Each row carries
+/// hook — see `docs/architecture/08-config-semantics.md`. Each row carries
 /// a stable machine-readable `status` keyword (`available`/`cooling_down`)
 /// that mirrors the router's own cooldown state, the provider kind label,
 /// served models, and — when cooling — the triggering upstream status and
@@ -3286,11 +3267,10 @@ async fn admin_usage_handler(
     };
 
     // 1. Single-pass query: builds both the records page AND the
-    //    rollup under one read lock with bounded allocation
-    //    (opus review #6 — the previous two-step flow cloned ALL
-    //    matching records just to keep `limit` of them). The
-    //    rollup aggregates over the FULL filtered set so `limit`
-    //    never skews totals (plan §Endpoint L591, L601).
+    //    rollup under one read lock with bounded allocation (a
+    //    single pass avoids cloning all matching records just to
+    //    keep `limit` of them). The rollup aggregates over the FULL
+    //    filtered set so `limit` never skews totals.
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT).max(1);
     let (records, rollup) = state.usage.query(
         since,
@@ -3346,7 +3326,7 @@ fn parse_rfc3339(s: &str) -> crate::error::Result<Timestamp> {
 /// or 409 if a bootstrap is already in progress, or 404 if no Copilot
 /// provider is configured. The actual device flow + token exchange runs
 /// in a spawned task; this handler returns as soon as the device code is
-/// issued so the operator can move on. See fix-R2.
+/// issued so the operator can move on.
 async fn admin_copilot_auth_handler(State(state): State<AppState>) -> Response {
     let Some(provider) = state.copilot.clone() else {
         return (
@@ -3845,7 +3825,7 @@ mod tests {
 
     #[tokio::test]
     async fn mapped_stream_records_errored_when_stream_ends_cleanly_after_inband_error() {
-        // C2 regression: a mid-stream failure arriving as an in-band
+        // A mid-stream failure arriving as an in-band
         // Anthropic `event: error` frame (responses/OAI adapters emit
         // these; see format_stream_error) terminates the byte stream
         // HEALTHILY — no transport Err, body closes normally, HTTP 200.

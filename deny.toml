@@ -5,7 +5,7 @@
 #   doing anything -- it reports things a human then has to look at. The
 #   controls that actually stop things live in the Dockerfile (network
 #   isolation for the compile step) and in Cargo.lock (byte-level pinning).
-#   See plans/harden-cargo-deps.md for the measurements behind that split.
+#   See docs/build-integrity.md for the measurements behind that split.
 #
 # What it is good for:
 #   - a dependency with a known advisory is caught automatically
