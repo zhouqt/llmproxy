@@ -13,7 +13,7 @@ Four client-facing routes share that chain walk and route **by provider protocol
 - `POST /v1/chat/completions` — OpenAI Chat Completions shape; a pure passthrough — no conversion exists on it.
 - `POST /v1/systemone` — Jev / TypeSafe System One shape (`state` + typed questions → calibrated answers); a pure passthrough, with no streaming mode and no conversion.
 
-Deep detail (request flows, wire tolerance, SSE bookkeeping, supply chain, Copilot, auto mode) lives in `docs/architecture.md`, an index of twelve small section files under `docs/architecture/`; section references (§n) throughout this file point to those sections. The Chinese operator reference for auto mode review is `docs/auto-mode-review.md`.
+Deep detail (request flows, wire tolerance, SSE bookkeeping, supply chain, Copilot, auto mode) lives in `docs/architecture.md`, an index of twelve small section files under `docs/architecture/`; section references (§n) throughout this file point to those sections. The operator reference for auto mode review is `docs/auto-mode-review.md`.
 
 ## Commands
 
@@ -48,6 +48,10 @@ Two directories, one rule each — there is no third place for a script:
 
 - **`tools/`** — build-, check- and development-time helpers, run on a developer machine or in CI: `cargo-in-container.sh` (cargo inside the pinned toolchain container), `build-image.sh`, `scan-image.sh`, `check-base-digests.py`, `check-tool-versions.py`, `lock-drift.py`, `policy-selftest.sh`, `scan-secrets.sh`, `install-hooks.sh` + `hooks/pre-commit`, and the `sandbox-canary/` probe crate. See `tools/README.md`.
 - **`deploy/`** — runtime: `entrypoint.sh` (copied into the image), `seal.sh` and `verify-image.sh` (run by an operator), `secrets/` (the sealed blob and the fallback plaintext, gitignored). See `deploy/README.md`. `docker-compose.yaml` bind-mounts `./deploy/secrets/seal`, so this layout is part of the deployment contract.
+
+### Where working notes live
+
+- **`plans/`** — design notes, plan documents, API-spec snapshots and research scratchpads. The directory is gitignored and has no place in git history: never commit plan docs, API reference dumps or spec snapshots to the repository. Product documentation belongs under `docs/`, in English.
 
 ## Architecture
 
