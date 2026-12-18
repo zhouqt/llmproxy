@@ -880,480 +880,281 @@ impl<'a> Cutoffs<'a> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderConfig {
-    GithubCopilot {
-        name: String,
-        #[serde(default = "default_vscode_version")]
-        vscode_version: String,
-        #[serde(default = "default_account_type")]
-        account_type: String,
-        /// Key used to encrypt the on-disk Copilot token store
-        /// (`github_token.json`) at rest.
-        ///
-        /// The store holds a live GitHub OAuth token and a live Copilot
-        /// API token. It lives in the `llmproxy-data` volume, which is
-        /// usually on an unencrypted host disk — so a TPM-sealed `.env`
-        /// protecting the provider keys while the token store sits in
-        /// the clear next to it is only half a story. With this key set,
-        /// the store is sealed with AES-256-GCM and the disk only ever
-        /// holds ciphertext.
-        ///
-        /// Format: **64 hex characters = 32 bytes** (generate one with
-        /// `openssl rand -hex 32`). Deliver it the same way as the
-        /// other secrets — `${LLMPROXY_TOKEN_STORE_KEY}` resolved from
-        /// the sealed `.env` through the `secrets.provider: file`
-        /// overlay.
-        ///
-        /// Unset (the default) → the store is written as plaintext
-        /// JSON, exactly as before this feature existed. A store
-        /// written in plaintext is still readable after the key is
-        /// added — the next save rewrites it encrypted.
-        #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-        token_store_key: Option<SecretString>,
-        /// Optional map: incoming-model-name → upstream-model-name.
-        /// Empty (default) accepts any model name verbatim (the proxy
-        /// forwards the Anthropic `model` value as-is to Copilot); a
-        /// non-empty table is an explicit allow-list (the router skips
-        /// this provider for unmapped names), with the upstream name
-        /// used when the request is dispatched.
+// serde's `deny_unknown_fields` cannot be combined with `#[serde(flatten)]`,
+// so shared fields are macro-spliced into flat variants to keep typo rejection.
+macro_rules! provider_config {
+    (
+        variants = { $($variant:ident),+ $(,)? };
+        model_rewrite = { $($model_rewrite:tt)* };
+        auto_mode_model = { $($auto_mode_model:tt)* };
+        use_proxy = { $($use_proxy:tt)* };
+        provider_routing = { $($provider_routing:tt)* };
+        identity = { $($identity:tt)* };
+        rate_limit = { $($rate_limit:tt)* };
+    ) => {
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        pub enum ProviderConfig {
+            GithubCopilot {
+                name: String,
+                #[serde(default = "default_vscode_version")]
+                vscode_version: String,
+                #[serde(default = "default_account_type")]
+                account_type: String,
+                /// Key used to encrypt the on-disk Copilot token store
+                /// (`github_token.json`) at rest.
+                ///
+                /// The store holds a live GitHub OAuth token and a live Copilot
+                /// API token. It lives in the `llmproxy-data` volume, which is
+                /// usually on an unencrypted host disk — so a TPM-sealed `.env`
+                /// protecting the provider keys while the token store sits in
+                /// the clear next to it is only half a story. With this key set,
+                /// the store is sealed with AES-256-GCM and the disk only ever
+                /// holds ciphertext.
+                ///
+                /// Format: **64 hex characters = 32 bytes** (generate one with
+                /// `openssl rand -hex 32`). Deliver it the same way as the
+                /// other secrets — `${LLMPROXY_TOKEN_STORE_KEY}` resolved from
+                /// the sealed `.env` through the `secrets.provider: file`
+                /// overlay.
+                ///
+                /// Unset (the default) → the store is written as plaintext
+                /// JSON, exactly as before this feature existed. A store
+                /// written in plaintext is still readable after the key is
+                /// added — the next save rewrites it encrypted.
+                #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+                token_store_key: Option<SecretString>,
+                $($model_rewrite)*
+                $($auto_mode_model)*
+                $($use_proxy)*
+                $($rate_limit)*
+            },
+            /// Native Anthropic Messages passthrough provider. Sends the
+            /// Anthropic request body verbatim to `{api_base}/messages` and
+            /// streams the response unchanged. Used for OpenRouter's native
+            /// `/v1/messages` endpoint and any other gateway that speaks
+            /// Anthropic Messages without translation.
+            Anthropic {
+                name: String,
+                #[serde(serialize_with = "serialize_redacted_secret")]
+                api_key: SecretString,
+                #[serde(default = "default_api_base_anthropic")]
+                api_base: String,
+                $($model_rewrite)*
+                $($auto_mode_model)*
+                $($use_proxy)*
+                $($provider_routing)*
+                /// Inject `{"thinking": {"type": "disabled"}}` into the request
+                /// body when the outbound request has **no** `thinking` field
+                /// (or an explicit `null`). This suppresses third-party
+                /// Anthropic-compatible backends that read an omitted `thinking`
+                /// as "reasoning ON by default". Typical case: Claude Code Auto
+                /// Mode's non-streaming classifier request — it carries neither
+                /// `thinking` nor `output_config`, so the upstream used to spend
+                /// a whole thinking pass on it.
+                ///
+                /// The trigger is strictly *field absence or null*: an explicit
+                /// client-sent `enabled` / `adaptive` / `disabled` always passes
+                /// through untouched. Note that Claude Code's main request sends
+                /// `adaptive` (not `enabled`) — rewriting that to `disabled`
+                /// would switch off the main model's reasoning.
+                ///
+                /// Default is `disabled` (the feature is on without any
+                /// per-provider configuration). Set `omit` explicitly when the
+                /// outbound wire must stay byte-identical to the pre-feature
+                /// behavior. On the real Anthropic API `disabled` is a
+                /// first-class variant equivalent to omitting the field, so the
+                /// injection is a no-op there; the benefit comes entirely from
+                /// compat backends.
+                ///
+                /// Harmless on the real Anthropic API, but an **unknown**
+                /// third-party backend could still 400 on the field, so
+                /// `AnthropicProvider` has a fallback: if the upstream 400s and
+                /// the body blames the `thinking` parameter, the field is
+                /// removed and the request is retried once.
+                #[serde(default)]
+                thinking_when_absent: ThinkingWhenAbsent,
+                $($identity)*
+                $($rate_limit)*
+            },
+            #[serde(rename = "openai_compat")]
+            OpenaiCompat {
+                name: String,
+                #[serde(serialize_with = "serialize_redacted_secret")]
+                api_key: SecretString,
+                api_base: String,
+                $($model_rewrite)*
+                $($auto_mode_model)*
+                $($use_proxy)*
+                $($provider_routing)*
+                $($identity)*
+                /// When `true`, every historical assistant message that lacks `reasoning_content`
+                /// in a thinking request (a cross-model thinking turn, a redacted_thinking
+                /// or a plain-text turn) is sent with `reasoning_content: ""`, so that
+                /// DeepSeek-V4-like upstreams accept it in thinking mode instead of answering
+                /// 400. Default `false` (upstreams that follow the OpenAI spec strictly may
+                /// reject this non-standard field; other providers keep the wire bytes unchanged).
+                #[serde(default)]
+                reasoning_echo: bool,
+                $($rate_limit)*
+            },
+            /// OpenAI Responses API passthrough provider. Sends an
+            /// Anthropic-converted request to `{api_base}/responses` and
+            /// translates the response back. Use for upstreams that expose
+            /// `/v1/responses` (OpenAI GPT-5.x, direct OpenAI reverse proxies,
+            /// etc.). For Chat-Completions-style backends use
+            /// `openai_compat` instead.
+            #[serde(rename = "openai_responses")]
+            OpenaiResponses {
+                name: String,
+                #[serde(serialize_with = "serialize_redacted_secret")]
+                api_key: SecretString,
+                api_base: String,
+                $($model_rewrite)*
+                $($auto_mode_model)*
+                $($use_proxy)*
+                $($identity)*
+                $($rate_limit)*
+            },
+            /// Jev / TypeSafe System One passthrough provider. Sends the client's
+            /// System One body to `{api_base}/systemone` (patching only `model`)
+            /// and returns the upstream JSON unmodified. The protocol has no
+            /// streaming mode.
+            ///
+            /// The `serde` tag is `systemone` (not the snake_case of `SystemOne`,
+            /// which would be `system_one`): the protocol name is one word, like
+            /// `openai_compat`.
+            #[serde(rename = "systemone")]
+            SystemOne {
+                name: String,
+                #[serde(serialize_with = "serialize_redacted_secret")]
+                api_key: SecretString,
+                /// Base URL including `/v1`; requests go to `{api_base}/systemone`
+                /// and `{api_base}/models`. Defaults to the official API.
+                #[serde(default = "default_api_base_systemone")]
+                api_base: String,
+                $($model_rewrite)*
+                $($use_proxy)*
+                $($identity)*
+                $($rate_limit)*
+            },
+            /// Dual-protocol provider: one entry may carry both an
+            /// Anthropic-Messages endpoint and an OpenAI endpoint for the same
+            /// upstream account. Each inbound request is served by the endpoint
+            /// that speaks its protocol natively — `/v1/messages` through
+            /// `anthropic:`, `/v1/responses` through `openai:` — and conversion
+            /// happens only when the matching endpoint is absent (`/v1/messages`
+            /// with no `anthropic:` block uses the OpenAI side's converter;
+            /// `/v1/responses` with no `openai:` block is a protocol skip). The
+            /// existing provider types remain single-endpoint gateways and keep
+            /// working unchanged.
+            ///
+            /// One provider name = one cooldown entry and one rate-limit window
+            /// for both endpoints, because both belong to one upstream account.
+            /// `model_rewrite` is shared by both endpoints.
+            #[serde(rename = "gateway")]
+            Gateway {
+                name: String,
+                /// Default credential for both endpoints (`x-api-key` on the
+                /// Anthropic side, `Authorization: Bearer` on the OpenAI side —
+                /// the wrappers already differ). Optional so a configuration
+                /// whose endpoints each carry an override needs no dummy
+                /// provider-level key; every configured endpoint must resolve to
+                /// *some* key.
+                #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+                api_key: Option<SecretString>,
+                /// Anthropic-Messages endpoint. Absent ⇒ `/v1/messages` is
+                /// served by the OpenAI side's converter.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                anthropic: Option<AnthropicEndpoint>,
+                /// OpenAI endpoint. Absent ⇒ `/v1/responses` is a protocol skip.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                openai: Option<OpenAiEndpoint>,
+                /// System One endpoint. Absent ⇒ `/v1/systemone` is a protocol
+                /// skip. Strictly additive: it does not satisfy the "at least one
+                /// of `anthropic:` / `openai:`" rule, because `/v1/messages` has
+                /// no protocol-skip fallback and a systemone-only gateway would
+                /// answer it with an internal 500.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                systemone: Option<SystemOneEndpoint>,
+                $($model_rewrite)*
+                $($auto_mode_model)*
+                $($provider_routing)*
+                $($use_proxy)*
+                $($identity)*
+                $($rate_limit)*
+            },
+        }
+
+        impl ProviderConfig {
+            pub fn name(&self) -> &str {
+                match self {
+                    $(
+                        ProviderConfig::$variant { name, .. } => name.as_str(),
+                    )+
+                }
+            }
+
+            pub fn use_proxy(&self) -> bool {
+                match self {
+                    $(
+                        ProviderConfig::$variant { use_proxy, .. } => *use_proxy,
+                    )+
+                }
+            }
+
+            pub fn model_rewrite(&self) -> &HashMap<String, String> {
+                match self {
+                    $(
+                        ProviderConfig::$variant { model_rewrite, .. } => model_rewrite,
+                    )+
+                }
+            }
+
+            pub fn rate_limit(&self) -> Option<&RateLimitConfig> {
+                match self {
+                    $(
+                        ProviderConfig::$variant { rate_limit, .. } => rate_limit.as_ref(),
+                    )+
+                }
+            }
+        }
+    };
+}
+
+provider_config! {
+    variants = {
+        GithubCopilot, Anthropic, OpenaiCompat, OpenaiResponses, SystemOne, Gateway,
+    };
+
+    model_rewrite = {
         #[serde(default)]
         model_rewrite: HashMap<String, String>,
-        /// Upstream model id used when this provider serves Claude Code's
-        /// auto mode safety classifier (see `Config::auto_mode_review`).
-        ///
-        /// The value is the **upstream** id and is sent verbatim: it is
-        /// not a client-facing alias and does not go through this
-        /// provider's `model_rewrite` table. A provider without this key
-        /// is skipped locally on the classifier chain (no cooldown, no
-        /// retry budget), so the operator picks the classifying model per
-        /// provider — a Haiku-class model on Copilot, a small open model
-        /// on a MiniMax-compatible backend.
-        ///
-        /// Absent (the default) = this provider never classifies.
+    };
+    auto_mode_model = {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_mode_model: Option<String>,
-        /// Whether this provider should route its outbound requests
-        /// through the global SOCKS/HTTP proxy. Defaults to `false`
-        /// because most providers in the example config work fine
-        /// without it; enable per-provider when the upstream is
-        /// regionally blocked.
+    };
+    use_proxy = {
         #[serde(default)]
         use_proxy: bool,
-        /// Client-side rate limiting for this provider. The proxy paces
-        /// its own outbound requests so the upstream never sees a
-        /// limit-violating request — no 429, no cooldown, no fallback.
-        /// Absent (the default) = no pacing. See `RateLimitConfig` for
-        /// the three knobs (`rpm` / `tpm` / `max_concurrency`) and which
-        /// upstream limit style each models.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate_limit: Option<RateLimitConfig>,
-    },
-    /// Native Anthropic Messages passthrough provider. Sends the
-    /// Anthropic request body verbatim to `{api_base}/messages` and
-    /// streams the response unchanged. Used for OpenRouter's native
-    /// `/v1/messages` endpoint and any other gateway that speaks
-    /// Anthropic Messages without translation.
-    Anthropic {
-        name: String,
-        #[serde(serialize_with = "serialize_redacted_secret")]
-        api_key: SecretString,
-        #[serde(default = "default_api_base_anthropic")]
-        api_base: String,
-        #[serde(default)]
-        model_rewrite: HashMap<String, String>,
-        /// Upstream model id used when this provider serves Claude Code's
-        /// auto mode safety classifier (see `Config::auto_mode_review`).
-        ///
-        /// The value is the **upstream** id and is sent verbatim: it is
-        /// not a client-facing alias and does not go through this
-        /// provider's `model_rewrite` table. A provider without this key
-        /// is skipped locally on the classifier chain (no cooldown, no
-        /// retry budget), so the operator picks the classifying model per
-        /// provider — a Haiku-class model on Copilot, a small open model
-        /// on a MiniMax-compatible backend.
-        ///
-        /// Absent (the default) = this provider never classifies.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auto_mode_model: Option<String>,
-        /// Whether this provider should route its outbound requests
-        /// through the global SOCKS/HTTP proxy. Defaults to `false`.
-        #[serde(default)]
-        use_proxy: bool,
-        /// OpenRouter provider routing for this provider: the
-        /// `provider` request object — allow-list (`only`), deny-list
-        /// (`ignore`), ranking (`sort` / `order`), the
-        /// fallback/parameter switches and the hard filters
-        /// (`max_price`, `zdr`, `data_collection`, `quantizations`,
-        /// `require_parameters`). See [`ProviderRouting`].
-        ///
-        /// Only active when `api_base` points at `openrouter.ai`; on
-        /// other backends the block is ignored with a startup warning,
-        /// because strict Anthropic-compatible backends (e.g. DeepSeek,
-        /// Minimax, Alibaba Bailian) 400 on unknown top-level fields.
-        /// Absent (the default) injects no `provider` field at all.
+    };
+    provider_routing = {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_routing: Option<ProviderRouting>,
-        /// Inject `{"thinking": {"type": "disabled"}}` into the request
-        /// body when the outbound request has **no** `thinking` field
-        /// (or an explicit `null`). This suppresses third-party
-        /// Anthropic-compatible backends that read an omitted `thinking`
-        /// as "reasoning ON by default". Typical case: Claude Code Auto
-        /// Mode's non-streaming classifier request — it carries neither
-        /// `thinking` nor `output_config`, so the upstream used to spend
-        /// a whole thinking pass on it.
-        ///
-        /// The trigger is strictly *field absence or null*: an explicit
-        /// client-sent `enabled` / `adaptive` / `disabled` always passes
-        /// through untouched. Note that Claude Code's main request sends
-        /// `adaptive` (not `enabled`) — rewriting that to `disabled`
-        /// would switch off the main model's reasoning.
-        ///
-        /// Default is `disabled` (the feature is on without any
-        /// per-provider configuration). Set `omit` explicitly when the
-        /// outbound wire must stay byte-identical to the pre-feature
-        /// behavior. On the real Anthropic API `disabled` is a
-        /// first-class variant equivalent to omitting the field, so the
-        /// injection is a no-op there; the benefit comes entirely from
-        /// compat backends.
-        ///
-        /// Harmless on the real Anthropic API, but an **unknown**
-        /// third-party backend could still 400 on the field, so
-        /// `AnthropicProvider` has a fallback: if the upstream 400s and
-        /// the body blames the `thinking` parameter, the field is
-        /// removed and the request is retried once.
-        #[serde(default)]
-        thinking_when_absent: ThinkingWhenAbsent,
-        /// Optional User-Agent override for THIS provider.
-        ///
-        /// Absent (the default) ⇒ the global top-level `user_agent:` applies
-        /// (the shared reqwest clients' default header). Set it to present
-        /// this provider as a different client, e.g. `omp/18.14.0`.
-        ///
-        /// An empty or illegal value is dropped with a warning and the
-        /// global default applies — never fatal.
+    };
+    identity = {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_agent: Option<String>,
-        /// Optional app attribution, sent verbatim as the `HTTP-Referer`
-        /// header — the header an app registry (OpenRouter et al.) credits
-        /// traffic on. Without it the request shows up as "Unknown" on the
-        /// registry's activity page, whatever the User-Agent says.
-        ///
-        /// Absent (the default) ⇒ nothing is sent. An empty or illegal
-        /// value is dropped with a warning.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         referer: Option<String>,
-        /// Optional custom headers (name → value) sent on every outbound
-        /// request of this provider.
-        ///
-        /// The provider block IS the scope: these headers go to this
-        /// provider only. Names the proxy sets itself are rejected with a
-        /// warning (`user-agent`, `authorization`, `content-type`,
-        /// `accept`, `x-api-key`, `anthropic-version`, `x-app`, …), and an
-        /// empty value omits the header entirely.
-        ///
-        /// Two value sentinels: `"auto"` is one id generated at startup and
-        /// reused for every request of this provider; `"auto-request"` is a
-        /// fresh id per outbound request.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
-        /// Client-side rate limiting for this provider. The proxy paces
-        /// its own outbound requests so the upstream never sees a
-        /// limit-violating request — no 429, no cooldown, no fallback.
-        /// Absent (the default) = no pacing. See `RateLimitConfig` for
-        /// the three knobs (`rpm` / `tpm` / `max_concurrency`) and which
-        /// upstream limit style each models.
+    };
+    rate_limit = {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_limit: Option<RateLimitConfig>,
-    },
-    #[serde(rename = "openai_compat")]
-    OpenaiCompat {
-        name: String,
-        #[serde(serialize_with = "serialize_redacted_secret")]
-        api_key: SecretString,
-        api_base: String,
-        #[serde(default)]
-        model_rewrite: HashMap<String, String>,
-        /// Upstream model id used when this provider serves Claude Code's
-        /// auto mode safety classifier (see `Config::auto_mode_review`).
-        ///
-        /// The value is the **upstream** id and is sent verbatim: it is
-        /// not a client-facing alias and does not go through this
-        /// provider's `model_rewrite` table. A provider without this key
-        /// is skipped locally on the classifier chain (no cooldown, no
-        /// retry budget), so the operator picks the classifying model per
-        /// provider — a Haiku-class model on Copilot, a small open model
-        /// on a MiniMax-compatible backend.
-        ///
-        /// Absent (the default) = this provider never classifies.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auto_mode_model: Option<String>,
-        #[serde(default)]
-        use_proxy: bool,
-        /// OpenRouter provider routing for this provider: the
-        /// `provider` request object — allow-list (`only`), deny-list
-        /// (`ignore`), ranking (`sort` / `order`), the
-        /// fallback/parameter switches and the hard filters
-        /// (`max_price`, `zdr`, `data_collection`, `quantizations`,
-        /// `require_parameters`). See [`ProviderRouting`].
-        ///
-        /// Only active when `api_base` points at `openrouter.ai`; on
-        /// other OpenAI-compatible backends the block is ignored with a
-        /// startup warning, because strict backends such as DeepSeek
-        /// 400 on unknown top-level fields. Absent (the default)
-        /// injects no `provider` field at all.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_routing: Option<ProviderRouting>,
-        /// When `true`, every historical assistant message that lacks `reasoning_content`
-        /// in a thinking request (a cross-model thinking turn, a redacted_thinking
-        /// or a plain-text turn) is sent with `reasoning_content: ""`, so that
-        /// DeepSeek-V4-like upstreams accept it in thinking mode instead of answering
-        /// 400. Default `false` (upstreams that follow the OpenAI spec strictly may
-        /// reject this non-standard field; other providers keep the wire bytes unchanged).
-        /// Optional User-Agent override for THIS provider.
-        ///
-        /// Absent (the default) ⇒ the global top-level `user_agent:` applies
-        /// (the shared reqwest clients' default header). Set it to present
-        /// this provider as a different client, e.g. `omp/18.14.0`.
-        ///
-        /// An empty or illegal value is dropped with a warning and the
-        /// global default applies — never fatal.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_agent: Option<String>,
-        /// Optional app attribution, sent verbatim as the `HTTP-Referer`
-        /// header — the header an app registry (OpenRouter et al.) credits
-        /// traffic on. Without it the request shows up as "Unknown" on the
-        /// registry's activity page, whatever the User-Agent says.
-        ///
-        /// Absent (the default) ⇒ nothing is sent. An empty or illegal
-        /// value is dropped with a warning.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        referer: Option<String>,
-        /// Optional custom headers (name → value) sent on every outbound
-        /// request of this provider.
-        ///
-        /// The provider block IS the scope: these headers go to this
-        /// provider only. Names the proxy sets itself are rejected with a
-        /// warning (`user-agent`, `authorization`, `content-type`,
-        /// `accept`, `x-api-key`, `anthropic-version`, `x-app`, …), and an
-        /// empty value omits the header entirely.
-        ///
-        /// Two value sentinels: `"auto"` is one id generated at startup and
-        /// reused for every request of this provider; `"auto-request"` is a
-        /// fresh id per outbound request.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        headers: BTreeMap<String, String>,
-        #[serde(default)]
-        reasoning_echo: bool,
-        /// Client-side rate limiting for this provider. The proxy paces
-        /// its own outbound requests so the upstream never sees a
-        /// limit-violating request — no 429, no cooldown, no fallback.
-        /// Absent (the default) = no pacing. See `RateLimitConfig` for
-        /// the three knobs (`rpm` / `tpm` / `max_concurrency`) and which
-        /// upstream limit style each models.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate_limit: Option<RateLimitConfig>,
-    },
-    /// OpenAI Responses API passthrough provider. Sends an
-    /// Anthropic-converted request to `{api_base}/responses` and
-    /// translates the response back. Use for upstreams that expose
-    /// `/v1/responses` (OpenAI GPT-5.x, direct OpenAI reverse proxies,
-    /// etc.). For Chat-Completions-style backends use
-    /// `openai_compat` instead.
-    #[serde(rename = "openai_responses")]
-    OpenaiResponses {
-        name: String,
-        #[serde(serialize_with = "serialize_redacted_secret")]
-        api_key: SecretString,
-        api_base: String,
-        #[serde(default)]
-        model_rewrite: HashMap<String, String>,
-        /// Upstream model id used when this provider serves Claude Code's
-        /// auto mode safety classifier (see `Config::auto_mode_review`).
-        ///
-        /// The value is the **upstream** id and is sent verbatim: it is
-        /// not a client-facing alias and does not go through this
-        /// provider's `model_rewrite` table. A provider without this key
-        /// is skipped locally on the classifier chain (no cooldown, no
-        /// retry budget), so the operator picks the classifying model per
-        /// provider — a Haiku-class model on Copilot, a small open model
-        /// on a MiniMax-compatible backend.
-        ///
-        /// Absent (the default) = this provider never classifies.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auto_mode_model: Option<String>,
-        #[serde(default)]
-        use_proxy: bool,
-        /// Optional User-Agent override for THIS provider.
-        ///
-        /// Absent (the default) ⇒ the global top-level `user_agent:` applies
-        /// (the shared reqwest clients' default header). Set it to present
-        /// this provider as a different client, e.g. `omp/18.14.0`.
-        ///
-        /// An empty or illegal value is dropped with a warning and the
-        /// global default applies — never fatal.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_agent: Option<String>,
-        /// Optional app attribution, sent verbatim as the `HTTP-Referer`
-        /// header — the header an app registry (OpenRouter et al.) credits
-        /// traffic on. Without it the request shows up as "Unknown" on the
-        /// registry's activity page, whatever the User-Agent says.
-        ///
-        /// Absent (the default) ⇒ nothing is sent. An empty or illegal
-        /// value is dropped with a warning.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        referer: Option<String>,
-        /// Optional custom headers (name → value) sent on every outbound
-        /// request of this provider.
-        ///
-        /// The provider block IS the scope: these headers go to this
-        /// provider only. Names the proxy sets itself are rejected with a
-        /// warning (`user-agent`, `authorization`, `content-type`,
-        /// `accept`, `x-api-key`, `anthropic-version`, `x-app`, …), and an
-        /// empty value omits the header entirely.
-        ///
-        /// Two value sentinels: `"auto"` is one id generated at startup and
-        /// reused for every request of this provider; `"auto-request"` is a
-        /// fresh id per outbound request.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        headers: BTreeMap<String, String>,
-        /// Client-side rate limiting for this provider. The proxy paces
-        /// its own outbound requests so the upstream never sees a
-        /// limit-violating request — no 429, no cooldown, no fallback.
-        /// Absent (the default) = no pacing. See `RateLimitConfig` for
-        /// the three knobs (`rpm` / `tpm` / `max_concurrency`) and which
-        /// upstream limit style each models.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate_limit: Option<RateLimitConfig>,
-    },
-    /// Jev / TypeSafe System One passthrough provider. Sends the client's
-    /// System One body to `{api_base}/systemone` (patching only `model`)
-    /// and returns the upstream JSON unmodified. The protocol has no
-    /// streaming mode.
-    ///
-    /// The `serde` tag is `systemone` (not the snake_case of `SystemOne`,
-    /// which would be `system_one`): the protocol name is one word, like
-    /// `openai_compat`.
-    #[serde(rename = "systemone")]
-    SystemOne {
-        name: String,
-        #[serde(serialize_with = "serialize_redacted_secret")]
-        api_key: SecretString,
-        /// Base URL including `/v1`; requests go to `{api_base}/systemone`
-        /// and `{api_base}/models`. Defaults to the official API.
-        #[serde(default = "default_api_base_systemone")]
-        api_base: String,
-        /// Maps client-facing model names to upstream names/aliases.
-        /// Non-empty = explicit allow-list, exactly as on the other types.
-        #[serde(default)]
-        model_rewrite: HashMap<String, String>,
-        /// Whether this provider should route its outbound requests
-        /// through the global SOCKS/HTTP proxy. Defaults to `false`.
-        #[serde(default)]
-        use_proxy: bool,
-        /// Optional User-Agent override for THIS provider. See the
-        /// same-named field on `type: anthropic`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_agent: Option<String>,
-        /// Optional app attribution (`HTTP-Referer`). See the same-named
-        /// field on `type: anthropic`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        referer: Option<String>,
-        /// Optional custom headers. See the same-named field on
-        /// `type: anthropic` for the sentinels and reserved-name rules.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        headers: BTreeMap<String, String>,
-        /// Client-side rate limiting for this provider. See
-        /// `RateLimitConfig`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate_limit: Option<RateLimitConfig>,
-    },
-    /// Dual-protocol provider: one entry may carry both an
-    /// Anthropic-Messages endpoint and an OpenAI endpoint for the same
-    /// upstream account. Each inbound request is served by the endpoint
-    /// that speaks its protocol natively — `/v1/messages` through
-    /// `anthropic:`, `/v1/responses` through `openai:` — and conversion
-    /// happens only when the matching endpoint is absent (`/v1/messages`
-    /// with no `anthropic:` block uses the OpenAI side's converter;
-    /// `/v1/responses` with no `openai:` block is a protocol skip). The
-    /// existing provider types remain single-endpoint gateways and keep
-    /// working unchanged.
-    ///
-    /// One provider name = one cooldown entry and one rate-limit window
-    /// for both endpoints, because both belong to one upstream account.
-    /// `model_rewrite` is shared by both endpoints.
-    #[serde(rename = "gateway")]
-    Gateway {
-        name: String,
-        /// Default credential for both endpoints (`x-api-key` on the
-        /// Anthropic side, `Authorization: Bearer` on the OpenAI side —
-        /// the wrappers already differ). Optional so a configuration
-        /// whose endpoints each carry an override needs no dummy
-        /// provider-level key; every configured endpoint must resolve to
-        /// *some* key.
-        #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-        api_key: Option<SecretString>,
-        /// Anthropic-Messages endpoint. Absent ⇒ `/v1/messages` is
-        /// served by the OpenAI side's converter.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        anthropic: Option<AnthropicEndpoint>,
-        /// OpenAI endpoint. Absent ⇒ `/v1/responses` is a protocol skip.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        openai: Option<OpenAiEndpoint>,
-        /// System One endpoint. Absent ⇒ `/v1/systemone` is a protocol
-        /// skip. Strictly additive: it does not satisfy the "at least one
-        /// of `anthropic:` / `openai:`" rule, because `/v1/messages` has
-        /// no protocol-skip fallback and a systemone-only gateway would
-        /// answer it with an internal 500.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        systemone: Option<SystemOneEndpoint>,
-        /// Shared by both endpoints; non-empty = explicit allow-list.
-        #[serde(default)]
-        model_rewrite: HashMap<String, String>,
-        /// Upstream model id used when this provider serves Claude Code's
-        /// auto mode safety classifier (see `Config::auto_mode_review`).
-        ///
-        /// The value is the **upstream** id and is sent verbatim: it is
-        /// not a client-facing alias and does not go through this
-        /// provider's `model_rewrite` table. A provider without this key
-        /// is skipped locally on the classifier chain (no cooldown, no
-        /// retry budget), so the operator picks the classifying model per
-        /// provider — a Haiku-class model on Copilot, a small open model
-        /// on a MiniMax-compatible backend.
-        ///
-        /// Absent (the default) = this provider never classifies.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auto_mode_model: Option<String>,
-        /// OpenRouter routing block, applied per endpoint where that
-        /// endpoint's `api_base` is OpenRouter. Ignored (with a one-shot
-        /// warning) on an endpoint that speaks the Responses API.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_routing: Option<ProviderRouting>,
-        /// Whether this provider should route its outbound requests
-        /// through the global SOCKS/HTTP proxy. Shared by both
-        /// endpoints.
-        #[serde(default)]
-        use_proxy: bool,
-        /// Optional User-Agent override for THIS provider, shared by both
-        /// endpoints. See the same-named field on `type: anthropic`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_agent: Option<String>,
-        /// Optional app attribution (`HTTP-Referer`), shared by both
-        /// endpoints. See the same-named field on `type: anthropic`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        referer: Option<String>,
-        /// Optional custom headers, shared by both endpoints. See the
-        /// same-named field on `type: anthropic` for the sentinels and
-        /// the reserved-name rules.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        headers: BTreeMap<String, String>,
-        /// Client-side rate limiting for this provider. One limiter for
-        /// the provider name, so both endpoints share one budget (the
-        /// upstream account is shared). See `RateLimitConfig`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rate_limit: Option<RateLimitConfig>,
-    },
+    };
 }
 
 /// Which OpenAI dialect an `openai:` endpoint block speaks.
@@ -1370,54 +1171,58 @@ pub enum OpenAiApi {
     Responses,
 }
 
-/// The Anthropic-Messages endpoint of a `gateway` provider.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnthropicEndpoint {
-    /// Base URL; requests go to `{api_base}/messages`. Required and
-    /// non-empty — the `anthropic` type's OpenRouter default is not
-    /// inherited (a gateway must state its addresses).
-    pub api_base: String,
-    /// Overrides the provider-level `api_key` for this endpoint (some
-    /// gateways issue one key per protocol). Absent ⇒ the provider key
-    /// is used.
-    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-    pub api_key: Option<SecretString>,
-    /// Same meaning as on `type: anthropic` — see [`ThinkingWhenAbsent`].
-    #[serde(default)]
-    pub thinking_when_absent: ThinkingWhenAbsent,
+macro_rules! gateway_endpoints {
+    (
+        shared = { $($shared:tt)* };
+    ) => {
+        /// The Anthropic-Messages endpoint of a `gateway` provider.
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct AnthropicEndpoint {
+            $($shared)*
+            /// Same meaning as on `type: anthropic` — see [`ThinkingWhenAbsent`].
+            #[serde(default)]
+            pub thinking_when_absent: ThinkingWhenAbsent,
+        }
+
+        /// The OpenAI endpoint of a `gateway` provider. Speaks either Chat
+        /// Completions or the Responses API, per `api`.
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct OpenAiEndpoint {
+            $($shared)*
+            /// Which OpenAI dialect `api_base` speaks (required).
+            pub api: OpenAiApi,
+            /// Chat-only knob (same meaning as on `type: openai_compat`),
+            /// rejected together with `api: responses`.
+            #[serde(default)]
+            pub reasoning_echo: bool,
+        }
+
+        /// The System One endpoint of a `gateway` provider.
+        #[derive(Debug, Clone, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct SystemOneEndpoint {
+            $($shared)*
+        }
+    };
 }
 
-/// The OpenAI endpoint of a `gateway` provider. Speaks either Chat
-/// Completions or the Responses API, per `api`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenAiEndpoint {
-    /// Base URL; requests go to `{api_base}/chat/completions` or
-    /// `{api_base}/responses`, according to `api`.
-    pub api_base: String,
-    /// Overrides the provider-level `api_key` for this endpoint. Absent
-    /// ⇒ the provider key is used.
-    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-    pub api_key: Option<SecretString>,
-    /// Which OpenAI dialect `api_base` speaks (required).
-    pub api: OpenAiApi,
-    /// Chat-only knob (same meaning as on `type: openai_compat`),
-    /// rejected together with `api: responses`.
-    #[serde(default)]
-    pub reasoning_echo: bool,
-}
-
-/// The System One endpoint of a `gateway` provider.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SystemOneEndpoint {
-    /// Base URL including `/v1`; requests go to `{api_base}/systemone`.
-    pub api_base: String,
-    /// Overrides the provider-level `api_key` for this endpoint. Absent
-    /// ⇒ the provider key is used.
-    #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-    pub api_key: Option<SecretString>,
+gateway_endpoints! {
+    shared = {
+        /// Base URL; required and non-empty (a gateway must state its
+        /// addresses — the `anthropic` type's OpenRouter default is not
+        /// inherited). Requests go to `{api_base}/messages` on the Anthropic
+        /// endpoint, `{api_base}/chat/completions` or `{api_base}/responses`
+        /// on the OpenAI endpoint according to `api`, and
+        /// `{api_base}/systemone` (including `/v1`) on the System One endpoint.
+        pub api_base: String,
+        /// Overrides the provider-level `api_key` for this endpoint (some
+        /// gateways issue one key per protocol). Absent ⇒ the provider key
+        /// is used.
+        #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+        pub api_key: Option<SecretString>,
+    };
 }
 
 fn default_vscode_version() -> String {
@@ -1437,21 +1242,10 @@ fn default_api_base_systemone() -> String {
 }
 
 impl ProviderConfig {
-    pub fn name(&self) -> &str {
-        match self {
-            ProviderConfig::GithubCopilot { name, .. }
-            | ProviderConfig::Anthropic { name, .. }
-            | ProviderConfig::OpenaiCompat { name, .. }
-            | ProviderConfig::OpenaiResponses { name, .. }
-            | ProviderConfig::SystemOne { name, .. }
-            | ProviderConfig::Gateway { name, .. } => name,
-        }
-    }
-
     /// Stable machine-readable type label for this provider — the same
-    /// string the serde `type` tag (`src/config.rs:63`) deserializes into,
-    /// so the status endpoint and any consumer can identify provider kind
-    /// without re-deriving it from the enum.
+    /// string the serde `type` tag deserializes into, so the status
+    /// endpoint and any consumer can identify provider kind without
+    /// re-deriving it from the enum.
     pub fn type_label(&self) -> &'static str {
         match self {
             ProviderConfig::GithubCopilot { .. } => "github_copilot",
@@ -1460,39 +1254,6 @@ impl ProviderConfig {
             ProviderConfig::OpenaiResponses { .. } => "openai_responses",
             ProviderConfig::SystemOne { .. } => "systemone",
             ProviderConfig::Gateway { .. } => "gateway",
-        }
-    }
-
-    pub fn use_proxy(&self) -> bool {
-        match self {
-            ProviderConfig::GithubCopilot { use_proxy, .. }
-            | ProviderConfig::Anthropic { use_proxy, .. }
-            | ProviderConfig::OpenaiCompat { use_proxy, .. }
-            | ProviderConfig::OpenaiResponses { use_proxy, .. }
-            | ProviderConfig::SystemOne { use_proxy, .. }
-            | ProviderConfig::Gateway { use_proxy, .. } => *use_proxy,
-        }
-    }
-
-    pub fn model_rewrite(&self) -> &HashMap<String, String> {
-        match self {
-            ProviderConfig::GithubCopilot { model_rewrite, .. }
-            | ProviderConfig::Anthropic { model_rewrite, .. }
-            | ProviderConfig::OpenaiCompat { model_rewrite, .. }
-            | ProviderConfig::OpenaiResponses { model_rewrite, .. }
-            | ProviderConfig::SystemOne { model_rewrite, .. }
-            | ProviderConfig::Gateway { model_rewrite, .. } => model_rewrite,
-        }
-    }
-
-    pub fn rate_limit(&self) -> Option<&RateLimitConfig> {
-        match self {
-            ProviderConfig::GithubCopilot { rate_limit, .. }
-            | ProviderConfig::Anthropic { rate_limit, .. }
-            | ProviderConfig::OpenaiCompat { rate_limit, .. }
-            | ProviderConfig::OpenaiResponses { rate_limit, .. }
-            | ProviderConfig::SystemOne { rate_limit, .. }
-            | ProviderConfig::Gateway { rate_limit, .. } => rate_limit.as_ref(),
         }
     }
 
@@ -1520,8 +1281,8 @@ impl ProviderConfig {
 
     /// The provider's optional OpenRouter routing block
     /// (`provider_routing:`). `None` on the variants that do not accept
-    /// one (`github_copilot`, `openai_responses`) and when the key is
-    /// absent.
+    /// one (`github_copilot`, `openai_responses`, `systemone`) and when
+    /// the key is absent.
     pub fn provider_routing(&self) -> Option<&ProviderRouting> {
         match self {
             ProviderConfig::GithubCopilot { .. } | ProviderConfig::OpenaiResponses { .. } => None,
@@ -2225,13 +1986,13 @@ mod tests {
     use super::*;
     use crate::expect_variant;
     use crate::secrets::{secret_string, SecretsProvider};
+    use crate::test_support;
 
     #[test]
-    fn rate_limit_parses_on_all_four_provider_types() {
-        // The knob must deserialize identically on every variant — the
-        // `deny_unknown_fields` tagged enum repeats the field per variant
-        // (model_rewrite precedent), so a field declared on only one
-        // variant would surface here as a parse error on the others.
+    fn rate_limit_parses_on_every_provider_type() {
+        // The knob is declared once in `provider_config!` and spliced into
+        // every variant; every provider type must parse it and expose it
+        // identically through the accessor and serialization.
         let blocks = [
             r#"
 providers:
@@ -2290,22 +2051,68 @@ models:
   - name: gpt-4
     primary: p
 "#,
+            r#"
+providers:
+  - name: p
+    type: systemone
+    api_key: sk-test
+    rate_limit:
+      rpm: 190
+      tpm: 9500000
+      max_concurrency: 8
+      max_wait_ms: 1500
+models:
+  - name: gpt-4
+    primary: p
+"#,
+            r#"
+providers:
+  - name: p
+    type: gateway
+    api_key: sk-test
+    anthropic:
+      api_base: https://x.example/anthropic
+    rate_limit:
+      rpm: 190
+      tpm: 9500000
+      max_concurrency: 8
+      max_wait_ms: 1500
+models:
+  - name: gpt-4
+    primary: p
+"#,
         ];
         for raw in blocks {
             let cfg = Config::parse(raw).unwrap_or_else(|e| panic!("parse failed: {e}"));
-            let rl = cfg.providers[0].rate_limit().expect("rate_limit present");
-            assert_eq!(rl.rpm, Some(190), "rpm on {}", cfg.providers[0].type_label());
+            let provider = &cfg.providers[0];
+            let rl = provider.rate_limit().expect("rate_limit present");
+            assert_eq!(rl.rpm, Some(190), "rpm on {}", provider.type_label());
             assert_eq!(rl.tpm, Some(9_500_000), "tpm");
             assert_eq!(rl.max_concurrency, Some(8), "max_concurrency");
             assert_eq!(rl.max_wait_ms, Some(1500), "max_wait_ms");
             assert_eq!(rl.max_wait(), std::time::Duration::from_millis(1500));
+            let value = serde_json::to_value(provider).unwrap();
+            assert_eq!(
+                value["rate_limit"]["rpm"], 190,
+                "serialized rpm on {}",
+                provider.type_label()
+            );
+            assert_eq!(value["rate_limit"]["tpm"], 9_500_000, "serialized tpm");
+            assert_eq!(
+                value["rate_limit"]["max_concurrency"], 8,
+                "serialized max_concurrency"
+            );
+            assert_eq!(
+                value["rate_limit"]["max_wait_ms"], 1500,
+                "serialized max_wait_ms"
+            );
         }
     }
 
     #[test]
     fn rate_limit_accessor_reads_every_variant() {
-        // Keep the shared accessor honest for the variants the parse
-        // test above can't pattern-match: copilot (concurrency knob),
+        // The shared accessor must also work for the variants with
+        // different required-field shapes: copilot (no base/key),
         // openai_compat, openai_responses.
         let raws = [
             ("github_copilot", "", 190u32),
@@ -2564,9 +2371,9 @@ models:
 
     #[test]
     fn auto_mode_model_parses_on_every_provider_that_can_classify() {
-        // The knob is declared per variant (the `deny_unknown_fields`
-        // tagged enum repeats the field), so a variant that forgot it
-        // would surface here as a parse error.
+        // The knob is declared once and spliced into the five variants
+        // that can classify (all except `systemone`), so every classifying
+        // type must accept and expose it.
         let blocks = [
             r#"
 providers:
@@ -2736,14 +2543,16 @@ models:
 
     #[test]
     fn env_var_expansion() {
-        std::env::set_var("LLMPROXY_TEST_VAR", "hello");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_TEST_VAR", "hello");
         let expanded = expand_env_vars("key=${LLMPROXY_TEST_VAR}-end");
         assert_eq!(expanded, "key=hello-end");
     }
 
     #[test]
     fn missing_env_var_expands_to_empty() {
-        std::env::remove_var("LLMPROXY_DEFINITELY_NOT_SET");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_DEFINITELY_NOT_SET");
         let expanded = expand_env_vars("foo=${LLMPROXY_DEFINITELY_NOT_SET}bar");
         assert_eq!(expanded, "foo=bar");
     }
@@ -3004,7 +2813,8 @@ models:
 
     #[test]
     fn env_expansion_supports_unbraced_names_and_unicode() {
-        std::env::set_var("LLMPROXY_UNBRACED_VAR", "值");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_UNBRACED_VAR", "值");
 
         let expanded = expand_env_vars("前缀-$LLMPROXY_UNBRACED_VAR-后缀");
 
@@ -3017,14 +2827,16 @@ models:
 
     #[test]
     fn env_expansion_bash_default_unset_var_uses_default() {
-        std::env::remove_var("LLMPROXY_DEFINITELY_NOT_SET");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_DEFINITELY_NOT_SET");
         let expanded = expand_env_vars("key=${LLMPROXY_DEFINITELY_NOT_SET:-fallback}-end");
         assert_eq!(expanded, "key=fallback-end");
     }
 
     #[test]
     fn env_expansion_bash_default_set_var_wins_over_default() {
-        std::env::set_var("LLMPROXY_BASH_DEFAULT_SET", "actual");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_BASH_DEFAULT_SET", "actual");
         let expanded = expand_env_vars("key=${LLMPROXY_BASH_DEFAULT_SET:-fallback}");
         assert_eq!(expanded, "key=actual");
     }
@@ -3032,29 +2844,32 @@ models:
     #[test]
     fn env_expansion_bash_default_empty_var_uses_default() {
         // Bash `:-` treats empty as null. Match that behaviour.
-        std::env::set_var("LLMPROXY_BASH_DEFAULT_EMPTY", "");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_BASH_DEFAULT_EMPTY", "");
         let expanded = expand_env_vars("key=${LLMPROXY_BASH_DEFAULT_EMPTY:-fallback}");
         assert_eq!(expanded, "key=fallback");
-        std::env::remove_var("LLMPROXY_BASH_DEFAULT_EMPTY");
     }
 
     #[test]
     fn env_expansion_bash_default_strips_double_quotes() {
-        std::env::remove_var("LLMPROXY_BASH_DEFAULT_QUOTED");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_BASH_DEFAULT_QUOTED");
         let expanded = expand_env_vars("k=${LLMPROXY_BASH_DEFAULT_QUOTED:-\"hello world\"}-e");
         assert_eq!(expanded, "k=hello world-e");
     }
 
     #[test]
     fn env_expansion_bash_default_strips_single_quotes() {
-        std::env::remove_var("LLMPROXY_BASH_DEFAULT_SQUOTED");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_BASH_DEFAULT_SQUOTED");
         let expanded = expand_env_vars("k=${LLMPROXY_BASH_DEFAULT_SQUOTED:-'hello world'}-e");
         assert_eq!(expanded, "k=hello world-e");
     }
 
     #[test]
     fn env_expansion_bash_default_unmatched_quote_passes_through() {
-        std::env::remove_var("LLMPROXY_BASH_DEFAULT_UNMATCHED");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_BASH_DEFAULT_UNMATCHED");
         // Bare brace without quotes — default is literal.
         let expanded = expand_env_vars("k=${LLMPROXY_BASH_DEFAULT_UNMATCHED:-hello}");
         assert_eq!(expanded, "k=hello");
@@ -3062,9 +2877,164 @@ models:
 
     #[test]
     fn env_expansion_bash_default_empty_default_substitutes_empty() {
-        std::env::remove_var("LLMPROXY_BASH_DEFAULT_EMPTY_D");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_BASH_DEFAULT_EMPTY_D");
         let expanded = expand_env_vars("k=${LLMPROXY_BASH_DEFAULT_EMPTY_D:-}-e");
         assert_eq!(expanded, "k=-e");
+    }
+
+    #[test]
+    fn env_expansion_reaches_shared_provider_and_endpoint_fields() {
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_P2_UPSTREAM_MODEL", "upstream-model");
+        env.set_var("LLMPROXY_P2_AUTO_MODE_MODEL", "auto-model");
+        env.set_var("LLMPROXY_P2_USE_PROXY", "true");
+        env.set_var("LLMPROXY_P2_RPM", "7");
+        env.set_var("LLMPROXY_P2_ROUTE_ONLY", "DeepInfra");
+        env.set_var("LLMPROXY_P2_USER_AGENT", "omp/18.14.0");
+        env.set_var("LLMPROXY_P2_REFERER", "https://omp.sh/");
+        env.set_var("LLMPROXY_P2_HEADER", "omp");
+        env.set_var("LLMPROXY_P2_GATEWAY_KEY", "gateway-key");
+        env.set_var("LLMPROXY_P2_ANTHROPIC_BASE", "https://example.test/anthropic");
+        env.set_var("LLMPROXY_P2_ANTHROPIC_KEY", "anthropic-key");
+        env.set_var("LLMPROXY_P2_OPENAI_BASE", "https://example.test/openai");
+        env.set_var("LLMPROXY_P2_OPENAI_KEY", "openai-key");
+        env.set_var("LLMPROXY_P2_SYSTEMONE_BASE", "https://example.test/systemone/v1");
+        env.set_var("LLMPROXY_P2_SYSTEMONE_KEY", "systemone-key");
+
+        let raw = r#"
+providers:
+  - name: router
+    type: anthropic
+    api_key: sk-test
+    api_base: "https://openrouter.ai/api/v1"
+    model_rewrite:
+      "claude-x": "${LLMPROXY_P2_UPSTREAM_MODEL}"
+    auto_mode_model: "${LLMPROXY_P2_AUTO_MODE_MODEL}"
+    use_proxy: ${LLMPROXY_P2_USE_PROXY}
+    rate_limit:
+      rpm: ${LLMPROXY_P2_RPM}
+    provider_routing:
+      only: ["${LLMPROXY_P2_ROUTE_ONLY}"]
+    user_agent: "${LLMPROXY_P2_USER_AGENT}"
+    referer: "${LLMPROXY_P2_REFERER}"
+    headers:
+      X-Title: "${LLMPROXY_P2_HEADER}"
+  - name: gw
+    type: gateway
+    api_key: "${LLMPROXY_P2_GATEWAY_KEY}"
+    anthropic:
+      api_base: "${LLMPROXY_P2_ANTHROPIC_BASE}"
+      api_key: "${LLMPROXY_P2_ANTHROPIC_KEY}"
+    openai:
+      api_base: "${LLMPROXY_P2_OPENAI_BASE}"
+      api_key: "${LLMPROXY_P2_OPENAI_KEY}"
+      api: chat
+    systemone:
+      api_base: "${LLMPROXY_P2_SYSTEMONE_BASE}"
+      api_key: "${LLMPROXY_P2_SYSTEMONE_KEY}"
+    model_rewrite:
+      judge: "${LLMPROXY_P2_UPSTREAM_MODEL}"
+    rate_limit:
+      rpm: ${LLMPROXY_P2_RPM}
+models:
+  - name: m
+    primary: router
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        drop(env);
+
+        assert_eq!(cfg.providers.len(), 2);
+        let router = &cfg.providers[0];
+        assert_eq!(router.name(), "router");
+        assert_eq!(
+            router.model_rewrite().get("claude-x").map(String::as_str),
+            Some("upstream-model")
+        );
+        assert_eq!(router.auto_mode_model(), Some("auto-model"));
+        assert!(router.use_proxy());
+        assert_eq!(router.rate_limit().and_then(|rl| rl.rpm), Some(7));
+        let routing = router.provider_routing().expect("provider_routing present");
+        assert_eq!(
+            routing.only.as_deref(),
+            Some(["DeepInfra".to_string()].as_slice())
+        );
+        expect_variant!(router, ProviderConfig::Anthropic {
+            user_agent,
+            referer,
+            headers,
+            ..
+        } => {
+            assert_eq!(user_agent.as_deref(), Some("omp/18.14.0"));
+            assert_eq!(referer.as_deref(), Some("https://omp.sh/"));
+            assert_eq!(headers.get("X-Title").map(String::as_str), Some("omp"));
+        });
+        let router_value = serde_json::to_value(router).unwrap();
+        assert_eq!(router_value["model_rewrite"]["claude-x"], "upstream-model");
+        assert_eq!(router_value["auto_mode_model"], "auto-model");
+        assert_eq!(router_value["use_proxy"], true);
+        assert_eq!(router_value["rate_limit"]["rpm"], 7);
+        assert_eq!(router_value["provider_routing"]["only"][0], "DeepInfra");
+        assert_eq!(router_value["user_agent"], "omp/18.14.0");
+        assert_eq!(router_value["referer"], "https://omp.sh/");
+        assert_eq!(router_value["headers"]["X-Title"], "omp");
+
+        let gateway = &cfg.providers[1];
+        assert_eq!(gateway.name(), "gw");
+        assert_eq!(
+            gateway.model_rewrite().get("judge").map(String::as_str),
+            Some("upstream-model")
+        );
+        assert_eq!(gateway.rate_limit().and_then(|rl| rl.rpm), Some(7));
+        expect_variant!(gateway, ProviderConfig::Gateway {
+            api_key,
+            anthropic,
+            openai,
+            systemone,
+            ..
+        } => {
+            assert_eq!(
+                api_key.as_ref().expect("gateway key").expose_secret(),
+                "gateway-key"
+            );
+            let anthropic = anthropic.as_ref().expect("anthropic endpoint");
+            assert_eq!(anthropic.api_base, "https://example.test/anthropic");
+            assert_eq!(
+                anthropic.api_key.as_ref().expect("anthropic key").expose_secret(),
+                "anthropic-key"
+            );
+            let openai = openai.as_ref().expect("openai endpoint");
+            assert_eq!(openai.api_base, "https://example.test/openai");
+            assert_eq!(
+                openai.api_key.as_ref().expect("openai key").expose_secret(),
+                "openai-key"
+            );
+            let systemone = systemone.as_ref().expect("systemone endpoint");
+            assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
+            assert_eq!(
+                systemone.api_key.as_ref().expect("systemone key").expose_secret(),
+                "systemone-key"
+            );
+        });
+        let gateway_value = serde_json::to_value(gateway).unwrap();
+        assert_eq!(gateway_value["api_key"], "[REDACTED]");
+        assert_eq!(
+            gateway_value["anthropic"]["api_base"],
+            "https://example.test/anthropic"
+        );
+        assert_eq!(gateway_value["anthropic"]["api_key"], "[REDACTED]");
+        assert_eq!(
+            gateway_value["openai"]["api_base"],
+            "https://example.test/openai"
+        );
+        assert_eq!(gateway_value["openai"]["api_key"], "[REDACTED]");
+        assert_eq!(
+            gateway_value["systemone"]["api_base"],
+            "https://example.test/systemone/v1"
+        );
+        assert_eq!(gateway_value["systemone"]["api_key"], "[REDACTED]");
+        assert_eq!(gateway_value["model_rewrite"]["judge"], "upstream-model");
+        assert_eq!(gateway_value["rate_limit"]["rpm"], 7);
     }
 
     #[test]
@@ -3092,7 +3062,8 @@ models:
 
     #[test]
     fn validation_rejects_an_api_key_that_expanded_to_empty() {
-        std::env::remove_var("LLMPROXY_TEST_UNSET_SERVER_KEY");
+        let mut env = test_support::env_lock();
+        env.remove_var("LLMPROXY_TEST_UNSET_SERVER_KEY");
         let raw = r#"
 server:
   api_key: "${LLMPROXY_TEST_UNSET_SERVER_KEY}"
@@ -3476,6 +3447,111 @@ models:
     }
 
     #[test]
+    fn every_provider_variant_rejects_an_unknown_field() {
+        // Every variant keeps serde's `deny_unknown_fields` after macro
+        // expansion: an unrecognized key on any provider type must be a
+        // YAML schema error that names the field.
+        let providers = [
+            "    type: github_copilot",
+            "    type: anthropic\n    api_key: sk-test",
+            "    type: openai_compat\n    api_key: sk-test\n    api_base: https://x.example/v1",
+            "    type: openai_responses\n    api_key: sk-test\n    api_base: https://x.example/v1",
+            "    type: systemone\n    api_key: sk-test",
+            "    type: gateway\n    api_key: sk-test\n    anthropic:\n      api_base: https://x.example/anthropic",
+        ];
+        for provider in providers {
+            let raw = format!(
+                r#"
+providers:
+  - name: p
+{provider}
+    bogus_field: true
+models:
+  - name: m
+    primary: p
+"#
+            );
+            let err = Config::parse(&raw).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "unknown field should be a YAML error: {message}"
+            );
+            assert!(
+                message.contains("bogus_field"),
+                "the error should name the unknown field: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_fields_are_rejected_on_variants_that_do_not_declare_them() {
+        // `provider_config!` splices each shared field only into the
+        // variants that list it; a field outside a variant's capability
+        // matrix must not parse.
+        let cases = [
+            (
+                "provider_routing",
+                "    type: github_copilot\n    provider_routing:\n      only: [\"DeepInfra\"]",
+            ),
+            (
+                "provider_routing",
+                "    type: openai_responses\n    api_key: sk-test\n    api_base: https://x.example/v1\n    provider_routing:\n      only: [\"DeepInfra\"]",
+            ),
+            (
+                "provider_routing",
+                "    type: systemone\n    api_key: sk-test\n    provider_routing:\n      only: [\"DeepInfra\"]",
+            ),
+            (
+                "user_agent",
+                "    type: github_copilot\n    user_agent: omp/18.14.0",
+            ),
+            (
+                "referer",
+                "    type: github_copilot\n    referer: https://omp.sh/",
+            ),
+            (
+                "headers",
+                "    type: github_copilot\n    headers:\n      X-Title: omp",
+            ),
+            (
+                "auto_mode_model",
+                "    type: systemone\n    api_key: sk-test\n    auto_mode_model: smol-4-8",
+            ),
+            (
+                "reasoning_echo",
+                "    type: openai_responses\n    api_key: sk-test\n    api_base: https://x.example/v1\n    reasoning_echo: true",
+            ),
+            (
+                "thinking_when_absent",
+                "    type: openai_compat\n    api_key: sk-test\n    api_base: https://x.example/v1\n    thinking_when_absent: omit",
+            ),
+        ];
+        for (field, provider) in cases {
+            let raw = format!(
+                r#"
+providers:
+  - name: p
+{provider}
+models:
+  - name: m
+    primary: p
+"#
+            );
+            let err = Config::parse(&raw).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "{field} should be rejected as a YAML schema error: {message}"
+            );
+            assert!(
+                message.contains(field),
+                "the error should name `{field}`: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn duplicate_mapping_keys_keep_the_last_value() {
         // serde_yaml kept the later value for duplicate keys in a mapping,
         // and `config.example.yaml` documents that for `model_rewrite`.
@@ -3498,6 +3574,70 @@ models:
         let rewrite = cfg.find_provider("oa").unwrap().model_rewrite();
         assert_eq!(rewrite.len(), 1);
         assert_eq!(rewrite.get("claude-a").unwrap(), "second");
+    }
+
+    #[test]
+    fn duplicate_keys_in_shared_provider_fields_keep_the_last_value() {
+        // The macro-spliced mapping fields keep YAML last-wins semantics:
+        // duplicate keys inside `model_rewrite` (HashMap) and `headers`
+        // (BTreeMap) collapse to the later entry on an ordinary provider
+        // and on a gateway variant alike.
+        let raw = r#"
+providers:
+  - name: router
+    type: anthropic
+    api_key: sk-test
+    model_rewrite:
+      claude-a: first
+      claude-a: second
+    headers:
+      X-Title: first
+      X-Title: final
+models:
+  - name: m
+    primary: router
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        let provider = &cfg.providers[0];
+        assert_eq!(provider.model_rewrite().len(), 1);
+        assert_eq!(
+            provider.model_rewrite().get("claude-a").map(String::as_str),
+            Some("second")
+        );
+        expect_variant!(provider, ProviderConfig::Anthropic { headers, .. } => {
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers.get("X-Title").map(String::as_str), Some("final"));
+        });
+
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    api_key: k
+    openai:
+      api_base: "https://example.test/openai"
+      api: chat
+    model_rewrite:
+      claude-b: first
+      claude-b: second
+    headers:
+      X-Title: first
+      X-Title: final
+models:
+  - name: m
+    primary: gw
+"#;
+        let cfg = Config::parse(raw).unwrap();
+        let gateway = &cfg.providers[0];
+        assert_eq!(gateway.model_rewrite().len(), 1);
+        assert_eq!(
+            gateway.model_rewrite().get("claude-b").map(String::as_str),
+            Some("second")
+        );
+        expect_variant!(gateway, ProviderConfig::Gateway { headers, .. } => {
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers.get("X-Title").map(String::as_str), Some("final"));
+        });
     }
 
     #[test]
@@ -3530,6 +3670,53 @@ models:
 "#;
         let err = Config::parse(raw).unwrap_err();
         assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn merge_keys_remain_ordinary_inside_shared_blocks() {
+        // `<<` stays an ordinary key inside macro-spliced shared fields
+        // and endpoint blocks, as it is at the model_rewrite mapping.
+        let raws = [
+            r#"
+providers:
+  - name: first
+    type: anthropic
+    api_key: sk-test
+    rate_limit: &base
+      rpm: 10
+  - name: second
+    type: anthropic
+    api_key: sk-test
+    rate_limit:
+      <<: *base
+models:
+  - name: m
+    primary: first
+"#,
+            r#"
+providers:
+  - name: first
+    type: gateway
+    api_key: k
+    anthropic: &ep
+      api_base: "https://example.test/anthropic"
+  - name: second
+    type: gateway
+    api_key: k
+    anthropic:
+      <<: *ep
+models:
+  - name: m
+    primary: first
+"#,
+        ];
+        for raw in raws {
+            let err = Config::parse(raw).unwrap_err();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "a merge key inside a shared block must stay ordinary: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -3959,23 +4146,29 @@ models:
 
     #[test]
     fn gateway_endpoint_blocks_reject_unknown_fields() {
-        // deny_unknown_fields on the endpoint structs, not just the
-        // variant: a typo inside `anthropic:` must not be silently
+        // deny_unknown_fields on every endpoint struct, not just the
+        // variant: a typo inside any endpoint block must not be silently
         // ignored (the block is the operator's whole intent).
-        let raw = r#"
-providers:
-  - name: gw
-    type: gateway
-    api_key: k
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      bogus: true
-models:
-  - name: m
-    primary: gw
-"#;
-        let err = Config::parse(raw).unwrap_err();
-        assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
+        let endpoints = [
+            "    anthropic:\n      api_base: \"https://example.test/anthropic\"\n      bogus: true\n",
+            "    openai:\n      api_base: \"https://example.test/v1\"\n      api: chat\n      bogus: true\n",
+            "    systemone:\n      api_base: \"https://example.test/systemone/v1\"\n      bogus: true\n",
+        ];
+        for endpoint in endpoints {
+            let raw = format!(
+                "providers:\n  - name: gw\n    type: gateway\n    api_key: k\n{endpoint}models:\n  - name: m\n    primary: gw\n"
+            );
+            let err = Config::parse(&raw).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "got non-YAML error: {message}"
+            );
+            assert!(
+                message.contains("bogus"),
+                "the unknown endpoint field should be named: {message}"
+            );
+        }
     }
 
     /// `reasoning_echo: true` parses correctly on `openai_compat`
@@ -4399,14 +4592,15 @@ models:
         }
     }
 
-    /// The routing block is only accepted on the two variants that can
-    /// drive OpenRouter's `provider` object. `github_copilot` and
-    /// `openai_responses` reject it.
+    /// The routing block is only accepted on the variants that can
+    /// drive OpenRouter's `provider` object. `github_copilot`,
+    /// `openai_responses`, and `systemone` reject it.
     #[test]
     fn provider_routing_is_rejected_on_variants_without_it() {
         for ty in [
             "type: github_copilot",
             "type: openai_responses\n    api_base: https://api.example.test/v1",
+            "type: systemone",
         ] {
             let raw = format!(
                 r#"
@@ -4660,7 +4854,8 @@ models:
 
     #[test]
     fn no_secrets_block_keeps_env_behavior() {
-        std::env::set_var("LLMPROXY_SECRET_NOBLOCK", "from-env");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_SECRET_NOBLOCK", "from-env");
         let cfg = Config::parse(&secret_config("LLMPROXY_SECRET_NOBLOCK", "")).unwrap();
         assert_eq!(api_key_of(&cfg), "from-env");
         assert_eq!(cfg.secrets.provider, SecretsProvider::None);
@@ -4668,7 +4863,8 @@ models:
 
     #[test]
     fn null_secrets_block_is_ignored() {
-        std::env::set_var("LLMPROXY_SECRET_NULL", "from-env");
+        let mut env = test_support::env_lock();
+        env.set_var("LLMPROXY_SECRET_NULL", "from-env");
         let cfg = Config::parse(&secret_config("LLMPROXY_SECRET_NULL", "secrets:")).unwrap();
         assert_eq!(api_key_of(&cfg), "from-env");
         assert_eq!(cfg.secrets.provider, SecretsProvider::None);
@@ -4676,38 +4872,41 @@ models:
 
     #[test]
     fn file_overlay_wins_over_environment() {
-        let var = "LLMPROXY_SECRET_OVERRIDE";
-        std::env::set_var(var, "from-env");
+        const VAR: &str = "LLMPROXY_SECRET_OVERRIDE";
+        let mut env = test_support::env_lock();
+        env.set_var(VAR, "from-env");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.env");
-        std::fs::write(&path, format!("{var}=from-file\n")).unwrap();
+        std::fs::write(&path, format!("{VAR}=from-file\n")).unwrap();
         let block = format!(
             "secrets:\n  provider: file\n  file:\n    path: {}\n    required: true",
             path.display()
         );
-        let cfg = Config::parse(&secret_config(var, &block)).unwrap();
+        let cfg = Config::parse(&secret_config(VAR, &block)).unwrap();
         assert_eq!(api_key_of(&cfg), "from-file");
     }
 
     #[test]
     fn file_overlay_supplies_keys_the_environment_lacks() {
-        let var = "LLMPROXY_SECRET_FILEONLY";
-        std::env::remove_var(var);
+        const VAR: &str = "LLMPROXY_SECRET_FILEONLY";
+        let mut env = test_support::env_lock();
+        env.remove_var(VAR);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.env");
-        std::fs::write(&path, format!("{var}=from-file\n")).unwrap();
+        std::fs::write(&path, format!("{VAR}=from-file\n")).unwrap();
         let block = format!(
             "secrets:\n  provider: file\n  file:\n    path: {}",
             path.display()
         );
-        let cfg = Config::parse(&secret_config(var, &block)).unwrap();
+        let cfg = Config::parse(&secret_config(VAR, &block)).unwrap();
         assert_eq!(api_key_of(&cfg), "from-file");
     }
 
     #[test]
     fn file_overlay_falls_back_to_environment_for_absent_keys() {
-        let var = "LLMPROXY_SECRET_FALLBACK";
-        std::env::set_var(var, "from-env");
+        const VAR: &str = "LLMPROXY_SECRET_FALLBACK";
+        let mut env = test_support::env_lock();
+        env.set_var(VAR, "from-env");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.env");
         // The file does not mention the key at all.
@@ -4716,35 +4915,37 @@ models:
             "secrets:\n  provider: file\n  file:\n    path: {}",
             path.display()
         );
-        let cfg = Config::parse(&secret_config(var, &block)).unwrap();
+        let cfg = Config::parse(&secret_config(VAR, &block)).unwrap();
         assert_eq!(api_key_of(&cfg), "from-env");
     }
 
     #[test]
     fn missing_required_file_fails_startup() {
-        let var = "LLMPROXY_SECRET_REQUIRED";
-        std::env::set_var(var, "from-env");
+        const VAR: &str = "LLMPROXY_SECRET_REQUIRED";
+        let mut env = test_support::env_lock();
+        env.set_var(VAR, "from-env");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.env");
         let block = format!(
             "secrets:\n  provider: file\n  file:\n    path: {}\n    required: true",
             path.display()
         );
-        let err = Config::parse(&secret_config(var, &block)).unwrap_err();
+        let err = Config::parse(&secret_config(VAR, &block)).unwrap_err();
         assert!(format!("{err}").contains("read secrets file"), "{err}");
     }
 
     #[test]
     fn missing_optional_file_falls_back_to_environment() {
-        let var = "LLMPROXY_SECRET_OPTIONAL";
-        std::env::set_var(var, "from-env");
+        const VAR: &str = "LLMPROXY_SECRET_OPTIONAL";
+        let mut env = test_support::env_lock();
+        env.set_var(VAR, "from-env");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.env");
         let block = format!(
             "secrets:\n  provider: file\n  file:\n    path: {}\n    required: false",
             path.display()
         );
-        let cfg = Config::parse(&secret_config(var, &block)).unwrap();
+        let cfg = Config::parse(&secret_config(VAR, &block)).unwrap();
         assert_eq!(api_key_of(&cfg), "from-env");
     }
 
@@ -4794,16 +4995,17 @@ models:
 
     #[test]
     fn secrets_path_may_come_from_the_environment() {
-        let var = "LLMPROXY_SECRET_VIAPATH";
-        let path_var = "LLMPROXY_SECRETS_PATH_VIAENV";
-        std::env::set_var(var, "from-env");
+        const VAR: &str = "LLMPROXY_SECRET_VIAPATH";
+        const PATH_VAR: &str = "LLMPROXY_SECRETS_PATH_VIAENV";
+        let mut env = test_support::env_lock();
+        env.set_var(VAR, "from-env");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.env");
-        std::fs::write(&path, format!("{var}=from-file\n")).unwrap();
-        std::env::set_var(path_var, &path.display().to_string());
-        let quote = format!("\"${{{path_var}}}\"");
+        std::fs::write(&path, format!("{VAR}=from-file\n")).unwrap();
+        env.set_var(PATH_VAR, path.display().to_string());
+        let quote = format!("\"${{{PATH_VAR}}}\"");
         let block = format!("secrets:\n  provider: file\n  file:\n    path: {quote}\n");
-        let cfg = Config::parse(&secret_config(var, &block)).unwrap();
+        let cfg = Config::parse(&secret_config(VAR, &block)).unwrap();
         assert_eq!(api_key_of(&cfg), "from-file");
     }
 
@@ -4981,6 +5183,563 @@ models:
         );
     }
 
+    #[test]
+    fn shared_provider_fields_serialize_with_the_existing_skip_and_null_rules() {
+        // Defaults: model_rewrite and use_proxy always serialize; optional
+        // shared fields and identity keys are omitted; credential Options
+        // keep their null-when-absent vs redacted-when-present distinction;
+        // unique per-variant fields stay around the macro-spliced groups.
+        const DEFAULTS: &str = r#"
+providers:
+  - name: copilot
+    type: github_copilot
+  - name: anthropic_default
+    type: anthropic
+    api_key: sk-test
+  - name: compat_default
+    type: openai_compat
+    api_key: sk-test
+    api_base: https://x.example/v1
+  - name: responses_default
+    type: openai_responses
+    api_key: sk-test
+    api_base: https://x.example/v1
+  - name: systemone_default
+    type: systemone
+    api_key: sk-test
+  - name: gateway_default
+    type: gateway
+    api_key: sk-test
+    openai:
+      api_base: https://x.example/v1
+      api: chat
+models:
+  - name: m
+    primary: copilot
+"#;
+        let cfg = Config::parse(DEFAULTS).unwrap();
+        assert_eq!(cfg.providers.len(), 6);
+        for p in &cfg.providers {
+            let kind = p.type_label();
+            let value = serde_json::to_value(p).unwrap();
+            assert_eq!(
+                value["model_rewrite"].as_object().map(|m| m.is_empty()),
+                Some(true),
+                "{kind}: empty model_rewrite must still serialize"
+            );
+            assert_eq!(value["use_proxy"], false, "{kind}");
+            for omitted in [
+                "auto_mode_model",
+                "provider_routing",
+                "rate_limit",
+                "user_agent",
+                "referer",
+                "headers",
+            ] {
+                assert!(
+                    value.get(omitted).is_none(),
+                    "{kind}: default {omitted} must be omitted: {value}"
+                );
+            }
+            match p {
+                ProviderConfig::GithubCopilot {
+                    name,
+                    token_store_key,
+                    ..
+                } => {
+                    assert_eq!(name, "copilot");
+                    assert!(token_store_key.is_none());
+                    assert_eq!(value["vscode_version"], "1.95.0");
+                    assert_eq!(value["account_type"], "individual");
+                    assert!(value.get("token_store_key").is_some());
+                    assert!(value["token_store_key"].is_null(), "{value}");
+                    assert!(value.get("api_key").is_none(), "{value}");
+                }
+                ProviderConfig::Anthropic { name, .. } => {
+                    assert_eq!(name, "anthropic_default");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_eq!(value["api_base"], default_api_base_anthropic());
+                    assert_eq!(value["thinking_when_absent"], "disabled");
+                }
+                ProviderConfig::OpenaiCompat { name, .. } => {
+                    assert_eq!(name, "compat_default");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_eq!(value["reasoning_echo"], false);
+                }
+                ProviderConfig::OpenaiResponses { name, .. } => {
+                    assert_eq!(name, "responses_default");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                }
+                ProviderConfig::SystemOne { name, .. } => {
+                    assert_eq!(name, "systemone_default");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_eq!(value["api_base"], default_api_base_systemone());
+                }
+                ProviderConfig::Gateway {
+                    name,
+                    api_key,
+                    anthropic,
+                    openai,
+                    systemone,
+                    ..
+                } => {
+                    assert_eq!(name, "gateway_default");
+                    assert!(api_key.is_some());
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert!(anthropic.is_none());
+                    assert!(systemone.is_none());
+                    assert!(value.get("anthropic").is_none(), "{value}");
+                    assert!(value.get("systemone").is_none(), "{value}");
+                    assert!(openai.is_some());
+                    let openai_value = &value["openai"];
+                    assert!(openai_value.is_object(), "{value}");
+                    assert_eq!(openai_value["api_base"], "https://x.example/v1");
+                    assert_eq!(openai_value["api"], "chat");
+                    assert_eq!(openai_value["reasoning_echo"], false);
+                    assert!(openai_value.get("api_key").is_some());
+                    assert!(openai_value["api_key"].is_null(), "{value}");
+                }
+            }
+        }
+
+        const FULL: &str = r#"
+providers:
+  - name: copilot_full
+    type: github_copilot
+    vscode_version: "1.96.0"
+    account_type: business
+    token_store_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    model_rewrite:
+      claude-a: upstream-a
+    auto_mode_model: auto-model
+    use_proxy: true
+    rate_limit:
+      rpm: 12
+  - name: anthropic_full
+    type: anthropic
+    api_key: sk-test
+    api_base: https://openrouter.ai/api/v1
+    model_rewrite:
+      claude-a: upstream-a
+    auto_mode_model: auto-model
+    use_proxy: true
+    provider_routing:
+      only: ["DeepInfra"]
+    thinking_when_absent: omit
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: omp
+    rate_limit:
+      rpm: 12
+  - name: compat_full
+    type: openai_compat
+    api_key: sk-test
+    api_base: https://openrouter.ai/api/v1
+    model_rewrite:
+      claude-a: upstream-a
+    auto_mode_model: auto-model
+    use_proxy: true
+    provider_routing:
+      only: ["DeepInfra"]
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: omp
+    reasoning_echo: true
+    rate_limit:
+      rpm: 12
+  - name: responses_full
+    type: openai_responses
+    api_key: sk-test
+    api_base: https://x.example/v1
+    model_rewrite:
+      claude-a: upstream-a
+    auto_mode_model: auto-model
+    use_proxy: true
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: omp
+    rate_limit:
+      rpm: 12
+  - name: systemone_full
+    type: systemone
+    api_key: sk-test
+    api_base: "https://example.test/systemone/v1"
+    model_rewrite:
+      claude-a: upstream-a
+    use_proxy: true
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: omp
+    rate_limit:
+      rpm: 12
+  - name: gateway_full
+    type: gateway
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      api_key: anthropic-key
+      thinking_when_absent: effort_low
+    openai:
+      api_base: "https://example.test/openai"
+      api_key: openai-key
+      api: chat
+      reasoning_echo: true
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+      api_key: systemone-key
+    model_rewrite:
+      claude-a: upstream-a
+    auto_mode_model: auto-model
+    provider_routing:
+      only: ["DeepInfra"]
+    use_proxy: true
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: omp
+    rate_limit:
+      rpm: 12
+models:
+  - name: m
+    primary: copilot_full
+"#;
+        let assert_in_order = |haystack: &str, keys: &[&str]| {
+            let positions: Vec<usize> = keys
+                .iter()
+                .map(|key| {
+                    haystack
+                        .find(&format!("\"{key}\""))
+                        .unwrap_or_else(|| panic!("key `{key}` missing from {haystack}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "keys {keys:?} out of declaration order in {haystack}"
+            );
+        };
+
+        let full_cfg = Config::parse(FULL).unwrap();
+        assert_eq!(full_cfg.providers.len(), 6);
+        for p in &full_cfg.providers {
+            let kind = p.type_label();
+            let value = serde_json::to_value(p).unwrap();
+            let serialized = serde_json::to_string(p).unwrap();
+            assert_eq!(value["model_rewrite"]["claude-a"], "upstream-a", "{kind}");
+            assert_eq!(value["use_proxy"], true, "{kind}");
+            assert_eq!(value["rate_limit"]["rpm"], 12, "{kind}");
+            if matches!(p, ProviderConfig::GithubCopilot { .. }) {
+                for omitted in ["user_agent", "referer", "headers"] {
+                    assert!(
+                        value.get(omitted).is_none(),
+                        "{kind}: {omitted} must be omitted: {value}"
+                    );
+                }
+            } else {
+                assert_eq!(value["user_agent"], "omp/18.14.0", "{kind}");
+                assert_eq!(value["referer"], "https://omp.sh/", "{kind}");
+                assert_eq!(value["headers"]["X-Title"], "omp", "{kind}");
+            }
+            if matches!(p, ProviderConfig::SystemOne { .. }) {
+                assert!(
+                    value.get("auto_mode_model").is_none(),
+                    "{kind}: auto_mode_model is unsupported: {value}"
+                );
+            } else {
+                assert_eq!(value["auto_mode_model"], "auto-model", "{kind}");
+            }
+            let routing_supported = matches!(
+                p,
+                ProviderConfig::Anthropic { .. }
+                    | ProviderConfig::OpenaiCompat { .. }
+                    | ProviderConfig::Gateway { .. }
+            );
+            if routing_supported {
+                assert_eq!(value["provider_routing"]["only"][0], "DeepInfra", "{kind}");
+            } else {
+                assert!(
+                    value.get("provider_routing").is_none(),
+                    "{kind}: provider_routing is unsupported: {value}"
+                );
+            }
+            match p {
+                ProviderConfig::GithubCopilot {
+                    name,
+                    token_store_key,
+                    ..
+                } => {
+                    assert_eq!(name, "copilot_full");
+                    assert!(token_store_key.is_some());
+                    assert_eq!(value["vscode_version"], "1.96.0");
+                    assert_eq!(value["account_type"], "business");
+                    assert_eq!(value["token_store_key"], "[REDACTED]");
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "vscode_version",
+                            "account_type",
+                            "token_store_key",
+                            "model_rewrite",
+                            "auto_mode_model",
+                            "use_proxy",
+                            "rate_limit",
+                        ],
+                    );
+                }
+                ProviderConfig::Anthropic {
+                    name,
+                    api_key,
+                    thinking_when_absent,
+                    ..
+                } => {
+                    assert_eq!(name, "anthropic_full");
+                    assert_eq!(api_key.expose_secret(), "sk-test");
+                    assert_eq!(*thinking_when_absent, ThinkingWhenAbsent::Omit);
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_eq!(value["thinking_when_absent"], "omit");
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "name",
+                            "api_key",
+                            "api_base",
+                            "model_rewrite",
+                            "auto_mode_model",
+                            "use_proxy",
+                            "provider_routing",
+                            "thinking_when_absent",
+                            "user_agent",
+                            "referer",
+                            "headers",
+                            "rate_limit",
+                        ],
+                    );
+                }
+                ProviderConfig::OpenaiCompat {
+                    name,
+                    reasoning_echo,
+                    ..
+                } => {
+                    assert_eq!(name, "compat_full");
+                    assert!(*reasoning_echo);
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_eq!(value["reasoning_echo"], true);
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "name",
+                            "api_key",
+                            "api_base",
+                            "model_rewrite",
+                            "auto_mode_model",
+                            "use_proxy",
+                            "provider_routing",
+                            "user_agent",
+                            "referer",
+                            "headers",
+                            "reasoning_echo",
+                            "rate_limit",
+                        ],
+                    );
+                }
+                ProviderConfig::OpenaiResponses { name, .. } => {
+                    assert_eq!(name, "responses_full");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "name",
+                            "api_key",
+                            "api_base",
+                            "model_rewrite",
+                            "auto_mode_model",
+                            "use_proxy",
+                            "user_agent",
+                            "referer",
+                            "headers",
+                            "rate_limit",
+                        ],
+                    );
+                }
+                ProviderConfig::SystemOne { name, api_base, .. } => {
+                    assert_eq!(name, "systemone_full");
+                    assert_eq!(api_base, "https://example.test/systemone/v1");
+                    assert_eq!(value["api_base"], "https://example.test/systemone/v1");
+                    assert_eq!(value["api_key"], "[REDACTED]");
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "name",
+                            "api_key",
+                            "api_base",
+                            "model_rewrite",
+                            "use_proxy",
+                            "user_agent",
+                            "referer",
+                            "headers",
+                            "rate_limit",
+                        ],
+                    );
+                }
+                ProviderConfig::Gateway {
+                    name,
+                    api_key,
+                    anthropic,
+                    openai,
+                    systemone,
+                    ..
+                } => {
+                    assert_eq!(name, "gateway_full");
+                    assert!(api_key.is_none());
+                    assert!(value.get("api_key").is_some(), "{value}");
+                    assert!(value["api_key"].is_null(), "{value}");
+                    assert_in_order(
+                        &serialized,
+                        &[
+                            "name",
+                            "api_key",
+                            "anthropic",
+                            "openai",
+                            "systemone",
+                            "model_rewrite",
+                            "auto_mode_model",
+                            "provider_routing",
+                            "use_proxy",
+                            "user_agent",
+                            "referer",
+                            "headers",
+                            "rate_limit",
+                        ],
+                    );
+
+                    let anthropic = anthropic.as_ref().expect("anthropic endpoint");
+                    assert_eq!(anthropic.api_base, "https://example.test/anthropic");
+                    assert_eq!(
+                        anthropic
+                            .api_key
+                            .as_ref()
+                            .expect("anthropic key")
+                            .expose_secret(),
+                        "anthropic-key"
+                    );
+                    assert_eq!(
+                        anthropic.thinking_when_absent,
+                        ThinkingWhenAbsent::EffortLow
+                    );
+                    let anthropic_value = &value["anthropic"];
+                    assert!(anthropic_value.is_object(), "{value}");
+                    assert_eq!(
+                        anthropic_value["api_base"],
+                        "https://example.test/anthropic"
+                    );
+                    assert_eq!(anthropic_value["api_key"], "[REDACTED]");
+                    assert_eq!(anthropic_value["thinking_when_absent"], "effort_low");
+                    assert!(anthropic_value.get("api").is_none(), "{value}");
+                    assert_in_order(
+                        &serde_json::to_string(anthropic).unwrap(),
+                        &["api_base", "api_key", "thinking_when_absent"],
+                    );
+
+                    let openai = openai.as_ref().expect("openai endpoint");
+                    assert_eq!(openai.api_base, "https://example.test/openai");
+                    assert_eq!(
+                        openai.api_key.as_ref().expect("openai key").expose_secret(),
+                        "openai-key"
+                    );
+                    assert_eq!(openai.api, OpenAiApi::Chat);
+                    assert!(openai.reasoning_echo);
+                    let openai_value = &value["openai"];
+                    assert!(openai_value.is_object(), "{value}");
+                    assert_eq!(openai_value["api_base"], "https://example.test/openai");
+                    assert_eq!(openai_value["api_key"], "[REDACTED]");
+                    assert_eq!(openai_value["api"], "chat");
+                    assert_eq!(openai_value["reasoning_echo"], true);
+                    assert!(
+                        openai_value.get("thinking_when_absent").is_none(),
+                        "{value}"
+                    );
+                    assert_in_order(
+                        &serde_json::to_string(openai).unwrap(),
+                        &["api_base", "api_key", "api", "reasoning_echo"],
+                    );
+
+                    let systemone = systemone.as_ref().expect("systemone endpoint");
+                    assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
+                    assert_eq!(
+                        systemone
+                            .api_key
+                            .as_ref()
+                            .expect("systemone key")
+                            .expose_secret(),
+                        "systemone-key"
+                    );
+                    let systemone_value = &value["systemone"];
+                    assert!(systemone_value.is_object(), "{value}");
+                    assert_eq!(
+                        systemone_value["api_base"],
+                        "https://example.test/systemone/v1"
+                    );
+                    assert_eq!(systemone_value["api_key"], "[REDACTED]");
+                    assert_eq!(systemone_value.as_object().map(|o| o.len()), Some(2));
+                    assert_in_order(
+                        &serde_json::to_string(systemone).unwrap(),
+                        &["api_base", "api_key"],
+                    );
+
+                    let dumped = serde_saphyr::to_string(p).unwrap();
+                    let reparsed: ProviderConfig = serde_saphyr::from_str(&dumped).unwrap();
+                    expect_variant!(&reparsed, ProviderConfig::Gateway {
+                        api_key,
+                        anthropic,
+                        openai,
+                        systemone,
+                        ..
+                    } => {
+                        assert!(api_key.is_none());
+                        let anthropic = anthropic.as_ref().expect("reparsed anthropic");
+                        assert_eq!(anthropic.api_base, "https://example.test/anthropic");
+                        assert_eq!(
+                            anthropic
+                                .api_key
+                                .as_ref()
+                                .expect("redacted anthropic key")
+                                .expose_secret(),
+                            "[REDACTED]"
+                        );
+                        assert_eq!(
+                            anthropic.thinking_when_absent,
+                            ThinkingWhenAbsent::EffortLow
+                        );
+                        let openai = openai.as_ref().expect("reparsed openai");
+                        assert_eq!(openai.api_base, "https://example.test/openai");
+                        assert_eq!(
+                            openai
+                                .api_key
+                                .as_ref()
+                                .expect("redacted openai key")
+                                .expose_secret(),
+                            "[REDACTED]"
+                        );
+                        assert_eq!(openai.api, OpenAiApi::Chat);
+                        assert!(openai.reasoning_echo);
+                        let systemone = systemone.as_ref().expect("reparsed systemone");
+                        assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
+                        assert_eq!(
+                            systemone
+                                .api_key
+                                .as_ref()
+                                .expect("redacted systemone key")
+                                .expose_secret(),
+                            "[REDACTED]"
+                        );
+                    });
+                }
+            }
+        }
+    }
+
     // ── per-provider identity fields ──────────────────────────────────
     //
     // `user_agent` / `referer` / `headers` are per-provider and optional.
@@ -5037,6 +5796,23 @@ providers:
     type: openai_responses
     api_key: "key"
     api_base: "https://example.invalid"
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: "omp"
+  - name: typesafe
+    type: systemone
+    api_key: "key"
+    user_agent: "omp/18.14.0"
+    referer: "https://omp.sh/"
+    headers:
+      X-Title: "omp"
+  - name: gateway
+    type: gateway
+    api_key: "key"
+    openai:
+      api_base: "https://example.invalid"
+      api: chat
     user_agent: "omp/18.14.0"
     referer: "https://omp.sh/"
     headers:
@@ -5265,5 +6041,179 @@ models:
 "#;
         let err = Config::parse(no_key).unwrap_err().to_string();
         assert!(err.contains("systemone endpoint has no credential"), "{err}");
+    }
+
+    #[test]
+    fn gateway_with_systemone_and_openai_or_anthropic_combinations_roundtrip() {
+        let assert_gateway = |provider: &ProviderConfig,
+                              label: &str,
+                              expected_api_base: &str,
+                              expected_key: &str,
+                              has_anthropic: bool,
+                              has_openai: bool| {
+            assert_eq!(provider.api_base(), Some(expected_api_base), "{label}");
+            expect_variant!(provider, ProviderConfig::Gateway {
+                api_key,
+                anthropic,
+                openai,
+                systemone,
+                ..
+            } => {
+                assert_eq!(
+                    api_key.as_ref().expect("gateway key").expose_secret(),
+                    expected_key,
+                    "{label}"
+                );
+                assert_eq!(anthropic.is_some(), has_anthropic, "{label}");
+                assert_eq!(openai.is_some(), has_openai, "{label}");
+                if let Some(endpoint) = anthropic {
+                    assert_eq!(
+                        endpoint.api_base,
+                        "https://example.test/anthropic",
+                        "{label}"
+                    );
+                    assert_eq!(
+                        endpoint.thinking_when_absent,
+                        ThinkingWhenAbsent::Omit,
+                        "{label}"
+                    );
+                }
+                if let Some(endpoint) = openai {
+                    assert_eq!(
+                        endpoint.api_base,
+                        "https://example.test/openai",
+                        "{label}"
+                    );
+                    assert_eq!(endpoint.api, OpenAiApi::Chat, "{label}");
+                    assert!(endpoint.reasoning_echo, "{label}");
+                }
+                let systemone = systemone
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}: systemone endpoint missing"));
+                assert_eq!(
+                    systemone.api_base,
+                    "https://example.test/systemone/v1",
+                    "{label}"
+                );
+            });
+        };
+
+        let cases = [
+            (
+                "anthropic + systemone",
+                "https://example.test/anthropic",
+                true,
+                false,
+                r#"
+providers:
+  - name: g
+    type: gateway
+    api_key: "shared-key"
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      thinking_when_absent: omit
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+models:
+  - name: m
+    primary: g
+"#,
+            ),
+            (
+                "openai + systemone",
+                "https://example.test/openai",
+                false,
+                true,
+                r#"
+providers:
+  - name: g
+    type: gateway
+    api_key: "shared-key"
+    openai:
+      api_base: "https://example.test/openai"
+      api: chat
+      reasoning_echo: true
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+models:
+  - name: m
+    primary: g
+"#,
+            ),
+            (
+                "anthropic + openai + systemone",
+                "https://example.test/anthropic",
+                true,
+                true,
+                r#"
+providers:
+  - name: g
+    type: gateway
+    api_key: "shared-key"
+    anthropic:
+      api_base: "https://example.test/anthropic"
+      thinking_when_absent: omit
+    openai:
+      api_base: "https://example.test/openai"
+      api: chat
+      reasoning_echo: true
+    systemone:
+      api_base: "https://example.test/systemone/v1"
+models:
+  - name: m
+    primary: g
+"#,
+            ),
+        ];
+        for (label, expected_api_base, has_anthropic, has_openai, raw) in cases {
+            let cfg = Config::parse(raw).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_gateway(
+                &cfg.providers[0],
+                label,
+                expected_api_base,
+                "shared-key",
+                has_anthropic,
+                has_openai,
+            );
+            let dumped = serde_saphyr::to_string(&cfg).unwrap();
+            let reparsed = Config::parse(&dumped)
+                .unwrap_or_else(|e| panic!("{label}: reparse failed: {e}"));
+            assert_gateway(
+                &reparsed.providers[0],
+                label,
+                expected_api_base,
+                "[REDACTED]",
+                has_anthropic,
+                has_openai,
+            );
+
+            let provider_unknown =
+                raw.replace("models:\n", "    bogus_gateway_field: true\nmodels:\n");
+            let err = Config::parse(&provider_unknown).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "{label}: unknown provider field must be a YAML error: {message}"
+            );
+            assert!(
+                message.contains("bogus_gateway_field"),
+                "{label}: {message}"
+            );
+
+            let endpoint_unknown = raw.replace(
+                "    systemone:\n",
+                "    systemone:\n      bogus_systemone_field: true\n",
+            );
+            let err = Config::parse(&endpoint_unknown).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ProxyError::Yaml(_)),
+                "{label}: unknown endpoint field must be a YAML error: {message}"
+            );
+            assert!(
+                message.contains("bogus_systemone_field"),
+                "{label}: {message}"
+            );
+        }
     }
 }
