@@ -61,8 +61,9 @@ restrictions; the official API answers 451 in some regions.
 
 Because the cooldown is keyed by provider name, a per-model region block on a
 multi-protocol gateway (e.g. `oc_go`) also skips that gateway's LLM routes
-starting at `cooldown_seconds`（有恢复提示按提示，否则指数退避到
-`cooldown_max_backoff_seconds`）; deploy a systemone-only provider entry when
+starting at `cooldown_seconds` (the recovery hint when one is present,
+otherwise exponential backoff up to `cooldown_max_backoff_seconds`); deploy a
+systemone-only provider entry when
 that blast radius matters.
 
 ### Compatibility limits

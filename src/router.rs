@@ -273,15 +273,11 @@ const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 /// Short bench for transient upstream/transport failures.
 const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Longer bench for a model the upstream says this provider cannot serve.
-const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(60);
-
 /// Cooldown class for an upstream HTTP failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailureCooldown {
     Transient,
     Sticky,
-    ModelUnsupported,
 }
 
 impl FailureCooldown {
@@ -293,16 +289,51 @@ impl FailureCooldown {
         }
     }
 
-    fn for_model_unsupported() -> Self {
-        Self::ModelUnsupported
-    }
-
     fn ttl(self, configured_cooldown: Duration) -> Duration {
         match self {
             Self::Transient => TRANSIENT_COOLDOWN,
             Self::Sticky => configured_cooldown,
-            Self::ModelUnsupported => MODEL_UNSUPPORTED_COOLDOWN,
         }
+    }
+}
+
+/// Whether an in-place retry of the same provider can still succeed.
+///
+/// A retry is pointless when the upstream already told us that this
+/// provider is out of capacity and when it will accept traffic again:
+///
+/// - a quota / rate-limit class status (402 / 429 plus the route-local
+///   sticky set): the account is out of quota, an immediate second
+///   request burns time and hits the same wall,
+/// - an explicit recovery hint (header or body): the upstream named
+///   the time it will serve requests again,
+/// - the model-unsupported rule: the provider says it cannot serve
+///   this model, so an identical retry cannot succeed either,
+/// - OpenRouter provider-side envelopes, which have their own
+///   advance/bench handling.
+///
+/// Every other failure (5xx, transport failure) keeps the ordinary
+/// in-place retry: those can be transient.
+fn retry_in_place_is_useful(err: &ProxyError, extra_cooldownable: &[u16]) -> bool {
+    match err {
+        ProxyError::Upstream {
+            status,
+            recovery,
+            ..
+        } => {
+            if recovery.is_some() || is_model_unsupported(err) {
+                return false;
+            }
+            FailureCooldown::for_status(*status, extra_cooldownable) != FailureCooldown::Sticky
+        }
+        // OpenRouter provider-side envelopes never retry the same body in
+        // place: a plain one advances without a cooldown, a model-unsupported
+        // one benches the provider for 60 s, and an exhausted `only` list
+        // uses the exponential policy. Retrying here would duplicate the
+        // recorded failure.
+        ProxyError::OpenRouterProviderError { .. }
+        | ProxyError::OpenRouterProvidersExhausted { .. } => false,
+        _ => true,
     }
 }
 
@@ -338,9 +369,8 @@ enum AttemptOutcome {
     Recorded { cooldown: Option<PendingCooldown> },
     /// The failure was recorded, but this provider cannot serve the
     /// request: do **not** retry it in place, advance to the next chain
-    /// entry. Used for OpenRouter provider-side errors and for an
-    /// exhausted OpenRouter `only` list (the latter is already cooled
-    /// down inside `record_attempt_error_with`).
+    /// entry. Used for a plain OpenRouter provider-side error (healthy
+    /// for other requests, so no cooldown).
     Advance,
     /// The error aborts the whole request — it is not a routing event.
     Abort,
@@ -1677,6 +1707,12 @@ impl Router {
                         }
                     }
                     Err(error) => {
+                        // A quota-class failure or an explicit recovery
+                        // hint means the upstream asked us to come back
+                        // later: retrying the same provider in place
+                        // would only burn the request's latency.
+                        let retry_in_place =
+                            retry_in_place_is_useful(&error, policy.extra_cooldownable_statuses);
                         if policy.classify_protocol_errors {
                             if let Some(skip) = classify_provider_error(&error) {
                                 let reason = skip.as_local_skip();
@@ -1712,6 +1748,13 @@ impl Router {
                                     }
                                 }
                                 last_error = Some(error);
+                                if !retry_in_place {
+                                    // The provider is benched and the
+                                    // upstream asked for a pause: hand
+                                    // the request to the next chain entry
+                                    // instead of retrying here.
+                                    break;
+                                }
                             }
                             AttemptOutcome::Advance => {
                                 last_error = Some(error);
@@ -2132,26 +2175,25 @@ impl Router {
             recovery,
         } = err {
             // The provider tried every remaining OpenRouter `only`
-            // candidate and they all failed. Record the attempt, bench
-            // the provider with the model's normal cooldown, and advance
-            // without an in-place retry.
+            // candidate and they all failed. Record the attempt and
+            // return the bench through the deferred pending path so an
+            // earlier failure from the same provider is merged instead of
+            // written twice.
             attempts.push(RouteStep::Failed {
                 provider: name.to_string(),
                 status: *status,
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
-            let max_backoff = Duration::from_secs(self.cfg.cooldown_max_backoff_seconds);
-            self.cooldown
-                .record_failure(
-                    name,
-                    *status,
-                    body,
-                    Duration::from_secs(model.cooldown_seconds),
-                    *recovery,
-                    max_backoff,
-                )
-                .await;
-            return AttemptOutcome::Advance;
+            return AttemptOutcome::Recorded {
+                cooldown: Some(PendingCooldown {
+                    policy: CooldownPolicy::Exponential {
+                        base_ttl: Duration::from_secs(model.cooldown_seconds),
+                        recovery: *recovery,
+                    },
+                    status: *status,
+                    reason: body.clone(),
+                }),
+            };
         }
         if let ProxyError::OpenRouterProviderError { status, body } = err {
             // OpenRouter's wrapper for "the routed provider returned an
@@ -3038,15 +3080,15 @@ mod tests {
         let (out, attempts, _served) = router.complete(model, &req).await.unwrap();
         assert!(matches!(out, ProviderOutput::Json(_)));
         assert_eq!(attempts.len(), 1);
-        match &attempts[0] {
+        expect_variant!(
+            &attempts[0],
             RouteStep::Failed {
                 provider, status, ..
             } => {
                 assert_eq!(provider, "primary");
                 assert_eq!(*status, 429);
             }
-            other => panic!("expected RouteStep::Failed, got {other:?}"),
-        }
+        );
     }
 
     #[tokio::test]
@@ -3058,11 +3100,16 @@ mod tests {
         let call_count = Arc::new(AtomicU32::new(0));
         let primary = Arc::new(CountingMockProvider {
             name: "primary".into(),
+            // A transient status: quota-class failures (402/429) and
+            // errors that carry a recovery hint are NOT retried in
+            // place -- see `quota_class_failure_is_not_retried_in_place`.
+            fail_status: 503,
             fail_count: 2,
             call_count: call_count.clone(),
         }) as SharedProvider;
         let backup = Arc::new(CountingMockProvider {
             name: "backup".into(),
+            fail_status: 0,
             fail_count: 0,
             call_count: Arc::new(AtomicU32::new(0)),
         }) as SharedProvider;
@@ -3127,17 +3174,17 @@ mod tests {
         // The attempts vector records the two failures before the success.
         assert_eq!(attempts.len(), 2);
         for a in &attempts {
-            match a {
+            expect_variant!(
+                a,
                 RouteStep::Failed {
                     provider, status, ..
                 } => {
                     assert_eq!(provider, "primary");
-                    assert_eq!(*status, 429);
+                    assert_eq!(*status, 503);
                 }
-                other => panic!("expected RouteStep::Failed, got {other:?}"),
-            }
+            );
         }
-        // The two 429s earn a bench, but the provider then served the
+        // The two failures earn a bench, but the provider then served the
         // request: it must not be cooling down afterwards (the bench is
         // applied only when the request gives up on the provider).
         assert!(!router.cooldown().is_cooling_down("primary").await);
@@ -3146,6 +3193,219 @@ mod tests {
         for (label, expected) in [("primary", "primary"), ("backup", "backup")] {
             assert_eq!(providers.get(label).unwrap().name(), expected);
         }
+    }
+
+    /// A router whose primary always fails and whose backup always
+    /// succeeds, with a configurable in-place retry budget.
+    fn build_retry_test_router(
+        primary: SharedProvider,
+        backup: SharedProvider,
+        max_retries_per_provider: u32,
+    ) -> Router {
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary);
+        providers.insert("backup".to_string(), backup);
+
+        let provider_cfg = |name: &str| ProviderConfig::OpenaiCompat {
+            auto_mode_model: None,
+            name: name.to_string(),
+            api_key: secret_string("k"),
+            api_base: "http://x".into(),
+            model_rewrite: Default::default(),
+            use_proxy: false,
+            provider_routing: None,
+            reasoning_echo: false,
+            user_agent: None,
+            referer: None,
+            headers: std::collections::BTreeMap::new(),
+            rate_limit: None,
+        };
+
+        let cfg = Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![provider_cfg("primary"), provider_cfg("backup")],
+            models: vec![ModelConfig {
+                name: "m".into(),
+                primary: "primary".into(),
+                fallback_chain: vec!["backup".into()],
+                cooldown_seconds: 60,
+                max_retries_per_provider,
+                max_retries_total: 3,
+            }],
+            ..Config::default()
+        };
+        Router::new(Arc::new(cfg), providers, CooldownCache::new())
+    }
+
+    /// A provider that always fails with a 503 that carries an explicit
+    /// recovery hint: the upstream named the time it will serve again.
+    struct HintedFailureProvider {
+        name: String,
+        call_count: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for HintedFailureProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            let _ = self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::Upstream {
+                status: 503,
+                body: "busy, come back later".into(),
+                recovery: Some(RecoveryHint {
+                    delay: Duration::from_secs(120),
+                    source: RecoverySource::Header,
+                }),
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            unimplemented!()
+        }
+    }
+
+    /// A provider that always fails with a 404 whose body names the model
+    /// as unsupported.
+    struct ModelUnsupportedFailureProvider {
+        name: String,
+        call_count: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for ModelUnsupportedFailureProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            let _ = self.call_count.fetch_add(1, Ordering::SeqCst);
+            Err(ProxyError::Upstream {
+                status: 404,
+                body: "model_not_found: the requested model is not supported".into(),
+                recovery: None,
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            unimplemented!()
+        }
+    }
+
+    /// A quota-class failure (429) means the upstream is out of capacity:
+    /// the chain must advance instead of hammering the same provider.
+    #[tokio::test]
+    async fn quota_class_failure_is_not_retried_in_place() {
+        let primary = Arc::new(MockProvider {
+            name: "primary".into(),
+            fail_status: 429,
+            fail_count: u32::MAX,
+            call_count: AtomicU32::new(0),
+        });
+        let primary_calls = primary.clone();
+        let backup = Arc::new(MockProvider {
+            name: "backup".into(),
+            fail_status: 0,
+            fail_count: 0,
+            call_count: AtomicU32::new(0),
+        });
+        let backup_calls = backup.clone();
+        let router = build_retry_test_router(primary, backup, 3);
+        let model = router.find_model("m").unwrap();
+
+        let (out, attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        // One attempt against the quota-exhausted provider, then the
+        // chain moved on -- the retry budget was not spent.
+        assert_eq!(primary_calls.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_calls.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.len(), 1);
+        // The quota failure earned a bench.
+        assert!(router.cooldown().is_cooling_down("primary").await);
+    }
+
+    /// An explicit recovery hint means the upstream named the time it
+    /// will accept traffic again: an immediate retry is pointless.
+    #[tokio::test]
+    async fn hinted_failure_is_not_retried_in_place() {
+        let primary = Arc::new(HintedFailureProvider {
+            name: "primary".into(),
+            call_count: AtomicU32::new(0),
+        });
+        let primary_calls = primary.clone();
+        let backup = Arc::new(MockProvider {
+            name: "backup".into(),
+            fail_status: 0,
+            fail_count: 0,
+            call_count: AtomicU32::new(0),
+        });
+        let router = build_retry_test_router(primary, backup, 3);
+        let model = router.find_model("m").unwrap();
+
+        let (out, _attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(primary_calls.call_count.load(Ordering::SeqCst), 1);
+        // The hint sets the bench: 120 s, not the model's 60 s.
+        let active = router.cooldown().active().await;
+        let (_, _, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("primary must be benched");
+        assert!(*remaining > Duration::from_secs(60));
+    }
+
+    /// A model the provider cannot serve will not start serving it on a
+    /// second identical attempt.
+    #[tokio::test]
+    async fn model_unsupported_failure_is_not_retried_in_place() {
+        let primary = Arc::new(ModelUnsupportedFailureProvider {
+            name: "primary".into(),
+            call_count: AtomicU32::new(0),
+        });
+        let primary_calls = primary.clone();
+        let backup = Arc::new(MockProvider {
+            name: "backup".into(),
+            fail_status: 0,
+            fail_count: 0,
+            call_count: AtomicU32::new(0),
+        });
+        let router = build_retry_test_router(primary, backup, 3);
+        let model = router.find_model("m").unwrap();
+
+        let (out, _attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert!(matches!(out, ProviderOutput::Json(_)));
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(primary_calls.call_count.load(Ordering::SeqCst), 1);
     }
 
     fn build_custom_router(
@@ -3273,8 +3533,10 @@ mod tests {
                     Duration::from_secs(100),
                 )
                 .await;
+            // Let the 1 ms bench expire so each failure advances the
+            // consecutive-failure counter.
+            tokio::time::sleep(Duration::from_millis(3)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     async fn assert_backoff_counter_was_reset(cache: &CooldownCache, provider: &str) {
@@ -3556,13 +3818,13 @@ mod tests {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
+                // A transient failure: quota-class failures are never
+                // retried in place, so only a transient one exercises
+                // the "the retry succeeded" path.
                 return Err(ProxyError::Upstream {
-                    status: 429,
+                    status: 503,
                     body: "busy".into(),
-                    recovery: Some(RecoveryHint {
-                        delay: Duration::from_secs(900),
-                        source: RecoverySource::Header,
-                    }),
+                    recovery: None,
                 });
             }
             Ok(serde_json::json!({"model": "jev-1.14.0", "answers": {}}))
@@ -3654,9 +3916,104 @@ mod tests {
         }
     }
 
+    /// A provider that fails once with a transient error and then with a
+    /// deterministic client fault (422).
+    struct SystemOneAbortAfterTransientProvider {
+        name: String,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for SystemOneAbortAfterTransientProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<ProviderOutput> {
+            Err(ProxyError::BadRequest("not used".into()))
+        }
+
+        async fn systemone_complete(
+            &self,
+            _req: &SystemOneInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<serde_json::Value> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(ProxyError::Upstream {
+                    status: 503,
+                    body: "blip".into(),
+                    recovery: None,
+                });
+            }
+            Err(ProxyError::Upstream {
+                status: 422,
+                body: r#"{"detail":[{"loc":["body","model"],"msg":"bad"}]}"#.into(),
+                recovery: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn systemone_quota_failure_benches_the_provider_and_falls_through() {
+        // A 429 with a recovery hint is a quota-class failure: the
+        // provider is benched for the hinted time and the chain advances
+        // instead of retrying it in place.
+        let primary = Arc::new(SystemOneAbortAfterRateLimitProvider {
+            name: "primary".into(),
+            calls: AtomicU32::new(0),
+        });
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let router = build_custom_router(
+            vec![primary.clone() as SharedProvider, backup.clone() as SharedProvider],
+            60,
+            14400,
+            2,
+        );
+        let model = router.find_model("m").unwrap();
+        let raw = systemone_body();
+        let (out, _attempts, served_by, _) = router
+            .systemone_complete(model, &systemone_req(&raw))
+            .await
+            .expect("the backup serves the request");
+        assert_eq!(out["model"], "jev-1.14.0");
+        assert_eq!(served_by.as_deref(), Some("backup"));
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            router.cooldown().is_cooling_down("primary").await,
+            "the 429 must bench the provider"
+        );
+        let remaining = remaining_for(router.cooldown(), "primary").await;
+        assert!(
+            remaining > Duration::from_secs(898) && remaining <= Duration::from_secs(900),
+            "the 900s hint must set the bench, got {remaining:?}"
+        );
+    }
+
     #[tokio::test]
     async fn systemone_abort_applies_the_earlier_pending_cooldown() {
-        let primary = Arc::new(SystemOneAbortAfterRateLimitProvider {
+        // A transient failure is retried in place; the retry hits a
+        // deterministic client fault (422), which aborts the request.
+        // The pending cooldown from the first attempt must still be
+        // applied when the request gives up.
+        let primary = Arc::new(SystemOneAbortAfterTransientProvider {
             name: "primary".into(),
             calls: AtomicU32::new(0),
         });
@@ -3679,12 +4036,12 @@ mod tests {
         assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
         assert!(
             router.cooldown().is_cooling_down("primary").await,
-            "the 429 earned before the 422 abort must be applied"
+            "the 503 earned before the 422 abort must be applied"
         );
         let remaining = remaining_for(router.cooldown(), "primary").await;
         assert!(
-            remaining > Duration::from_secs(898) && remaining <= Duration::from_secs(900),
-            "the pending 900s hint must survive the abort, got {remaining:?}"
+            remaining > Duration::ZERO && remaining <= Duration::from_secs(5),
+            "the pending transient bench must survive the abort, got {remaining:?}"
         );
     }
 
@@ -3755,6 +4112,7 @@ mod tests {
     /// assertion can read it.
     struct CountingMockProvider {
         name: String,
+        fail_status: u16,
         fail_count: u32,
         call_count: Arc<AtomicU32>,
     }
@@ -3777,7 +4135,7 @@ mod tests {
             let n = self.call_count.fetch_add(1, Ordering::SeqCst);
             if n < self.fail_count {
                 return Err(ProxyError::Upstream {
-                    status: 429,
+                    status: self.fail_status,
                     body: format!("fail #{n}"),
                     recovery: None,
                 });
@@ -4384,15 +4742,15 @@ mod tests {
         assert_eq!(provider.name(), "backup");
         assert!(matches!(output, ProviderOutput::Stream(_)));
         assert_eq!(attempts.len(), 1);
-        match &attempts[0] {
+        expect_variant!(
+            &attempts[0],
             RouteStep::Failed {
                 provider, status, ..
             } => {
                 assert_eq!(provider, "primary");
                 assert_eq!(*status, 429);
             }
-            other => panic!("expected RouteStep::Failed, got {other:?}"),
-        }
+        );
         assert!(router.cooldown().is_cooling_down("primary").await);
         assert!(!router.cooldown().is_cooling_down("backup").await);
     }
@@ -4413,15 +4771,15 @@ mod tests {
         // Only the 429 attempt against primary is recorded; the missing
         // provider is silently skipped without recording an attempt.
         assert_eq!(attempts.len(), 1);
-        match &attempts[0] {
+        expect_variant!(
+            &attempts[0],
             RouteStep::Failed {
                 provider, status, ..
             } => {
                 assert_eq!(provider, "primary");
                 assert_eq!(*status, 429);
             }
-            other => panic!("expected RouteStep::Failed, got {other:?}"),
-        }
+        );
     }
 
     #[tokio::test]
@@ -4437,15 +4795,15 @@ mod tests {
         assert_eq!(provider.name(), "backup");
         assert!(matches!(output, ProviderOutput::Stream(_)));
         assert_eq!(attempts.len(), 1);
-        match &attempts[0] {
+        expect_variant!(
+            &attempts[0],
             RouteStep::Failed {
                 provider, status, ..
             } => {
                 assert_eq!(provider, "primary");
                 assert_eq!(*status, 429);
             }
-            other => panic!("expected RouteStep::Failed, got {other:?}"),
-        }
+        );
     }
 
     #[tokio::test]
@@ -5125,9 +5483,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_later_short_failure_does_not_shorten_an_earlier_long_bench() {
-        // Attempt 1: 429 (long TTL). Attempt 2: 503 (short TTL). The
-        // provider is still rate-limited, so the 60 s bench must win.
+    async fn a_later_long_bench_wins_over_an_earlier_short_failure() {
+        // Attempt 1: 503 (short TTL, transient, retried in place).
+        // Attempt 2: 429 (long TTL). The deferred merge must keep the
+        // longer bench: the provider is still rate-limited, so the 60 s
+        // bench wins.
+        //
+        // The reverse order -- a long bench followed by a short one --
+        // is unreachable through the router now: a quota failure ends
+        // the provider instead of being retried in place.
+        // `cooldown::tests::active_until_is_never_shortened` pins that
+        // invariant at the cache level.
         let base = build_test_router();
         let mut providers = HashMap::new();
         providers.insert(
@@ -5136,13 +5502,13 @@ mod tests {
                 name: "primary".into(),
                 errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
                     ProxyError::Upstream {
-                        status: 429,
-                        body: "slow down".into(),
+                        status: 503,
+                        body: "blip".into(),
                         recovery: None,
                     },
                     ProxyError::Upstream {
-                        status: 503,
-                        body: "blip".into(),
+                        status: 429,
+                        body: "slow down".into(),
                         recovery: None,
                     },
                 ])),
@@ -6398,10 +6764,6 @@ mod tests {
             FailureCooldown::for_status(403, &[403, 451]).ttl(configured),
             configured
         );
-        assert_eq!(
-            FailureCooldown::for_model_unsupported().ttl(configured),
-            MODEL_UNSUPPORTED_COOLDOWN
-        );
     }
 
     #[test]
@@ -7144,9 +7506,10 @@ mod tests {
             .expect("the backup provider serves the request");
 
         assert_eq!(served.as_deref(), Some("backup"));
-        // `max_retries_per_provider` is 2 in the fixture, so the failing
-        // primary was tried twice and both attempts are recorded.
-        assert_eq!(attempts.len(), 2);
+        // The fixture allows two attempts per provider, but a quota
+        // failure is never retried in place: one attempt, then the
+        // chain advances.
+        assert_eq!(attempts.len(), 1);
         for step in &attempts {
             assert!(
                 matches!(
@@ -7844,18 +8207,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn systemone_merges_pending_failures_and_keeps_longer_429() {
+    async fn systemone_merges_pending_failures_and_keeps_the_longer_bench() {
         let primary = Arc::new(FailSequenceProvider {
             name: "primary".into(),
             errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
                 ProxyError::Upstream {
-                    status: 429,
-                    body: "slow down".into(),
+                    status: 503,
+                    body: "blip".into(),
                     recovery: None,
                 },
                 ProxyError::Upstream {
-                    status: 503,
-                    body: "blip".into(),
+                    status: 429,
+                    body: "slow down".into(),
                     recovery: None,
                 },
             ])),
@@ -7885,7 +8248,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(statuses, vec![429, 503]);
+        assert_eq!(statuses, vec![503, 429]);
         let active = router.cooldown().active().await;
         let (_, status, remaining) = active
             .iter()
@@ -7893,7 +8256,7 @@ mod tests {
             .expect("primary must be cooling down");
         assert_eq!(
             *status, 429,
-            "deferred merge keeps the longer 429 base over the later 503"
+            "deferred merge keeps the longer 429 base over the earlier 503"
         );
         assert!(*remaining <= Duration::from_secs(60));
         assert!(*remaining > Duration::from_secs(30));
@@ -8430,19 +8793,69 @@ mod tests {
         let req = dummy_request();
         let (_out, attempts, served) = router.complete(model, &req).await.unwrap();
         assert_eq!(served.as_deref(), Some("backup"));
-        // Same shape as a plain model-unsupported 400: the attempt is
-        // recorded, so the provider is retried in place up to
-        // `max_retries_per_provider` and benched only once this
-        // request gives up on it.
-        assert_eq!(
-            primary_calls.load(Ordering::SeqCst),
-            model.max_retries_per_provider
-        );
-        assert_eq!(attempts.len(), model.max_retries_per_provider as usize);
+        // Model-unsupported is not retried in place (the same rule as a
+        // plain 400): the provider is benched once and the chain advances.
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(attempts.len(), 1);
         assert!(attempts.iter().all(|s| s.is_upstream_failure()));
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("a model the provider cannot serve keeps its bench");
+        assert_eq!(*status, 400);
         assert!(
-            router.cooldown().is_cooling_down("primary").await,
-            "a model the provider cannot serve keeps its bench"
+            *remaining > Duration::from_secs(58) && *remaining <= Duration::from_secs(60),
+            "model-unsupported stays at the fixed 60 s bench, got {remaining:?}"
+        );
+    }
+
+    /// A transient failure remembered in the deferred pending cooldown
+    /// must not be written a second time when the in-place retry returns
+    /// an exhausted OpenRouter `only` list: one failure, one bench, and
+    /// the terminal error's status owns the deadline.
+    #[tokio::test]
+    async fn openrouter_exhausted_after_transient_retry_writes_one_bench() {
+        let primary = Arc::new(FailSequenceProvider {
+            name: "primary".into(),
+            errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                ProxyError::Upstream {
+                    status: 502,
+                    body: "bad gateway".into(),
+                    recovery: None,
+                },
+                ProxyError::OpenRouterProvidersExhausted {
+                    status: 400,
+                    body: "all candidates failed".into(),
+                    recovery: None,
+                },
+            ])),
+            call_count: AtomicU32::new(0),
+        });
+        let calls = primary.clone();
+        let router = build_custom_router(
+            vec![primary as SharedProvider, healthy_mock("backup") as SharedProvider],
+            60,
+            120,
+            3,
+        );
+        let model = router.find_model("m").unwrap();
+        let (_out, attempts, served) = router.complete(model, &dummy_request()).await.unwrap();
+        assert_eq!(served.as_deref(), Some("backup"));
+        assert_eq!(calls.call_count.load(Ordering::SeqCst), 2, "one transient retry only");
+        assert_eq!(attempts.len(), 2);
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("the exhausted provider must be benched");
+        assert_eq!(
+            *status, 400,
+            "the exhausted failure's status owns the deadline"
+        );
+        assert!(
+            *remaining > Duration::from_secs(58) && *remaining <= Duration::from_secs(60),
+            "expected the 60 s model cooldown, got {remaining:?}"
         );
     }
 

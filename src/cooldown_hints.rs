@@ -22,6 +22,11 @@ pub const MAX_RECOVERY_HINT: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 /// scanner stops here to bound work on huge HTML pages.
 const MAX_BODY_TEXT_BYTES: usize = 64 * 1024;
 
+/// Longest relative delay accepted from free-form error text. The text
+/// scanner can see echoed prompt content, so a scraped "resets in ..."
+/// must not bench a provider for weeks or the full 31-day cap.
+const MAX_TEXT_RELATIVE_HINT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Where an explicit recovery time came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverySource {
@@ -55,23 +60,52 @@ pub fn extract_recovery_hint(
     body: &str,
     now: SystemTime,
 ) -> Option<RecoveryHint> {
+    extract_recovery_hint_with(headers, body, now, true)
+}
+
+/// Status-aware extraction used by the upstream-error path: generic
+/// `Retry-After` headers are honoured on every status, while rate-limit
+/// reset headers and body hints are only read for quota-class statuses
+/// (402/403/429/451). A 5xx carrying routine rate-limit telemetry
+/// therefore keeps the normal transient backoff instead of being benched
+/// for the telemetry window.
+pub fn extract_recovery_hint_for_status(
+    status: u16,
+    headers: &HeaderMap,
+    body: &str,
+    now: SystemTime,
+) -> Option<RecoveryHint> {
+    let allow_quota_hints = matches!(status, 402 | 403 | 429 | 451);
+    extract_recovery_hint_with(headers, body, now, allow_quota_hints)
+}
+
+fn extract_recovery_hint_with(
+    headers: &HeaderMap,
+    body: &str,
+    now: SystemTime,
+    allow_quota_hints: bool,
+) -> Option<RecoveryHint> {
     let mut best: Option<RecoveryHint> = None;
 
     for (name, value) in headers.iter() {
         let Ok(text) = value.to_str() else {
             continue;
         };
-        if let Some(delay) = parse_header(name.as_str(), text, headers, now) {
+        if let Some(delay) = parse_header(name.as_str(), text, headers, now, allow_quota_hints) {
             consider(&mut best, RecoverySource::Header, delay);
         }
+    }
+    if !allow_quota_hints {
+        return best;
     }
 
     let mut body_best: Option<Duration> = None;
     if let Ok(value) = serde_json::from_str::<Value>(body) {
         collect_json_hints(&value, now, 0, &mut body_best);
+        collect_json_text_hints(&value, now, 0, &mut body_best);
+    } else {
+        collect_text_hints(body_text_prefix(body), now, &mut body_best);
     }
-    let text = body_text_prefix(body);
-    collect_text_hints(text, now, &mut body_best);
     if let Some(delay) = body_best {
         consider(&mut best, RecoverySource::Body, delay);
     }
@@ -116,6 +150,7 @@ fn parse_header(
     value: &str,
     headers: &HeaderMap,
     now: SystemTime,
+    allow_quota_hints: bool,
 ) -> Option<Duration> {
     let name = raw_name.to_ascii_lowercase();
     let value = value.trim();
@@ -129,6 +164,9 @@ fn parse_header(
         }
         let timestamp = parse_imf_fixdate(value)?;
         return delay_from_absolute(timestamp, now);
+    }
+    if !allow_quota_hints {
+        return None;
     }
     let compact = name.replace('-', "");
     if compact.contains("ratelimit") && name.contains("reset") {
@@ -198,6 +236,11 @@ fn parse_reset_header_value(value: &str, now: SystemTime) -> Option<Duration> {
         }
         return validate_relative_duration(Duration::from_secs(raw));
     }
+    // Anthropic-style reset headers carry an RFC3339 timestamp; HTTP-date
+    // is accepted too. Compound durations such as `6m0s` come last.
+    if let Some(timestamp) = parse_rfc3339(value).or_else(|| parse_imf_fixdate(value)) {
+        return delay_from_absolute(timestamp, now);
+    }
     let delay = parse_compound_duration(value, true)?;
     validate_relative_duration(delay)
 }
@@ -211,6 +254,10 @@ fn parse_u64(value: &str) -> Option<u64> {
 
 fn validate_relative_duration(delay: Duration) -> Option<Duration> {
     is_valid_relative(delay).then_some(delay)
+}
+
+fn validate_text_relative(delay: Duration) -> Option<Duration> {
+    (!delay.is_zero() && delay <= MAX_TEXT_RELATIVE_HINT).then_some(delay)
 }
 
 fn delay_from_absolute(timestamp: SystemTime, now: SystemTime) -> Option<Duration> {
@@ -254,6 +301,50 @@ fn collect_json_hints(value: &Value, now: SystemTime, depth: usize, best: &mut O
         }
         _ => {}
     }
+}
+
+fn collect_json_text_hints(
+    value: &Value,
+    now: SystemTime,
+    depth: usize,
+    best: &mut Option<Duration>,
+) {
+    if depth > 32 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                match child {
+                    Value::String(text) if is_message_key(key) => {
+                        collect_text_hints(text, now, best);
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        collect_json_text_hints(child, now, depth + 1, best);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if matches!(item, Value::Object(_) | Value::Array(_)) {
+                    collect_json_text_hints(item, now, depth + 1, best);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// JSON keys whose string values are upstream error wording. Text hints in
+/// any other field are not trusted: an echoed prompt or model output can
+/// contain a sentence that looks like a reset time.
+fn is_message_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "message" | "msg" | "error" | "detail" | "reason" | "description" | "error_description"
+    )
 }
 
 fn parse_json_absolute(value: &Value, now: SystemTime) -> Option<Duration> {
@@ -343,7 +434,7 @@ fn collect_text_hints(text: &str, now: SystemTime, best: &mut Option<Duration>) 
     for pattern in ["resets in", "reset in", "retry after", "try again in"] {
         for idx in find_ascii_case_insensitive_all(text, pattern) {
             let rest = &text[idx + pattern.len()..];
-            if let Some(delay) = parse_text_duration_at(rest).and_then(validate_relative_duration) {
+            if let Some(delay) = parse_text_duration_at(rest).and_then(validate_text_relative) {
                 *best = Some(best.map_or(delay, |current| current.max(delay)));
             }
         }
@@ -390,11 +481,12 @@ fn find_ascii_case_insensitive_all(haystack: &str, needle: &str) -> Vec<usize> {
 
 /// Parse one or more duration components starting at `text`, returning the
 /// total duration. Units may be short (`4h 57m`) or spelled out
-/// (`30 seconds`), and an optional `and` may join two components.
+/// (`30 seconds`), an optional `and` may join two components, and a
+/// component may carry a fractional value (`1.5 seconds`).
 fn parse_text_duration_at(text: &str) -> Option<Duration> {
     let bytes = text.as_bytes();
     let mut cursor = 0usize;
-    let mut total_secs: u64 = 0;
+    let mut total_ms: u64 = 0;
     let mut components = 0usize;
     loop {
         skip_ascii_whitespace(bytes, &mut cursor);
@@ -402,17 +494,10 @@ fn parse_text_duration_at(text: &str) -> Option<Duration> {
             cursor += 3;
             skip_ascii_whitespace(bytes, &mut cursor);
         }
-        let digits_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        if cursor == digits_start {
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_digit() {
             break;
         }
-        let value = std::str::from_utf8(&bytes[digits_start..cursor])
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
+        let (whole, frac, scale) = parse_decimal(bytes, &mut cursor)?;
         skip_ascii_whitespace(bytes, &mut cursor);
         let unit_start = cursor;
         while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
@@ -424,11 +509,11 @@ fn parse_text_duration_at(text: &str) -> Option<Duration> {
         let unit = std::str::from_utf8(&bytes[unit_start..cursor])
             .ok()?
             .to_ascii_lowercase();
-        let multiplier = match unit.as_str() {
-            "d" | "day" | "days" => 86_400u64,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        let unit_ms: u64 = match unit.as_str() {
+            "d" | "day" | "days" => 86_400_000,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
             _ => {
                 if components == 0 {
                     return None;
@@ -436,17 +521,17 @@ fn parse_text_duration_at(text: &str) -> Option<Duration> {
                 break;
             }
         };
-        let add = value.checked_mul(multiplier)?;
-        total_secs = total_secs.checked_add(add)?;
+        let add = decimal_to_millis(whole, frac, scale, unit_ms)?;
+        total_ms = total_ms.checked_add(add)?;
         components += 1;
-        if components >= 4 || total_secs > MAX_RECOVERY_HINT.as_secs() + 86_400 {
+        if components >= 4 || total_ms > MAX_RECOVERY_HINT.as_millis() as u64 + 86_400_000 {
             break;
         }
     }
     if components == 0 {
         return None;
     }
-    validate_relative_duration(Duration::from_secs(total_secs))
+    validate_relative_duration(Duration::from_millis(total_ms))
 }
 
 fn skip_ascii_whitespace(bytes: &[u8], cursor: &mut usize) {
@@ -465,8 +550,50 @@ fn starts_with_word(bytes: &[u8], cursor: usize, word: &[u8]) -> bool {
 
 // ─── Duration and timestamp parsers ───────────────────────────────────────
 
-/// Parse a compound duration such as `6m0s` or `1h30m15s`. When `allow_ms`
-/// is false, `m` always means minutes.
+/// Parse an unsigned decimal number at `bytes[*cursor..]` as
+/// `(whole, fraction_numerator, fraction_scale)`. A trailing dot with no
+/// digits after it is left unconsumed.
+fn parse_decimal(bytes: &[u8], cursor: &mut usize) -> Option<(u64, u64, u64)> {
+    let whole_start = *cursor;
+    while *cursor < bytes.len() && bytes[*cursor].is_ascii_digit() {
+        *cursor += 1;
+    }
+    if *cursor == whole_start {
+        return None;
+    }
+    let whole = std::str::from_utf8(&bytes[whole_start..*cursor])
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let mut frac = 0u64;
+    let mut scale = 1u64;
+    if *cursor < bytes.len() && bytes[*cursor] == b'.' {
+        let dot = *cursor;
+        *cursor += 1;
+        let frac_start = *cursor;
+        while *cursor < bytes.len() && bytes[*cursor].is_ascii_digit() {
+            if scale < 1_000_000_000 {
+                frac = frac * 10 + (bytes[*cursor] - b'0') as u64;
+                scale *= 10;
+            }
+            *cursor += 1;
+        }
+        if *cursor == frac_start {
+            *cursor = dot;
+        }
+    }
+    Some((whole, frac, scale))
+}
+
+/// Convert a parsed decimal scaled by `unit_ms` into milliseconds.
+fn decimal_to_millis(whole: u64, frac: u64, scale: u64, unit_ms: u64) -> Option<u64> {
+    let whole_ms = whole.checked_mul(unit_ms)?;
+    let frac_ms = frac.checked_mul(unit_ms)? / scale;
+    whole_ms.checked_add(frac_ms)
+}
+
+/// Parse a compound duration such as `6m0s`, `1h30m15s` or `2m59.56s`.
+/// When `allow_ms` is false, `m` always means minutes.
 fn parse_compound_duration(text: &str, allow_ms: bool) -> Option<Duration> {
     let bytes = text.trim().as_bytes();
     if bytes.is_empty() {
@@ -476,17 +603,7 @@ fn parse_compound_duration(text: &str, allow_ms: bool) -> Option<Duration> {
     let mut total_ms: u64 = 0;
     let mut components = 0usize;
     while cursor < bytes.len() {
-        let digits_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        if cursor == digits_start {
-            return None;
-        }
-        let value = std::str::from_utf8(&bytes[digits_start..cursor])
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
+        let (whole, frac, scale) = parse_decimal(bytes, &mut cursor)?;
         let unit_start = cursor;
         while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
             cursor += 1;
@@ -505,7 +622,7 @@ fn parse_compound_duration(text: &str, allow_ms: bool) -> Option<Duration> {
             "d" | "day" => 86_400_000,
             _ => return None,
         };
-        let add = value.checked_mul(unit_ms)?;
+        let add = decimal_to_millis(whole, frac, scale, unit_ms)?;
         total_ms = total_ms.checked_add(add)?;
         if total_ms > MAX_RECOVERY_HINT.as_millis() as u64 {
             // Keep parsing the shape, then reject on validation? The
@@ -766,6 +883,18 @@ mod tests {
 
         let h = headers(&[("anthropic-ratelimit-unified-5h-reset", "6m0s")]);
         assert_eq!(extract_recovery_hint(&h, "", now()).unwrap().delay, Duration::from_secs(360));
+
+        let h = headers(&[("anthropic-ratelimit-requests-reset", "2027-01-15T08:10:00Z")]);
+        assert_eq!(extract_recovery_hint(&h, "", now()).unwrap().delay, Duration::from_secs(600));
+
+        let h = headers(&[("x-ratelimit-reset", "Sun, 15 Jan 2027 08:10:00 GMT")]);
+        assert_eq!(extract_recovery_hint(&h, "", now()).unwrap().delay, Duration::from_secs(600));
+
+        let h = headers(&[("anthropic-ratelimit-unified-5h-reset", "8m39.6s")]);
+        assert_eq!(
+            extract_recovery_hint(&h, "", now()).unwrap().delay,
+            Duration::from_millis(519_600)
+        );
     }
 
     #[test]
@@ -1049,6 +1178,16 @@ mod tests {
             ("resets in 2h 3w", Some(Duration::from_secs(7_200))),
             ("resets in 1w", None),
             ("resets in 30", None),
+            (
+                "try again in 2m59.56s",
+                Some(Duration::from_millis(179_560)),
+            ),
+            (
+                "resets in 1.5 seconds",
+                Some(Duration::from_millis(1_500)),
+            ),
+            ("resets in 7 days", Some(Duration::from_secs(7 * 86_400))),
+            ("resets in 8 days", None),
             ("retry after 18446744073709551616 seconds", None),
             ("resets in 18446744073709551615 days", None),
             ("resets in 40d", None),
@@ -1072,7 +1211,10 @@ mod tests {
             ("4h", Some(Duration::from_secs(14_400))),
             ("5d", Some(Duration::from_secs(432_000))),
             ("1m30s", Some(Duration::from_secs(90))),
+            ("1.5s", Some(Duration::from_millis(1_500))),
+            ("2m59.56s", Some(Duration::from_millis(179_560))),
             ("12.5", None),
+            ("1.s", None),
             ("abc", None),
             ("10w", None),
             ("32d", None),
@@ -1161,6 +1303,57 @@ mod tests {
         assert_eq!(
             extract_recovery_hint(&HeaderMap::new(), token_plan, observed),
             None
+        );
+    }
+
+    #[test]
+    fn text_hints_require_message_fields_and_cap_relative_delays() {
+        let body = r#"{"error":{"message":"Rate limited; resets in 4h 57m"}}"#;
+        assert_eq!(
+            extract_recovery_hint(&HeaderMap::new(), body, now()).unwrap().delay,
+            Duration::from_secs(4 * 3600 + 57 * 60)
+        );
+        let body = r#"{"detail":"Please try again in 5 minutes"}"#;
+        assert_eq!(
+            extract_recovery_hint(&HeaderMap::new(), body, now()).unwrap().delay,
+            Duration::from_secs(300)
+        );
+
+        // Echoed prompt content outside the error-wording keys is ignored.
+        let body = r#"{"prompt":"resets in 30 days","input":{"text":"try again in 9 hours"}}"#;
+        assert_eq!(extract_recovery_hint(&HeaderMap::new(), body, now()), None);
+        // A message-field relative delay beyond the text cap is rejected.
+        let body = r#"{"error":{"message":"resets in 30 days"}}"#;
+        assert_eq!(extract_recovery_hint(&HeaderMap::new(), body, now()), None);
+    }
+
+    #[test]
+    fn status_gate_limits_rate_limit_hints_to_quota_statuses() {
+        let h = headers(&[("x-ratelimit-reset", "3600"), ("retry-after", "30")]);
+        for status in [402, 403, 429, 451] {
+            let hint = extract_recovery_hint_for_status(status, &h, "", now()).unwrap();
+            assert_eq!(hint.delay, Duration::from_secs(3600), "status {status}");
+        }
+        for status in [400, 500, 503] {
+            let hint = extract_recovery_hint_for_status(status, &h, "", now()).unwrap();
+            assert_eq!(hint.delay, Duration::from_secs(30), "status {status}");
+        }
+
+        let h = headers(&[("x-ratelimit-reset", "3600")]);
+        assert_eq!(
+            extract_recovery_hint_for_status(503, &h, "", now()),
+            None
+        );
+        let body = r#"{"error":{"message":"resets in 5 minutes"}}"#;
+        assert_eq!(
+            extract_recovery_hint_for_status(503, &HeaderMap::new(), body, now()),
+            None
+        );
+        assert_eq!(
+            extract_recovery_hint_for_status(429, &HeaderMap::new(), body, now())
+                .unwrap()
+                .delay,
+            Duration::from_secs(300)
         );
     }
 }

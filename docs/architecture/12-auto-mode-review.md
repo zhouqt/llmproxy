@@ -112,8 +112,9 @@ against it, and actions unfinished or unstarted when it expires are
 `unavailable`; in `batched` mode the one call either lands before the deadline
 or every eligible action is `unavailable`). Concurrent per-action calls share
 the existing provider rate-limit and cooldown state: every ticket settles or
-releases independently, and cooldown writes remain last-writer-wins with no new
-shared mutable state in the review. A cooldown the classifier earns benches the
+releases independently, and cooldown writes stay extend-only: an active `until`
+is only pushed out, never shortened, and `status` only changes together with
+the deadline, with no new shared mutable state in the review. A cooldown the classifier earns benches the
 provider for the parent request too (cooldown is keyed by provider name).
 
 The classifier request is our own template, so an upstream `Advance`/`Abort`

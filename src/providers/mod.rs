@@ -896,13 +896,20 @@ pub(crate) fn recovery_from_response(
 }
 
 /// Build an `Upstream` error and attach any explicit recovery hint found in
-/// the response headers or body.
+/// the response headers or body. The extraction is status-aware:
+/// `Retry-After` headers count on every status, while rate-limit reset
+/// headers and body hints only apply to quota-class statuses.
 pub(crate) fn upstream_error(
     status: u16,
     body: String,
     headers: &reqwest::header::HeaderMap,
 ) -> ProxyError {
-    let recovery = recovery_from_response(headers, &body);
+    let recovery = crate::cooldown_hints::extract_recovery_hint_for_status(
+        status,
+        headers,
+        &body,
+        SystemTime::now(),
+    );
     ProxyError::Upstream {
         status,
         body,
@@ -1684,10 +1691,12 @@ mod tests {
     #[test]
     fn upstream_error_attaches_header_and_body_recovery_hints() {
         use crate::cooldown_hints::RecoverySource;
+        use crate::expect_variant;
 
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("retry-after", "120".parse().unwrap());
-        match upstream_error(429, "slow down".into(), &headers) {
+        expect_variant!(
+            upstream_error(429, "slow down".into(), &headers),
             ProxyError::Upstream {
                 status,
                 recovery: Some(hint),
@@ -1697,15 +1706,11 @@ mod tests {
                 assert_eq!(hint.delay, std::time::Duration::from_secs(120));
                 assert_eq!(hint.source, RecoverySource::Header);
             }
-            other => panic!("expected recovery hint from header, got {other:?}"),
-        }
+        );
 
         let empty = reqwest::header::HeaderMap::new();
-        match upstream_error(
-            429,
-            r#"{"error":{"resets_in_seconds":45}}"#.into(),
-            &empty,
-        ) {
+        expect_variant!(
+            upstream_error(429, r#"{"error":{"resets_in_seconds":45}}"#.into(), &empty),
             ProxyError::Upstream {
                 recovery: Some(hint),
                 ..
@@ -1713,18 +1718,42 @@ mod tests {
                 assert_eq!(hint.delay, std::time::Duration::from_secs(45));
                 assert_eq!(hint.source, RecoverySource::Body);
             }
-            other => panic!("expected recovery hint from body, got {other:?}"),
-        }
+        );
 
-        match upstream_error(503, "try later".into(), &empty) {
+        expect_variant!(
+            upstream_error(503, "try later".into(), &empty),
             ProxyError::Upstream { recovery: None, .. } => {}
-            other => panic!("expected no recovery hint, got {other:?}"),
-        }
+        );
+
+        // A 503 carrying routine rate-limit telemetry must not turn into
+        // a long bench, while a standard Retry-After on 503 still counts.
+        let mut rate_headers = reqwest::header::HeaderMap::new();
+        rate_headers.insert("x-ratelimit-reset", "3600".parse().unwrap());
+        expect_variant!(
+            upstream_error(503, "overloaded".into(), &rate_headers),
+            ProxyError::Upstream { recovery: None, .. } => {}
+        );
+        expect_variant!(
+            upstream_error(503, r#"{"error":{"resets_in_seconds":45}}"#.into(), &empty),
+            ProxyError::Upstream { recovery: None, .. } => {}
+        );
+        let mut retry_headers = reqwest::header::HeaderMap::new();
+        retry_headers.insert("retry-after", "30".parse().unwrap());
+        expect_variant!(
+            upstream_error(503, "overloaded".into(), &retry_headers),
+            ProxyError::Upstream {
+                recovery: Some(hint),
+                ..
+            } => {
+                assert_eq!(hint.delay, std::time::Duration::from_secs(30));
+            }
+        );
     }
 
     #[tokio::test]
     async fn reject_json_stream_attaches_recovery_hint_from_headers() {
         use crate::cooldown_hints::RecoverySource;
+        use crate::expect_variant;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1747,18 +1776,21 @@ mod tests {
             .send()
             .await
             .unwrap();
-        match reject_json_stream(resp).await {
-            Err(ProxyError::Upstream {
+        let err = reject_json_stream(resp)
+            .await
+            .expect_err("a JSON body on a streaming call is an error");
+        expect_variant!(
+            err,
+            ProxyError::Upstream {
                 status,
                 recovery: Some(hint),
                 ..
-            }) => {
+            } => {
                 assert_eq!(status, 400);
                 assert_eq!(hint.delay, std::time::Duration::from_secs(75));
                 assert_eq!(hint.source, RecoverySource::Header);
             }
-            other => panic!("expected a hinted upstream error, got {other:?}"),
-        }
+        );
     }
 
     #[test]

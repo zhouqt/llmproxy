@@ -348,7 +348,7 @@ fn build_app_full_with_limit(
         }],
 
         usage_capacity: capacity,
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
@@ -2051,7 +2051,7 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
         ],
 
         usage_capacity: 0,
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
@@ -2200,7 +2200,7 @@ async fn list_models_collision_winner_follows_chain_order_deterministically() {
         }],
 
         usage_capacity: 0,
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
@@ -2343,7 +2343,7 @@ async fn admin_models_lists_every_provider_without_dedup() {
         }],
 
         usage_capacity: 0,
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
@@ -2465,7 +2465,7 @@ async fn admin_models_reports_fetch_failed_for_provider_without_catalog() {
         }],
 
         usage_capacity: 0,
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
@@ -3567,6 +3567,10 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
     // Manually build the app (build_app_with_usage hardcodes
     // max_retries_per_provider = 1) so primary gets 3 attempts:
     // 2 failures + 1 success.
+    //
+    // The failures must be transient: a quota-class failure (402/429 or an
+    // error with an explicit recovery hint) is benched instead of being
+    // retried in place, so it would never reach the third attempt.
     let counter = Arc::new(AtomicU32::new(0));
     let mut providers = HashMap::new();
     providers.insert(
@@ -3574,7 +3578,7 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
         Arc::new(TestProvider {
             name: "primary".into(),
             complete: CompleteBehavior::FailThenSucceed {
-                status: 429,
+                status: 503,
                 fail_count: 2,
                 counter: counter.clone(),
             },
@@ -3619,7 +3623,7 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
             max_retries_total: 3,
         }],
         usage_capacity: usage.capacity(),
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let cfg = Arc::new(cfg);
@@ -3754,7 +3758,7 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
             max_retries_total: 2,
         }],
         usage_capacity: usage.capacity(),
-    
+
         cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let cfg = Arc::new(cfg);

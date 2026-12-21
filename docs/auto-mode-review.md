@@ -194,8 +194,8 @@ Key points:
 - Concurrent `per_action` calls reuse the existing concurrency-safety machinery: the provider's
   `rate_limit` RPM/TPM/concurrency slots are still shared by all calls, and each call settles or
   releases its ticket independently; multiple failures writing the same provider cooldown at
-  once are recorded with the existing last-writer-wins semantics, with no new shared mutable
-  state introduced.
+  once follow the extend-only rule (an active `until` is only pushed out, never shortened, and
+  `status` changes only together with it), with no new shared mutable state introduced.
 
 ## Known limitations and follow-ups
 

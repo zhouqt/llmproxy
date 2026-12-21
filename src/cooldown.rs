@@ -26,16 +26,32 @@ pub struct CooldownCache {
     inner: Arc<RwLock<HashMap<String, CooldownEntry>>>,
 }
 
+/// What kind of bench a failure writes into the cache.
+enum CooldownWrite {
+    /// Exponential backoff from the consecutive-failure count; an
+    /// explicit recovery hint overrides the backoff and is never capped.
+    Exponential {
+        base_ttl: Duration,
+        hint: Option<RecoveryHint>,
+        max_backoff: Duration,
+    },
+    /// Fixed TTL (model-unsupported): does not advance the counter.
+    Fixed(Duration),
+}
+
 /// Exponential backoff delay: `base_ttl * 2^(failures - 1)` capped at
-/// `max_backoff`. The exponent is clamped to avoid overflow on long failure
-/// streaks; a saturated multiplication falls back to the cap.
+/// `max_backoff`. `base_ttl` is a floor: a model whose configured
+/// `cooldown_seconds` exceeds the global cap keeps its configured bench.
+/// The exponent is clamped to avoid overflow on long failure streaks; a
+/// saturated multiplication falls back to the cap.
 fn exponential_delay(base_ttl: Duration, failures: u32, max_backoff: Duration) -> Duration {
     let exponent = failures.saturating_sub(1).min(31);
     let multiplier = 1u32 << exponent;
+    let cap = max_backoff.max(base_ttl);
     base_ttl
         .checked_mul(multiplier)
-        .map(|delay| delay.min(max_backoff))
-        .unwrap_or(max_backoff)
+        .map(|delay| delay.min(cap))
+        .unwrap_or(cap)
 }
 
 impl CooldownCache {
@@ -58,7 +74,9 @@ impl CooldownCache {
     /// An explicit recovery hint wins outright (it is never truncated by
     /// `max_backoff`). Without a hint the delay is exponential in the
     /// provider's consecutive failure count, capped at `max_backoff`. An
-    /// already-active cooldown is only ever extended, never shortened.
+    /// already-active cooldown is only ever extended, never shortened, and
+    /// a failure that lands inside an active bench does not advance the
+    /// counter: concurrent duplicates are the same outage.
     pub async fn record_failure(
         &self,
         provider: &str,
@@ -72,10 +90,11 @@ impl CooldownCache {
             provider,
             status,
             reason,
-            base_ttl,
-            hint,
-            Some(max_backoff),
-            true,
+            CooldownWrite::Exponential {
+                base_ttl,
+                hint,
+                max_backoff,
+            },
         )
         .await;
     }
@@ -91,7 +110,7 @@ impl CooldownCache {
         status: u16,
         reason: &str,
     ) {
-        self.record_failure_inner(provider, status, reason, duration, None, None, false)
+        self.record_failure_inner(provider, status, reason, CooldownWrite::Fixed(duration))
             .await;
     }
 
@@ -100,10 +119,7 @@ impl CooldownCache {
         provider: &str,
         status: u16,
         reason: &str,
-        base_ttl: Duration,
-        hint: Option<RecoveryHint>,
-        max_backoff: Option<Duration>,
-        increment_failures: bool,
+        write: CooldownWrite,
     ) {
         let now = Instant::now();
         let mut guard = self.inner.write().await;
@@ -114,22 +130,34 @@ impl CooldownCache {
                 status,
                 consecutive_failures: 0,
             });
-        if increment_failures {
-            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        }
-        let failures = entry.consecutive_failures;
-        let (delay, source) = match hint {
-            Some(hint) => (hint.delay, hint.source.as_str()),
-            None => match max_backoff {
-                Some(cap) => (exponential_delay(base_ttl, failures, cap), "backoff"),
-                None => (base_ttl, "backoff"),
-            },
+        let already_cooling = now < entry.until;
+        let (delay, source) = match write {
+            CooldownWrite::Fixed(duration) => (duration, "backoff"),
+            CooldownWrite::Exponential {
+                base_ttl,
+                hint,
+                max_backoff,
+            } => {
+                if !already_cooling {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                }
+                let failures = entry.consecutive_failures;
+                match hint {
+                    Some(hint) => (hint.delay, hint.source.as_str()),
+                    None => (exponential_delay(base_ttl, failures, max_backoff), "backoff"),
+                }
+            }
         };
         let candidate_until = now + delay;
-        if candidate_until > entry.until {
-            entry.until = candidate_until;
+        if candidate_until <= entry.until {
+            // An active bench is never shortened or relabelled by a later,
+            // shorter failure: keep the status paired with the deadline
+            // that set it.
+            return;
         }
+        entry.until = candidate_until;
         entry.status = status;
+        let failures = entry.consecutive_failures;
         let duration_secs = entry.until.saturating_duration_since(now).as_secs();
         // Some upstreams (e.g. DeepSeek on auth failure) return bodies
         // longer than a kilobyte. Emit the body in the cooldown warn
@@ -345,9 +373,16 @@ mod tests {
             exponential_delay(Duration::from_secs(60), 0, MAX_BACKOFF),
             Duration::from_secs(60)
         );
+        // A configured baseline above the global cap is a floor, not
+        // truncated to the cap.
+        let long_base = Duration::from_secs(86_400);
+        assert_eq!(exponential_delay(long_base, 1, MAX_BACKOFF), long_base);
+        assert_eq!(exponential_delay(long_base, 4, MAX_BACKOFF), long_base);
+        // An overflowing baseline saturates at the floor (itself), never
+        // wrapping or shrinking below the configured bench.
         assert_eq!(
             exponential_delay(Duration::MAX, 2, MAX_BACKOFF),
-            MAX_BACKOFF
+            Duration::MAX
         );
     }
 
@@ -366,10 +401,54 @@ mod tests {
         };
         c.record_failure("p", 429, "body", Duration::from_secs(300), Some(hint), MAX_BACKOFF)
             .await;
-        assert_eq!(failures(&c, "p").await, 2);
+        // The hinted bench extends the active one; the counter does not
+        // advance while a bench is active.
+        assert_eq!(failures(&c, "p").await, 1);
         // Explicit hints are not truncated to the 4-hour backoff cap.
         let left = remaining(&c, "p").await;
         assert!(left > Duration::from_secs(86_390) && left <= Duration::from_secs(86_400));
+    }
+
+    #[tokio::test]
+    async fn concurrent_failure_inside_active_bench_keeps_counter_and_status() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "first", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        c.record_failure("p", 429, "second", Duration::from_secs(300), None, MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 1);
+        let left = remaining(&c, "p").await;
+        assert!(left > Duration::from_secs(299) && left <= Duration::from_secs(300));
+
+        // A later shorter failure is ignored outright: the active bench
+        // keeps both its deadline and the status that set it.
+        c.record_failure("p", 503, "third", Duration::from_secs(5), None, MAX_BACKOFF)
+            .await;
+        let snapshot = c.active().await;
+        assert_eq!(snapshot[0].1, 429);
+        assert!(remaining(&c, "p").await > Duration::from_secs(299));
+    }
+
+    #[tokio::test]
+    async fn failure_after_expiry_advances_the_backoff_counter() {
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_millis(5), None, MAX_BACKOFF)
+            .await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        c.record_failure("p", 429, "", Duration::from_millis(5), None, MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 2);
+
+        let c = CooldownCache::new();
+        c.record_failure("p", 429, "", Duration::from_secs(5), None, MAX_BACKOFF)
+            .await;
+        c.inner.write().await.get_mut("p").unwrap().until =
+            Instant::now() - Duration::from_millis(1);
+        c.record_failure("p", 429, "", Duration::from_secs(5), None, MAX_BACKOFF)
+            .await;
+        assert_eq!(failures(&c, "p").await, 2);
+        let left = remaining(&c, "p").await;
+        assert!(left > Duration::from_secs(9) && left <= Duration::from_secs(10));
     }
 
     #[tokio::test]
@@ -381,12 +460,12 @@ mod tests {
         c.record_failure("p", 500, "", Duration::from_secs(5), None, MAX_BACKOFF)
             .await;
         let after = remaining(&c, "p").await;
-        // Second failure's 10s backoff is shorter than the remaining first
-        // bench, so the until stays where it was and the status updates.
+        // Second failure's bench is shorter than the remaining first
+        // bench, so neither the deadline nor the status changes.
         assert!(after > Duration::from_secs(298));
         assert!(before >= after);
         let snapshot = c.active().await;
-        assert_eq!(snapshot[0].1, 500);
+        assert_eq!(snapshot[0].1, 429);
     }
 
     #[tokio::test]

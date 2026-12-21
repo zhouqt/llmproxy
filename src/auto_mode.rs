@@ -4583,7 +4583,10 @@ mod tests {
         let active = router.cooldown().active().await;
         assert_eq!(active.len(), 1, "active cooldowns: {active:?}");
         assert_eq!(active[0].0, "judge");
-        assert_eq!(active[0].1, 503, "status tracks the latest failure");
+        assert_eq!(
+            active[0].1, 429,
+            "status stays paired with the active deadline, not a later shorter failure"
+        );
         assert!(
             active[0].2 > Duration::from_secs(30),
             "a later shorter failure must not shorten the active 429 cooldown"
