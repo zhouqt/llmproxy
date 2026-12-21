@@ -20,8 +20,8 @@ so "body verbatim" did not hold for those blocks.
 For a *completed* turn (finish_reason `stop`, `tool_calls`, or absent), the
 presence of tool calls forces `stop_reason: tool_use` in both the non-streaming
 and streaming Chat→Messages translators — Claude Code ignores a `tool_use` block
-whose turn ends with `end_turn` (the same T1 rule the Responses translator
-already applied).
+whose turn ends with `end_turn` (the same stop-reason rule the Responses
+translator already applies).
 
 A truncated (`length` → `max_tokens`) or filtered (`content_filter` → `refusal`)
 turn keeps its reason: the tool call is partial, and forcing `tool_use` would

@@ -21,22 +21,12 @@
 #
 # Defaults: seal-dir = <directory of this script>/secrets/seal
 #
-# See plans/feat-vault-secret-backend.md (A-Phase 1) for the design.
+# See docs/tpm-sealed-secrets-deploy.md for the design.
 set -eu
-
-# The persistent parent. Every chunk is sealed under it, and the
-# container unseals under it too -- tpm2_createprimary derives a
-# different sensitive seed on every run, so a primary created at
-# container start cannot unseal a blob sealed under an earlier one.
-PARENT=0x81000001
 
 # Payload size per sealed object. 128 is the maximum this TPM accepts;
 # a smaller value would work as well but wastes objects.
 CHUNK=128
-
-# The PCRs the sealed objects are bound to: 0 = firmware code,
-# 7 = Secure Boot policy. See docs/tpm-sealed-secrets-deploy.md.
-PCR_LIST="sha256:0,7"
 
 # Object attributes for every sealed chunk, spelled out on purpose.
 # tpm2_create documents a default set that includes `userwithauth`;
@@ -71,6 +61,7 @@ SRC=$1
 # an unrelated directory -- and the entrypoint would then find no seal
 # where it looks for one.
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+. "$SELF_DIR/pcr-lib.sh"
 OUT=${2:-$SELF_DIR/secrets/seal}
 
 if [ ! -f "$SRC" ]; then
@@ -129,24 +120,11 @@ tpm2_createpolicy --policy-pcr -l "$PCR_LIST" -L "$TMP/pcr.policy"
 # nothing about the cause. With the values recorded, the unseal side
 # can compare them and report what actually happened.
 #
-# The output format of tpm2_pcrread differs between tpm2-tools
-# releases, and the unseal runs with the image's tools while the seal
-# runs with the host's, so the values are normalized into one
-# "sha256:<index>=<hex>" line per PCR.
+# The outer `command -v` guard stays here even though `current_pcrs`
+# repeats it: shell redirection would create `$OUT/llmproxy.pcrs` before
+# the function ran, leaving an empty evidence file when the tool is absent.
 if command -v tpm2_pcrread > /dev/null 2>&1; then
-    tpm2_pcrread "$PCR_LIST" 2>/dev/null | awk '
-        {
-            if (match($0, /0x[0-9A-Fa-f]+/)) {
-                val = substr($0, RSTART, RLENGTH)
-                pre = substr($0, 1, RSTART - 1)
-                if (match(pre, /[0-9]+[ \t]*[:=]?[ \t]*$/)) {
-                    idx = substr(pre, RSTART, RLENGTH)
-                    gsub(/[^0-9]/, "", idx)
-                    printf "sha256:%s=%s\n", idx, tolower(val)
-                }
-            }
-        }
-    ' | sort > "$OUT/llmproxy.pcrs"
+    current_pcrs > "$OUT/llmproxy.pcrs"
     chmod 600 "$OUT/llmproxy.pcrs"
 fi
 

@@ -109,7 +109,7 @@ async fn messages_handler(
 
 async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Response> {
     // StartedAt must be captured before find_model so even an
-    // "unknown model" early-return can record a row (Review #11).
+    // "unknown model" early-return can record a row.
     // The model label is what we have, so use it directly with no
     // resolved provider — `served_by` is None on this path.
     let start = StartedAt::now();
@@ -117,7 +117,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     let model_cfg = match state.router.find_model(&req.model) {
         Some(c) => c.clone(),
         None => {
-            // Phase 2: emit `request started` even on the 4xx path so
+            // Emit `request started` even on the 4xx path so
             // operators see every request that reached the handler.
             // Without this, unknown-model requests vanish from the
             // log entirely (only the terminal 400 surfaces). The
@@ -133,11 +133,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                &req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: &req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -147,7 +149,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         }
     };
 
-    // Phase 2: emit `request started` on the success path. Placed
+    // Emit `request started` on the success path. Placed
     // BEFORE any router call so a long fallback chain can't push the
     // start line past the finish line in the log tail. `provider` is
     // the *intended* primary (not the eventual `served_by`) so the
@@ -166,7 +168,7 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     // then strip the field from the outbound body. Local synthesis owns
     // the verdicts; forwarding the field would only invite a compat
     // backend to 400 it, and an upstream 400 that names the safeguard
-    // makes the client retire the whole beta for the session (plan §7).
+    // makes the client retire the whole beta for the session.
     // With the feature off (or no safeguard on the request) the body
     // moves byte-identical to before.
     let review = crate::auto_mode::ReviewPlan::capture(
@@ -198,9 +200,8 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             Err(e) => {
                 // Router-level failure (e.g. AllProvidersCoolingDown)
                 // must still leave a row in /admin/usage — without
-                // this, the failure case disappears from rollups
-                // (Review #11). Carry the per-provider attempts so the
-                // row shows who failed (review final round C3).
+                // this, the failure case disappears from rollups. Carry
+                // the per-provider attempts so the row shows who failed.
                 let failed = extract_failed_providers(&e);
                 let is_all_providers_failed = matches!(
                     e,
@@ -212,33 +213,36 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    req.stream,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: req.stream,
+                        is_all_providers_failed,
+                    },
                     format!("router.stream failed: {e}"),
                 );
                 return Err(e);
             }
         };
-        // Commit 5: the streaming path no longer emits its own
-        // `request completed` INFO line — that vocabulary is now
-        // reserved for the non-streaming handler below. The streaming
-        // terminal lines (`streaming fallback` / `streaming completed`
-        // / `streaming aborted`) are emitted from `stream_response` /
+        // The streaming path does not emit its own `request completed`
+        // INFO line — that vocabulary is reserved for the non-streaming
+        // handler below. The streaming terminal lines (`streaming fallback` /
+        // `streaming completed` / `streaming aborted`) are emitted from `stream_response` /
         // `MappedStream::finalize_and_record` so the log order
         // mirrors the wire timeline (header → first byte → last byte
         // → done).
         return Ok(stream_response(
-            provider.name(),
-            req.model.as_str(),
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model.as_str(),
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
             review,
         ));
     }
@@ -249,11 +253,8 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
         Err(e) => {
             // Router-level failure (e.g. AllProvidersFailed) must
             // still leave a row in /admin/usage — every error path
-            // below this point calls `record_errored` already; this
-            // site used to be the lone leak (Review #5 partially
-            // addressed the post-resolution cases; #11 closes the
-            // last hole). Carry the per-provider attempts so the row
-            // shows who failed (review final round C3).
+            // below this point calls `record_errored` too. Carry the
+            // per-provider attempts so the row shows who failed.
             let failed = extract_failed_providers(&e);
             let is_all_providers_failed = matches!(
                 e,
@@ -265,11 +266,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                &extract_provider_label(&e),
-                &req.model,
-                &failed,
-                req.stream,
-                is_all_providers_failed,
+                ErroredRequest {
+                    provider: &extract_provider_label(&e),
+                    model: &req.model,
+                    failed_providers: &failed,
+                    is_stream: req.stream,
+                    is_all_providers_failed,
+                },
                 format!("router.complete failed: {e}"),
             );
             return Err(e);
@@ -298,11 +301,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
                 record_errored(
                     &state.usage,
                     &start,
-                    &provider_label,
-                    &req.model,
-                    &failed_providers,
-                    req.stream,
-                    false,
+                    ErroredRequest {
+                        provider: &provider_label,
+                        model: &req.model,
+                        failed_providers: &failed_providers,
+                        is_stream: req.stream,
+                        is_all_providers_failed: false,
+                    },
                     format!("MessagesResponse parse failed: {e}"),
                 );
                 return Err(ProxyError::Internal(format!(
@@ -314,11 +319,13 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -339,57 +346,14 @@ async fn messages_inner(state: &AppState, req: MessagesRequest) -> Result<Respon
     }
 
     let usage = StreamUsage::from_complete(&resp.usage);
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    // Read elapsed_ms exactly once so the record's
-    // `started_at + elapsed_ms == ended_at` invariant holds (and the
-    // tracing field below matches the recorded value to the
-    // millisecond — Review #12).
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.clone(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: Some(usage),
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    // Commit 6 Option-absent: `failed_providers=` only when the chain
-    // recorded something, `last_error=` only when a real upstream fired.
-    log_request_completed(
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
         req.model.as_str(),
         &provider_label,
-        req.stream,
-        elapsed_ms,
+        Some(usage),
         &attempts,
     );
-
-    let mut headers = HeaderMap::new();
-    // The `x-llmproxy-failed-providers` header is the upstream-only
-    // view of the chain (third-party policy): real upstream failures
-    // only, minus the serving provider. This is NOT the same as the
-    // success row's `UsageRecord.failed_providers` (which keeps
-    // LocalSkip history) — header and record serve different
-    // consumers and deliberately differ. `format_attempts_header`
-    // (router) filters to `is_upstream_failure()` and returns `None`
-    // when every step is a LocalSkip, which means the header is
-    // absent for the all-cooldown / all-unmappable fallbacks —
-    // exactly the schema lock in plan §Phase 1 §2. With the
-    // happy-path short-circuit in `log_request_completed`, this
-    // branch is also dead on the happy path (the function still
-    // iterates the empty slice and returns None, but skipping it
-    // costs a single check on the hot path).
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
     Ok((StatusCode::OK, headers, Json(resp)).into_response())
 }
 
@@ -414,7 +378,7 @@ async fn responses_handler(
             // carry upstream text, no topology header), so the
             // Anthropic-shaped `without_upstream_details` — which also
             // rewrites an `Internal` 500 into an `UpstreamText` 502 —
-            // must not run here (plan D5).
+            // must not run here.
             OpenAiError::new(e, state.expose_upstream_details)
         })
 }
@@ -423,7 +387,7 @@ async fn responses_handler(
 ///
 /// The body travels as **two views of the same JSON**: the raw
 /// [`serde_json::Value`] (what a passthrough provider forwards, patched
-/// only where the plan says so) and the typed [`ResponsesRequest`] (what
+/// only where the protocol requires it) and the typed [`ResponsesRequest`] (what
 /// the router's model lookup and the conversion path work from). Neither
 /// is derived from the other on the way out: the non-streaming body
 /// returned to the client is the upstream's own JSON with `model`
@@ -463,11 +427,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                &req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: &req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -503,25 +469,29 @@ async fn responses_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    true,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: true,
+                        is_all_providers_failed,
+                    },
                     format!("router.responses_stream failed: {e}"),
                 );
                 return Err(e);
             }
         };
         return responses_stream_response(
-            provider.name(),
-            req.model.as_str(),
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model.as_str(),
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
         );
     }
 
@@ -543,11 +513,13 @@ async fn responses_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    &req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: &req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.responses_complete failed: {e}"),
                 );
                 return Err(e);
@@ -562,11 +534,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -592,11 +566,13 @@ async fn responses_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                &req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: &req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 format!("ResponsesResponse parse failed: {e}"),
             );
             return Err(ProxyError::Internal(format!(
@@ -610,40 +586,14 @@ async fn responses_inner(
         .as_ref()
         .map(StreamUsage::from_responses_usage)
         .unwrap_or_default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.clone(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: Some(usage),
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
         req.model.as_str(),
         &provider_label,
-        false,
-        elapsed_ms,
+        Some(usage),
         &attempts,
     );
-
-    let mut headers = HeaderMap::new();
-    // Upstream-only view of the chain, same asymmetry as the Messages
-    // route: a JSON answer carries real upstream failures only, a
-    // stream carries the full history minus the serving provider.
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 
@@ -692,11 +642,13 @@ async fn chat_completions_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                req.model,
-                &[],
-                req.stream,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: req.model,
+                    failed_providers: &[],
+                    is_stream: req.stream,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -732,25 +684,29 @@ async fn chat_completions_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    true,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: true,
+                        is_all_providers_failed,
+                    },
                     format!("router.chat_stream failed: {e}"),
                 );
                 return Err(e);
             }
         };
         return chat_stream_response(
-            provider.name(),
-            req.model,
+            StreamResponseContext {
+                provider_name: provider.name(),
+                model: req.model,
+                attempts,
+                start,
+                stats: state.usage.clone(),
+                expose_upstream_details: state.expose_upstream_details,
+                ticket,
+            },
             output,
-            attempts,
-            start,
-            state.usage.clone(),
-            state.expose_upstream_details,
-            ticket,
         );
     }
 
@@ -771,11 +727,13 @@ async fn chat_completions_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.chat_complete failed: {e}"),
                 );
                 return Err(e);
@@ -790,11 +748,13 @@ async fn chat_completions_inner(
             record_errored(
                 &state.usage,
                 &start,
-                &provider_label,
-                req.model,
-                &failed_providers,
-                false,
-                false,
+                ErroredRequest {
+                    provider: &provider_label,
+                    model: req.model,
+                    failed_providers: &failed_providers,
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 "non-streaming provider returned a stream".into(),
             );
             return Err(ProxyError::Internal(
@@ -814,31 +774,14 @@ async fn chat_completions_inner(
 
     let usage = StreamUsage::from_chat_usage_value(&value["usage"]);
     let has_usage = usage != StreamUsage::default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.to_string(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: if has_usage { Some(usage) } else { None },
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
-
-    let mut headers = HeaderMap::new();
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
+        req.model,
+        &provider_label,
+        has_usage.then_some(usage),
+        &attempts,
+    );
     Ok((StatusCode::OK, headers, Json(value)).into_response())
 }
 /// The client-facing Jev / TypeSafe System One route
@@ -887,11 +830,13 @@ async fn systemone_inner(
             record_errored(
                 &state.usage,
                 &start,
-                "<router>",
-                req.model,
-                &[],
-                false,
-                false,
+                ErroredRequest {
+                    provider: "<router>",
+                    model: req.model,
+                    failed_providers: &[],
+                    is_stream: false,
+                    is_all_providers_failed: false,
+                },
                 format!("unknown model: {}", req.model),
             );
             return Err(ProxyError::BadRequest(format!(
@@ -922,18 +867,19 @@ async fn systemone_inner(
                 record_errored(
                     &state.usage,
                     &start,
-                    &extract_provider_label(&e),
-                    req.model,
-                    &failed,
-                    false,
-                    is_all_providers_failed,
+                    ErroredRequest {
+                        provider: &extract_provider_label(&e),
+                        model: req.model,
+                        failed_providers: &failed,
+                        is_stream: false,
+                        is_all_providers_failed,
+                    },
                     format!("router.systemone_complete failed: {e}"),
                 );
                 return Err(e);
             }
         };
     let provider_label = served_by.unwrap_or_else(|| model_cfg.primary.clone());
-    let failed_providers = filter_failed_providers_for(&attempts, &provider_label);
 
     let num = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let usage = StreamUsage {
@@ -942,42 +888,25 @@ async fn systemone_inner(
         ..StreamUsage::default()
     };
     let has_usage = usage != StreamUsage::default();
-    let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-    let elapsed_ms = start.elapsed_ms();
-    state.usage.record(UsageRecord {
-        started_at: start.started_at(),
-        ended_at: Timestamp::now(),
-        elapsed_ms,
-        provider: provider_label.clone(),
-        model: req.model.to_string(),
-        stream: false,
-        outcome: Outcome::Success,
-        usage: if has_usage { Some(usage) } else { None },
-        failed_providers: failed_providers.clone(),
-        total_tokens,
-    });
-    log_request_completed(req.model, &provider_label, false, elapsed_ms, &attempts);
-
-    let mut response_headers = HeaderMap::new();
-    if state.expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(&provider_label)) {
-            if let Ok(v) = s.parse() {
-                response_headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
-
-    Ok((StatusCode::OK, response_headers, Json(output)).into_response())
+    let headers = finalize_nonstream_success(
+        state,
+        &start,
+        req.model,
+        &provider_label,
+        has_usage.then_some(usage),
+        &attempts,
+    );
+    Ok((StatusCode::OK, headers, Json(output)).into_response())
 }
 
 /// Pair a monotonic `Instant` (for elapsed math) with the
-/// wall-clock `Timestamp` captured at the same moment. Review
-/// #4 forbids deriving wall-clock from `Instant` (NTP corrections
-/// and host suspend/resume would corrupt it). Review #1 caught that
-/// `start.elapsed()` was being read twice — once for `started_at`,
-/// once for `elapsed_ms` — causing `started_at + elapsed_ms > ended_at`.
-/// The pair is captured once and consumed by reference, so the
-/// monotonic read happens exactly once per record.
+/// wall-clock `Timestamp` captured at the same moment. Never derive
+/// wall-clock from `Instant` (NTP corrections and host suspend/resume
+/// would corrupt it). Capturing the pair once prevents reading
+/// `elapsed()` twice — once for `started_at`, once for `elapsed_ms`
+/// — which would allow `started_at + elapsed_ms > ended_at`. The
+/// pair is consumed by reference, so the monotonic read happens
+/// exactly once per record.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct StartedAt {
     pub instant: Instant,
@@ -993,14 +922,14 @@ impl StartedAt {
         Self { instant, wall }
     }
 
-    /// Wall-clock start of the request. Review #4: never derived from
-    /// `Instant`. This is the snapshot we took at entry.
+    /// Wall-clock start of the request. Never derived from `Instant`;
+    /// this is the snapshot taken at entry.
     pub fn started_at(&self) -> Timestamp {
         self.wall
     }
 
-    /// Milliseconds since `started_at`. Review #1: read `elapsed`
-    /// exactly once so `started_at + elapsed_ms == ended_at` (modulo
+    /// Milliseconds since `started_at`. Read `elapsed` exactly once
+    /// so `started_at + elapsed_ms == ended_at` (modulo
     /// the `as u64` truncation, which is the only acceptable
     /// rounding). Callers MUST NOT call this more than once per record.
     pub fn elapsed_ms(&self) -> u64 {
@@ -1027,12 +956,93 @@ fn parse_failed_providers(attempts: &[crate::router::RouteStep]) -> Vec<String> 
 /// This is deliberately a SEPARATE filter from
 /// [`crate::router::format_attempts_header`] (which is
 /// upstream-only, for the `x-llmproxy-failed-providers` response
-/// header). Third-party policy, single source of truth for the policy: "the HTTP header's filter
-/// lives inside `router::format_attempts_header`... the `UsageRecord`
-/// `provider() != served_by` filter is inlined at the `record_errored` call site
-/// (it filters into a `Vec<String>` and passes it to `record_errored`).
-/// **The two do not share one `filter_*` function** -- different semantics, different abstractions. This comment
-/// covers and supersedes the C6 comment on current main".
+/// header). The two filters — the header's inside
+/// `router::format_attempts_header` and the `UsageRecord`
+/// `provider() != served_by` filter inlined at the `record_errored`
+/// call site — intentionally do not share one `filter_*` function:
+/// different semantics, different abstractions.
+
+const FAILED_PROVIDERS_HEADER: &str = "x-llmproxy-failed-providers";
+
+/// Two deliberate views of the fallback history: the third-party response
+/// header carries real upstream failures only (and excludes the serving
+/// provider), while Messages/Responses streaming and `UsageRecord` keep
+/// full history minus the serving provider.
+enum FailedProvidersView<'a> {
+    UpstreamOnly {
+        attempts: &'a [crate::router::RouteStep],
+        served_by: &'a str,
+    },
+    HistoryExcludingServing(&'a [String]),
+}
+
+fn failed_providers_header_value(
+    expose_upstream_details: bool,
+    view: FailedProvidersView<'_>,
+) -> Option<axum::http::HeaderValue> {
+    if !expose_upstream_details {
+        return None;
+    }
+    let rendered = match view {
+        FailedProvidersView::UpstreamOnly { attempts, served_by } => {
+            crate::router::format_attempts_header(attempts, Some(served_by))?
+        }
+        FailedProvidersView::HistoryExcludingServing(labels) => {
+            if labels.is_empty() {
+                return None;
+            }
+            labels.join(",")
+        }
+    };
+    rendered.parse::<axum::http::HeaderValue>().ok()
+}
+
+fn insert_failed_providers_header(
+    headers: &mut HeaderMap,
+    expose_upstream_details: bool,
+    view: FailedProvidersView<'_>,
+) {
+    if let Some(value) = failed_providers_header_value(expose_upstream_details, view) {
+        headers.insert(FAILED_PROVIDERS_HEADER, value);
+    }
+}
+
+fn finalize_nonstream_success(
+    state: &AppState,
+    start: &StartedAt,
+    model: &str,
+    provider_label: &str,
+    usage: Option<StreamUsage>,
+    attempts: &[crate::router::RouteStep],
+) -> HeaderMap {
+    let failed_providers = filter_failed_providers_for(attempts, provider_label);
+    let total_tokens = UsageRecord::compute_total_tokens(usage.as_ref());
+    let elapsed_ms = start.elapsed_ms();
+    state.usage.record(UsageRecord {
+        started_at: start.started_at(),
+        ended_at: Timestamp::now(),
+        elapsed_ms,
+        provider: provider_label.to_string(),
+        model: model.to_string(),
+        stream: false,
+        outcome: Outcome::Success,
+        usage,
+        failed_providers,
+        total_tokens,
+    });
+    log_request_completed(model, provider_label, false, elapsed_ms, attempts);
+    let mut headers = HeaderMap::new();
+    insert_failed_providers_header(
+        &mut headers,
+        state.expose_upstream_details,
+        FailedProvidersView::UpstreamOnly {
+            attempts,
+            served_by: provider_label,
+        },
+    );
+    headers
+}
+
 fn filter_failed_providers_for(
     attempts: &[crate::router::RouteStep],
     served_by: &str,
@@ -1051,7 +1061,7 @@ fn filter_failed_providers_for(
 /// but keeps the structured Vec the record needs. All three
 /// router-terminal variants carry `attempts` and must surface them
 /// here so the `UsageRecord.failed_providers` rollup sees the full
-/// chain — plan §Phase 1 round-9 MINOR #1 fix.
+/// chain.
 fn extract_failed_providers(e: &ProxyError) -> Vec<String> {
     match e {
         ProxyError::AllProvidersFailed { attempts, .. } => parse_failed_providers(attempts),
@@ -1062,8 +1072,7 @@ fn extract_failed_providers(e: &ProxyError) -> Vec<String> {
 }
 
 /// Pick the `UsageRecord.provider` label for the row that
-/// `record_errored` writes on the `<router>` terminal path. Per plan
-/// §Phase 1 third-party policy (round-7 NIT #8 fix):
+/// `record_errored` writes on the `<router>` terminal path:
 ///
 /// - `AllProvidersFailed` → the **last** `RouteStep::Failed.provider`
 ///   in the chain. This is the provider whose upstream error the
@@ -1113,7 +1122,7 @@ fn extract_provider_label(e: &ProxyError) -> String {
 ///
 /// `last_error` is only attached when `fail_reason = upstream`; for
 /// `cooldown` / `model_skip` there's no real upstream body to log, so
-/// the field is absent (the schema contract per plan §Phase 1 commit 4).
+/// the field is absent (the schema contract).
 fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) {
     let (attempts, fail_reason) = match e {
         ProxyError::AllProvidersFailed { attempts, .. } => {
@@ -1128,9 +1137,9 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
             // reached after skips), both skip classes → `mixed`,
             // all cooldown → `cooldown`. An empty chain (empty model
             // chain or the admin `select_provider` path) has no steps
-            // to classify, so it defaults to `cooldown` -- the plan's empty-slice
-            // semantics round-6 decision: "AllProvidersCoolingDown + empty
-            // attempts defaults to cooldown, no upstream attempt information".
+            // to classify, so it defaults to `cooldown`: "AllProvidersCoolingDown
+            // + empty attempts defaults to cooldown, no upstream attempt
+            // information".
             let reason = crate::router::derive_fail_reason(attempts)
                 .unwrap_or(crate::router::FailReason::Cooldown);
             (attempts.as_slice(), reason.to_string())
@@ -1152,7 +1161,7 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
     };
     // `format_attempts` returns `None` for an empty chain, so the
     // `failed_providers=` field stays absent on the not-a-real-chain
-    // edge (empty model chain, admin select_provider) — commit 6's
+    // edge (empty model chain, admin select_provider) — the
     // Option-absent convention.
     let summary = format_attempts(attempts);
     if fail_reason == "upstream" {
@@ -1203,33 +1212,41 @@ fn emit_all_providers_failed_warn(e: &ProxyError, model: &str, is_stream: bool) 
     }
 }
 
-/// Review #5: the non-streaming `?` paths used to short-circuit
-/// before `record()`, so an upstream that returned a stream when the
-/// client asked for JSON (or returned malformed JSON) left no row in
-/// `/admin/usage`. This helper writes an `Outcome::Errored` row at
-/// every such site so the row count matches the request count.
-/// `is_stream` mirrors the client's `stream` flag so a failed *streaming*
-/// request isn't mislabeled as non-streaming (verified in debug-env
-/// against the mock — router.stream failure rows used to say
-/// `stream: false`).
+/// Every non-streaming `?` path records before propagating. An
+/// upstream that returns a stream (or malformed JSON) when the
+/// client asked for JSON must still leave a row in `/admin/usage`,
+/// so the row count matches the request count. This helper writes
+/// an `Outcome::Errored` row at every such site. `is_stream` mirrors
+/// the client's `stream` flag so a failed *streaming* request isn't
+/// mislabeled as non-streaming.
 ///
 /// `is_all_providers_failed` is the suppression flag for the
 /// terminal-state WARN — `messages_handler`'s three all-failed paths
 /// already emit their own `all providers failed ... fail_reason=...`
 /// WARN before calling this helper. When that flag is `true`, this
-/// helper only writes the `UsageRecord` (still required by Review #11
-/// for the `/admin/usage` rollups) and skips the redundant WARN
-/// emission — plan §Phase 1 commit 3.
+/// helper only writes the `UsageRecord` (still required for the
+/// `/admin/usage` rollups) and skips the redundant WARN emission.
+struct ErroredRequest<'a> {
+    provider: &'a str,
+    model: &'a str,
+    failed_providers: &'a [String],
+    is_stream: bool,
+    is_all_providers_failed: bool,
+}
+
 fn record_errored(
     stats: &UsageStats,
     start: &StartedAt,
-    provider: &str,
-    model: &str,
-    failed_providers: &[String],
-    is_stream: bool,
-    is_all_providers_failed: bool,
+    request: ErroredRequest<'_>,
     reason: String,
 ) {
+    let ErroredRequest {
+        provider,
+        model,
+        failed_providers,
+        is_stream,
+        is_all_providers_failed,
+    } = request;
     stats.record(UsageRecord {
         started_at: start.started_at(),
         ended_at: Timestamp::now(),
@@ -1248,14 +1265,14 @@ fn record_errored(
     if is_all_providers_failed {
         return;
     }
-    // Run the upstream body through `summarize_for_log` to keep
-    // multi-KB Cloudflare pages out of the log — was `reason = %reason`
-    // which emitted `status=503, body=<full Cloudflare page>` for a
-    // hundred-KiB HTML page (plan §Phase 1 commit 3).
+    // Run the upstream body through `summarize_for_log` to keep multi-KB
+    // Cloudflare pages out of the log (raw `reason = %reason` would emit
+    // `status=503, body=<full Cloudflare page>` for a hundred-KiB HTML
+    // page).
     let reason_summary = crate::util::summarize_for_log(&reason, "<empty error message>");
     // Field name `stream=` (not `is_stream=`) — keeps the operator's
     // `grep stream=` query consistent with every other log line
-    // emitted by `messages_handler`. Code review finding #2.
+    // emitted by `messages_handler`.
     tracing::warn!(
         provider,
         model,
@@ -1268,11 +1285,11 @@ fn record_errored(
 /// Render the attempt chain as `provider1:kind1,provider2:kind2` for
 /// use as a tracing field. Returns `None` when the chain is empty —
 /// the caller should skip the `failed_providers=` field entirely
-/// (commit 6's `Option`-absent convention) rather than emit a field
-/// with an empty value. The "render-once" half of commit 6: callers
-/// that need both the log field and the header derive both from a
-/// single render via [`router::format_attempts_header`] or by calling
-/// this once and reusing the result.
+/// (the `Option`-absent convention) rather than emit a field with an
+/// empty value. Callers that need both the log field and the header
+/// derive both from a single render via
+/// [`router::format_attempts_header`] or by calling this once and
+/// reusing the result.
 pub fn format_attempts(attempts: &[crate::router::RouteStep]) -> Option<String> {
     if attempts.is_empty() {
         return None;
@@ -1291,14 +1308,14 @@ pub fn format_attempts(attempts: &[crate::router::RouteStep]) -> Option<String> 
 // routes so the operator vocabulary stays identical regardless of which
 // client protocol the request came in on.
 //
-// Commit 6 Option-absent convention: `failed_providers=` appears only when
+// Option-absent convention: `failed_providers=` appears only when
 // the chain recorded something (a fallback that didn't happen must leave no
 // line-wide noise), and `last_error=` only when a real upstream fired — it
 // carries the sanitized body of the last upstream failure so the completion
 // line reads as a closed loop ("fell back to backup because primary returned
 // THIS"). A chain made only of local skips has no body to quote.
 //
-// Hot-path short-circuit (code-review finding #1/#2/#9): on the dominant
+// Hot-path short-circuit: on the dominant
 // traffic shape `attempts` is empty, and both `format_attempts` (a
 // Vec<String> + join) and `last_failed_body` (a sanitize scan) would produce
 // values the empty-chain arm discards. Skip them.
@@ -1357,42 +1374,39 @@ fn log_request_completed(
 }
 
 // ---------------------------------------------------------------------------
-// Streaming log helpers — plan §Phase 1 §3 (streaming helpers).
+// Streaming log helpers.
 //
 // All three consume the same `(model, provider, elapsed_ms)` core and only
 // vary in which optional fields they emit, so the vocabulary stays stable
 // across the three terminal events:
 //   * `log_streaming_fallback` — emitted at `stream_response` start when
 //     the router had to skip / fail providers before settling on the
-//     serving one. Only fires when `failed` is non-empty (the
-//     `Option`-absence convention from commit 6 — fallback that didn't
-//     happen has no log to leave behind).
+//     serving one. Only fires when `failed` is non-empty: fallback that
+//     didn't happen has no log to leave behind.
 //   * `log_streaming_completed` — emitted at `MappedStream::finalize`
 //     when the stream terminated cleanly (`Ready(None)`).
 //   * `log_streaming_aborted` — emitted at `MappedStream::finalize`
 //     when the stream terminated with an upstream error
-//     (`Ready(Some(Err))`) OR with a contract violation (Phase 2).
+//     (`Ready(Some(Err))`) OR with a contract violation.
 //
 // Token fields never appear on any streaming terminal log; only
-// `request completed` (non-streaming) carries them. This matches the
-// pre-Phase-1 §A.3 invariant and the explicit "no tokens" plan.
+// `request completed` (non-streaming) carries them.
 fn log_streaming_fallback(
     model: &str,
     provider: &str,
     elapsed_ms: u64,
     failed: &[crate::router::RouteStep],
 ) {
-    // Commit 6's Option-absent convention: a fallback that didn't happen
-    // has no log line. Otherwise we'd emit `failed_providers=` with an
-    // empty value, which is exactly the noise the rework is removing.
+    // A fallback that didn't happen has no log line. Otherwise we'd emit
+    // `failed_providers=` with an empty value, which is log noise.
     let summary = match format_attempts(failed) {
         Some(s) => s,
         None => return,
     };
     // `last_error` only meaningful when at least one upstream actually
     // fired — mirrors the `fail_reason=upstream` rule from the
-    // non-streaming terminal line (commit 4). Caller summarizes only
-    // when the field will actually be emitted (zero-cost when absent).
+    // non-streaming terminal line. Caller summarizes only when the
+    // field will actually be emitted (zero-cost when absent).
     let last_error = crate::router::last_failed_body(failed)
         .map(|b| crate::util::summarize_for_log(b, "<empty error message>"));
     if let Some(err) = last_error {
@@ -1459,23 +1473,35 @@ fn log_streaming_aborted(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_response(
-    provider_name: &str,
-    model: &str,
-    output: ProviderOutput,
+struct StreamResponseContext<'a> {
+    provider_name: &'a str,
+    model: &'a str,
     attempts: Vec<crate::router::RouteStep>,
     start: StartedAt,
     stats: UsageStats,
     expose_upstream_details: bool,
     ticket: Option<RateTicket>,
+}
+
+fn stream_response(
+    context: StreamResponseContext<'_>,
+    output: ProviderOutput,
     review: Option<crate::auto_mode::ReviewPlan>,
 ) -> Response {
-    // C9: even when the router returns Ok with a non-Stream output
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
+    // Even when the router returns Ok with a non-Stream output
     // (a provider that ignores `stream` mode and hands back JSON),
     // the 500 guard MUST record a row — otherwise the request vanishes
-    // from /admin/usage (Review #5 spirit: every error path leaves a
-    // row). Compute failed_providers up-front so both the error row
+    // from /admin/usage (every error path leaves a row). Compute
+    // failed_providers up-front so both the error row
     // and the success stream path can share it.
     //
     // `provider_name` is the serving provider (router.stream
@@ -1494,19 +1520,17 @@ fn stream_response(
         if let Some(t) = ticket {
             t.settle(crate::router::Router::extract_output_usage_total(&output));
         }
-        // Phase 2 §3: contract-violation branch (router returned
+        // Contract-violation branch (router returned
         // `ProviderOutput::Json` for a `stream:true` request). The
         // request started line was already emitted in
         // `messages_handler`; this site must NOT emit
         // `streaming fallback` / `streaming completed` (we never
-        // reached the streaming path) — instead emit
-        // `streaming aborted (contract violation)` paired with an
-        // `ERROR` so operators can see the upstream misbehaviour, and
-        // `record_errored` writes the row (per round-2 MAJOR fix
-        // this branch still records with `is_all_providers_failed =
-        // false` so the existing
+        // reached the streaming path) — instead emit `streaming aborted
+        // (contract violation)` paired with an `ERROR` so operators can
+        // see the upstream misbehaviour, and `record_errored` writes the
+        // row with `is_all_providers_failed = false` so
         // `tests/server.rs::admin_usage_records_errored_when_stream_response_guard_fires`
-        // keeps passing).
+        // keeps passing.
         log_streaming_aborted(
             model,
             provider_name,
@@ -1522,11 +1546,13 @@ fn stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "stream_response: provider returned non-Stream output".to_string(),
         );
         return ProxyError::Internal("expected stream output".into()).into_response();
@@ -1535,32 +1561,20 @@ fn stream_response(
     let inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>> =
         Box::into_pin(stream);
 
-    // Commit 5: emit the streaming fallback snapshot BEFORE writing the
-    // response headers / wrapping the inner stream. Doing it here keeps
-    // log order = wire order (header → first byte → … → done) so
-    // operators see the fallback context before the first SSE event.
-    // Helper is no-op when `attempts` is empty (commit 6
-    // Option-absent convention) — no `failed_providers=` empty-string
-    // noise on the happy path.
+    // Emit the streaming fallback snapshot BEFORE writing the response
+    // headers / wrapping the inner stream. Doing it here keeps log order
+    // = wire order (header → first byte → … → done) so operators see
+    // the fallback context before the first SSE event. Helper is no-op
+    // when `attempts` is empty (the `Option`-absent convention) — no
+    // `failed_providers=` empty-string noise on the happy path.
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    // Upstream-only view for the response header — see the
-    // non-streaming branch's comment. Deliberately different from the
-    // `UsageRecord.failed_providers` full-history view written above
-    // (third-party policy).
-    // Written BEFORE the MappedStream::new move below — the stream
-    // wrapper takes ownership of `failed_providers` so we can't borrow
-    // it after the move.
-    if expose_upstream_details && !failed_providers.is_empty() {
-        // A provider name is validated to be header-safe at config
-        // load time, but a parse failure must never panic on the
-        // request path -- the same defensive `if let Ok` the error
-        // path uses.
-        if let Ok(v) = failed_providers.join(",").parse() {
-            resp_headers.insert("x-llmproxy-failed-providers", v);
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::HistoryExcludingServing(&failed_providers),
+    );
 
     // The review wrapper sits between the provider stream and
     // MappedStream: it parks the stream on the `message_delta` frame,
@@ -1583,7 +1597,7 @@ fn stream_response(
         None => (inner, ticket),
     };
 
-    let body = Body::from_stream(MappedStream::new(
+    let body = Body::from_stream(MappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -1591,8 +1605,8 @@ fn stream_response(
         stats,
         failed_providers, // moved into the stream wrapper
         expose_upstream_details,
-        mapped_ticket, // settles the TPM estimate at the terminal frame
-    ));
+        ticket: mapped_ticket, // settles the TPM estimate at the terminal frame
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -1606,6 +1620,160 @@ fn stream_response(
     resp
 }
 
+trait StreamUsageScan {
+    fn observe(&mut self, bytes: &Bytes);
+    fn saw_error(&self) -> bool;
+    fn finalize(self) -> StreamUsage;
+}
+
+impl StreamUsageScan for UsageScanner {
+    fn observe(&mut self, bytes: &Bytes) {
+        UsageScanner::observe(self, bytes);
+    }
+
+    fn saw_error(&self) -> bool {
+        UsageScanner::saw_error(self)
+    }
+
+    fn finalize(self) -> StreamUsage {
+        UsageScanner::finalize(self)
+    }
+}
+
+impl StreamUsageScan for ResponsesUsageScanner {
+    fn observe(&mut self, bytes: &Bytes) {
+        ResponsesUsageScanner::observe(self, bytes);
+    }
+
+    fn saw_error(&self) -> bool {
+        ResponsesUsageScanner::saw_error(self)
+    }
+
+    fn finalize(self) -> StreamUsage {
+        ResponsesUsageScanner::finalize(self)
+    }
+}
+
+impl StreamUsageScan for ChatUsageScanner {
+    fn observe(&mut self, bytes: &Bytes) {
+        ChatUsageScanner::observe(self, bytes);
+    }
+
+    fn saw_error(&self) -> bool {
+        ChatUsageScanner::saw_error(self)
+    }
+
+    fn finalize(self) -> StreamUsage {
+        ChatUsageScanner::finalize(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamEnd {
+    Completed,
+    UpstreamError,
+}
+
+/// Shared accounting and terminal work for the three streaming wrappers.
+///
+/// Dropping a recorder without finalizing is the client-disconnect path:
+/// no row and no terminal log are written, while the ticket (if any)
+/// drops to release its concurrency permit.
+struct StreamRecorder<S> {
+    provider: String,
+    model: String,
+    start: StartedAt,
+    stats: UsageStats,
+    failed_providers: Vec<String>,
+    scanner: Option<S>,
+    ticket: Option<RateTicket>,
+}
+
+impl<S: StreamUsageScan> StreamRecorder<S> {
+    fn new(
+        provider: &str,
+        model: &str,
+        start: StartedAt,
+        stats: UsageStats,
+        failed_providers: Vec<String>,
+        scanner: S,
+        ticket: Option<RateTicket>,
+    ) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            start,
+            stats,
+            failed_providers,
+            scanner: Some(scanner),
+            ticket,
+        }
+    }
+
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn observe(&mut self, bytes: &Bytes) {
+        if let Some(scanner) = self.scanner.as_mut() {
+            scanner.observe(bytes);
+        }
+    }
+
+    fn scanner(&self) -> Option<&S> {
+        self.scanner.as_ref()
+    }
+
+    fn finalize(&mut self, end: StreamEnd) {
+        let Some(scanner) = self.scanner.take() else {
+            return;
+        };
+        let ended_at = Timestamp::now();
+        let saw_error = scanner.saw_error();
+        let usage = scanner.finalize();
+        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
+        let elapsed_ms = self.start.elapsed_ms();
+        let provider = std::mem::take(&mut self.provider);
+        let model = std::mem::take(&mut self.model);
+        let errored = matches!(end, StreamEnd::UpstreamError) || saw_error;
+        // Settle with the same total the usage row carries. A silent
+        // stream reports 0, which keeps the pre-charged estimate.
+        if let Some(ticket) = self.ticket.take() {
+            ticket.settle(total_tokens);
+        }
+        if errored {
+            log_streaming_aborted(
+                &model,
+                &provider,
+                elapsed_ms,
+                crate::router::AbortReason::UpstreamError,
+            );
+        } else {
+            log_streaming_completed(&model, &provider, elapsed_ms);
+        }
+        self.stats.record(UsageRecord {
+            started_at: self.start.started_at(),
+            ended_at,
+            elapsed_ms,
+            provider,
+            model,
+            stream: true,
+            outcome: if errored {
+                Outcome::Errored
+            } else {
+                Outcome::Success
+            },
+            usage: (usage != StreamUsage::default()).then_some(usage),
+            failed_providers: std::mem::take(&mut self.failed_providers),
+            total_tokens,
+        });
+    }
+}
+
 /// Adapter: wraps a `Result<Bytes, ProxyError>` stream as a
 /// `Result<Bytes, std::io::Error>` stream for axum's body. Emits an
 /// Anthropic `event: error` SSE chunk before terminating so clients
@@ -1617,178 +1785,53 @@ fn stream_response(
 /// when the upstream is an Anthropic-shaped SSE source. Scanner state
 /// lives here (not in the upstream provider) so adding a new provider
 /// never has to thread a usage channel through the converter layer.
-pub struct MappedStream {
-    /// Provider name, carried into the upstream-error log so operators
-    /// can see which provider's stream failed in a multi-provider
-    /// deployment.
-    provider: String,
-    /// Client-requested model name, same purpose as `provider`.
-    model: String,
+pub(crate) struct MappedStreamInit<'a> {
+    provider_name: &'a str,
+    model: &'a str,
     inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-    done: bool,
-    /// Wall-clock start of the request; reused for the UsageRecord
-    /// written on stream termination so `started_at` is comparable
-    /// across streaming vs non-streaming rows. Review #4: this is
-    /// the captured-at-entry wall-clock, not a derivation from
-    /// `Instant` (which would be wrong under NTP corrections).
     start: StartedAt,
-    /// Shared usage stats; the row is written on terminal `Ready(None)`.
     stats: UsageStats,
-    /// Per-request fallback summary mirrored from the
-    /// `x-llmproxy-failed-providers` header so admin/usage rows
-    /// correlate with the response header.
-    ///
-    /// Review #9: this was `Arc<Vec<String>>` with zero concurrent
-    /// readers — the Arc added an allocation + refcount on every
-    /// streaming response even in the common no-failure case, then
-    /// `finalize_and_record` deref-cloned the whole inner Vec for the
-    /// single record. A plain `Vec<String>` moved out with
-    /// `std::mem::take` is cheaper and honest about the ownership.
     failed_providers: Vec<String>,
-    /// SSE byte scanner. `Some` while we're driving the inner stream;
-    /// taken in `finalize_and_record` so the write path can be infallible.
-    usage_scanner: Option<UsageScanner>,
-    /// Set true when the upstream emits an error mid-stream, so the
-    /// UsageRecord's `outcome` reflects Errored rather than Success.
-    /// See plan sixth-round finding C3.
-    errored: bool,
-    /// Whether the in-stream `event: error` may embed the upstream's
-    /// own words (audit R0). `false` replaces them with generic
-    /// wording; the log line still carries the full text.
     expose_upstream_details: bool,
-    /// Rate-limit ticket from the router's acquire gate (absent when
-    /// the provider has no `rate_limit`). Settling replaces the
-    /// pre-charged token estimate with the stream-reported usage, and
-    /// the concurrency permit returns on Drop — including the client
-    /// disconnect path (this struct's `Drop`), which never reaches
-    /// `finalize_and_record`.
     ticket: Option<RateTicket>,
 }
 
+pub struct MappedStream {
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
+    done: bool,
+    /// Whether the in-stream `event: error` may embed the upstream's
+    /// own words. `false` replaces them with generic
+    /// wording; the log line still carries the full text.
+    expose_upstream_details: bool,
+    recorder: StreamRecorder<UsageScanner>,
+}
+
 impl MappedStream {
-    pub(crate) fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
-        Self {
-            provider: provider.to_string(),
-            model: model.to_string(),
+    pub(crate) fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
             inner,
-            done: false,
             start,
             stats,
             failed_providers,
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
             expose_upstream_details,
             ticket,
+        } = init;
+        Self {
+            inner,
+            done: false,
+            expose_upstream_details,
+            recorder: StreamRecorder::new(
+                provider_name,
+                model,
+                start,
+                stats,
+                failed_providers,
+                UsageScanner::new(),
+                ticket,
+            ),
         }
-    }
-
-    /// On terminal poll, build the UsageRecord and push it to the
-    /// shared ring buffer. Splits the buffer out of `self` first so
-    /// the write path can't re-borrow the stream.
-    fn finalize_and_record(&mut self) {
-        let Some(scanner) = self.usage_scanner.take() else {
-            return;
-        };
-        let ended_at = Timestamp::now();
-        let saw_error = scanner.saw_error();
-        let usage = scanner.finalize();
-        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-        let stats = self.stats.clone();
-        // Capture terminal-state bookkeeping BEFORE moving it into the
-        // record so the streaming log helpers below can use it. Code
-        // review finding #8: `mem::take` the strings instead of cloning
-        // — `finalize_and_record` is terminal (we return right after),
-        // so the originals are dead and `take` is cheaper than
-        // allocating two fresh `String`s per stream completion.
-        let elapsed_ms = self.start.elapsed_ms();
-        let provider = std::mem::take(&mut self.provider);
-        let model = std::mem::take(&mut self.model);
-        let was_errored = self.errored || saw_error;
-        // Settle the rate-limit ticket with the same total the usage row
-        // carries: the pre-charged window estimate is replaced by the
-        // stream-reported input+output+cache_creation. A silent stream
-        // reports 0 — `settle` then keeps the estimate charged (the
-        // conservative direction) rather than refunding it.
-        if let Some(t) = self.ticket.take() {
-            t.settle(total_tokens);
-        }
-        let record = UsageRecord {
-            started_at: self.start.started_at(),
-            ended_at,
-            elapsed_ms,
-            provider: provider.clone(),
-            model: model.clone(),
-            stream: true,
-            outcome: if was_errored {
-                Outcome::Errored
-            } else {
-                Outcome::Success
-            },
-            usage: if usage == StreamUsage::default() {
-                None
-            } else {
-                Some(usage)
-            },
-            failed_providers: std::mem::take(&mut self.failed_providers),
-            total_tokens,
-        };
-        // Synchronous write. `UsageStats::record` is sync per plan
-        // L431/511-519 (std::sync::RwLock), so this is just a brief
-        // lock acquire — no scheduler trip, no spawn, no risk of
-        // the record landing after the request was already
-        // acknowledged to the client.
-        stats.record(record);
-        // Commit 5: streaming terminal log. `errored` reflects a
-        // mid-stream upstream `Ready(Some(Err))`; `saw_error` reflects
-        // an upstream-emitted `event: error` chunk the scanner caught.
-        // Either one routes to `streaming aborted (upstream error)` —
-        // both are "stream ended not because the client received
-        // message_stop, but because something upstream failed".
-        if was_errored {
-            log_streaming_aborted(
-                &model,
-                &provider,
-                elapsed_ms,
-                crate::router::AbortReason::UpstreamError,
-            );
-        } else {
-            log_streaming_completed(&model, &provider, elapsed_ms);
-        }
-    }
-}
-
-impl Drop for MappedStream {
-    /// Streams dropped before reaching `Poll::Ready(None)` — true
-    /// client disconnect mid-stream OR premature wrapper teardown
-    /// by axum's `Body::from_stream` — are NOT recorded AND NOT
-    /// LOGGED. We have no way to tell whether upstream tokens were
-    /// billed for bytes the client never saw, so writing a row would
-    /// either be (a) a phantom Success for work the client never
-    /// received, or (b) mislabel a disconnect as a normal completion;
-    /// emitting a `streaming aborted (client disconnect)` line would
-    /// be equally misleading (operators can't act on a disconnect —
-    /// it's the client's choice, not an upstream fault). Per plan
-    /// §Phase 1 §client disconnect we accept the undercount rather
-    /// than mislabel. The `Ready(None)` arm of `poll_next` is the
-    /// only path that calls `finalize_and_record` (and therefore the
-    /// only path that emits a streaming terminal log) now.
-    fn drop(&mut self) {
-        // Drop the scanner without recording. The previous
-        // behaviour called `finalize_and_record` from Drop as a
-        // fallback for streams that reached `Ready(None)` in
-        // `poll_next`, but that path already records via the
-        // `poll_next` arm — this Drop is now strictly a
-        // cleanup path.
-        let _ = self.usage_scanner.take();
     }
 }
 
@@ -1801,46 +1844,21 @@ impl Stream for MappedStream {
         }
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(b))) => {
-                if let Some(s) = self.usage_scanner.as_mut() {
-                    s.observe(&b);
-                }
+                self.recorder.observe(&b);
                 Poll::Ready(Some(Ok(b)))
             }
             Poll::Ready(Some(Err(e))) => {
-                // Sanitize the upstream body before logging it — the
-                // `%e` Display for `ProxyError::Upstream` embeds the
-                // full body verbatim, so a 100 KiB Cloudflare error
-                // page would land in the log line on every abort.
-                // `summarize_for_log` strips HTML/URLs and caps at
-                // ~200 chars (plan §Phase 1 §4: unstripped multi-KB
-                // bodies must never reach the log).
                 let status = e.status_code().as_u16();
                 let detail =
                     crate::util::summarize_for_log(&e.to_string(), "<empty error message>");
                 tracing::error!(
-                    provider = %self.provider,
-                    model = %self.model,
+                    provider = %self.recorder.provider(),
+                    model = %self.recorder.model(),
                     status = %status,
                     error = %detail,
                     "upstream stream error"
                 );
-                // Emit a synthetic Anthropic `event: error` SSE chunk so
-                // the client can distinguish "stream ended normally"
-                // from "stream aborted by upstream failure" — without
-                // this, the body just truncates with 200 OK and no
-                // message_stop, which Anthropic SDKs report as a
-                // confusing parse error. Mark `done` so the next poll
-                // terminates the stream instead of emitting the chunk
-                // again. Flip errored so the UsageRecord reflects this.
-                //
-                // Finalize the usage record BEFORE flipping `done`,
-                // because once `done` is true the next poll returns
-                // `Ready(None)` immediately via the early-return at
-                // the top of `poll_next` and skips the finalize path
-                // (opus review #1: mid-stream upstream errors must
-                // produce a UsageRecord with `outcome: errored`).
-                self.errored = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::UpstreamError);
                 self.done = true;
                 Poll::Ready(Some(Ok(format_stream_error(
                     &e,
@@ -1849,7 +1867,7 @@ impl Stream for MappedStream {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::Completed);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -1859,13 +1877,10 @@ impl Stream for MappedStream {
 
 /// Encode a [`ProxyError`] as an Anthropic SSE `event: error` chunk.
 fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes {
-    // Code review finding #4: build the SSE error chunk in ONE pass.
-    // The previous shape paid for `serde_json::json!` (Value Map +
-    // nested Values) + `format!("data: {payload}")` (which calls
-    // Display on the Value, serializing it via `to_string()`) +
-    // `Bytes::from` (clones the resulting String). Now we write the
-    // JSON-shaped bytes via a single `write!` into a `BytesMut`, then
-    // freeze it once. One allocation, one walk, one conversion.
+    // Build the SSE error chunk in ONE pass: a single `write!` into a
+    // `BytesMut`, then freeze it once. Building a `serde_json::json!`
+    // value, formatting it into a String and converting to `Bytes`
+    // would allocate and walk the payload several times.
     use std::fmt::Write;
     let mut buf = bytes::BytesMut::with_capacity(96 + err.to_string().len());
     buf.extend_from_slice(b"event: error\ndata: ");
@@ -1896,7 +1911,7 @@ fn format_stream_error(err: &ProxyError, expose_upstream_details: bool) -> Bytes
 /// no tool calls still receives the well-formed entry with an empty
 /// verdict map — the client only ever adds entries to it, and an
 /// absent field is what its session-pin logic treats as "the platform
-/// gave no classification" (probe F0).
+/// gave no classification".
 async fn inject_nonstreaming_verdicts(
     plan: &crate::auto_mode::ReviewPlan,
     resp: &mut MessagesResponse,
@@ -1912,6 +1927,11 @@ async fn inject_nonstreaming_verdicts(
         .and_then(serde_json::Value::as_array)
         .is_some_and(|a| !a.is_empty());
     if upstream_verdicts {
+        tracing::debug!(
+            model = %plan.model_cfg.name,
+            mode = %plan.mode.as_str(),
+            "auto mode review: upstream safeguard_results present; skipping local review"
+        );
         return;
     }
     let actions: Vec<PendingAction> = resp
@@ -2096,6 +2116,25 @@ impl AutoModeReviewStream {
         }
     }
 
+    /// Flush a `tool_use` block that never saw its `content_block_stop`
+    /// as an unavailable action. Without an explicit entry its id would
+    /// be missing from the verdict map, which is the client's session-pin
+    /// trigger.
+    fn flush_open_action(&mut self) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        tracing::warn!(
+            model = %self.plan.model_cfg.name,
+            tool_id = %open.id,
+            tool_name = %open.name,
+            args_bytes = open.partial_json.len(),
+            "auto mode review: tool_use block never received content_block_stop; action will be unavailable"
+        );
+        self.actions
+            .push(crate::auto_mode::PendingAction::unavailable(open.id));
+    }
+
     /// Handle one complete SSE event. Pass-through events are appended
     /// verbatim to `out`; the intercepted delta is not appended at all
     /// (it is released later, patched); events behind a held delta go
@@ -2212,7 +2251,17 @@ impl AutoModeReviewStream {
                                 // argument list could over- and
                                 // under-block; the review answers
                                 // `unavailable` for it.
-                                Err(_) => (serde_json::Value::Null, true),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        model = %self.plan.model_cfg.name,
+                                        tool_id = %open.id,
+                                        tool_name = %open.name,
+                                        args_bytes = open.partial_json.len(),
+                                        error = %error,
+                                        "auto mode review: tool_use arguments did not parse; action will be unavailable"
+                                    );
+                                    (serde_json::Value::Null, true)
+                                }
                             }
                         };
                         self.actions.push(crate::auto_mode::PendingAction {
@@ -2254,19 +2303,18 @@ impl AutoModeReviewStream {
                     // is the stream's terminal figure, and the wrapper
                     // is the ticket's owner now.
                     self.settle_ticket();
-                    tracing::info!(
+                    self.flush_open_action();
+                    tracing::debug!(
+                        model = %self.plan.model_cfg.name,
+                        mode = %self.plan.mode.as_str(),
                         actions = self.actions.len(),
+                        incomplete_actions = self
+                            .actions
+                            .iter()
+                            .filter(|action| action.input_incomplete)
+                            .count(),
                         "auto mode review: stream parked on message_delta; classifying"
                     );
-                    // A tool_use block that never saw its content_block_stop
-                    // has no entry in `actions`; without an explicit entry
-                    // its id would be missing from the verdict map, which is
-                    // exactly the client's session-pin trigger. Flush it as
-                    // an unavailable action (fail-closed).
-                    if let Some(open) = self.open.take() {
-                        self.actions
-                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
-                    }
                     let actions = std::mem::take(&mut self.actions);
                     let review = self.plan.start(actions).into_future();
                     self.review = Some(review);
@@ -2274,11 +2322,28 @@ impl AutoModeReviewStream {
                     self.held = Some((text.into_owned(), v));
                     return;
                 }
-                // Upstream provided its own verdicts, or the frame is
-                // not an object delta: settle the ticket from the
-                // scanner and pass the frame through verbatim, no review.
+                // Upstream provided its own verdicts, the frame is not
+                // an object delta, or an earlier delta was already
+                // intercepted: settle the ticket from the scanner and
+                // pass the frame through verbatim, no review.
                 self.settle_ticket();
+                let pass_reason = if self.delta_intercepted {
+                    "second_delta"
+                } else if parsed
+                    .as_ref()
+                    .and_then(|v| v.get("delta"))
+                    .and_then(serde_json::Value::as_object)
+                    .is_none()
+                {
+                    "non_object_delta"
+                } else {
+                    "upstream_verdicts"
+                };
                 tracing::debug!(
+                    model = %self.plan.model_cfg.name,
+                    mode = %self.plan.mode.as_str(),
+                    actions = self.actions.len(),
+                    reason = %pass_reason,
                     "auto mode review: message_delta passed through unpatched"
                 );
             }
@@ -2427,10 +2492,7 @@ impl Stream for AutoModeReviewStream {
                     // The upstream ended right after the delta without a
                     // `message_stop` (a truncated-but-usable stream): the
                     // actions are complete, run the review now.
-                    if let Some(open) = self.open.take() {
-                        self.actions
-                            .push(crate::auto_mode::PendingAction::unavailable(open.id));
-                    }
+                    self.flush_open_action();
                     let actions = std::mem::take(&mut self.actions);
                     let review = self.plan.start(actions).into_future();
                     self.review = Some(review);
@@ -2496,15 +2558,18 @@ impl Stream for AutoModeReviewStream {
 /// serving provider), same contract-violation guard when a provider
 /// returns JSON for a `stream: true` request.
 fn responses_stream_response(
-    provider_name: &str,
-    model: &str,
+    context: StreamResponseContext<'_>,
     output: ResponsesOutput,
-    attempts: Vec<crate::router::RouteStep>,
-    start: StartedAt,
-    stats: UsageStats,
-    expose_upstream_details: bool,
-    ticket: Option<RateTicket>,
 ) -> Result<Response> {
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
     let failed_providers = filter_failed_providers_for(&attempts, provider_name);
     let ResponsesOutput::Stream(stream) = output else {
         if let Some(t) = ticket {
@@ -2525,11 +2590,13 @@ fn responses_stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "responses_stream_response: provider returned non-Stream output".to_string(),
         );
         return Err(ProxyError::Internal("expected stream output".into()));
@@ -2541,13 +2608,13 @@ fn responses_stream_response(
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    if expose_upstream_details && !failed_providers.is_empty() {
-        if let Ok(v) = failed_providers.join(",").parse() {
-            resp_headers.insert("x-llmproxy-failed-providers", v);
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::HistoryExcludingServing(&failed_providers),
+    );
 
-    let body = Body::from_stream(ResponsesMappedStream::new(
+    let body = Body::from_stream(ResponsesMappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -2556,7 +2623,7 @@ fn responses_stream_response(
         failed_providers,
         expose_upstream_details,
         ticket,
-    ));
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -2576,111 +2643,38 @@ fn responses_stream_response(
 /// [`ResponsesUsageScanner`] instead of the Anthropic one, and a
 /// Responses-shaped synthetic error frame.
 struct ResponsesMappedStream {
-    provider: String,
-    model: String,
     inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
     done: bool,
-    start: StartedAt,
-    stats: UsageStats,
-    failed_providers: Vec<String>,
-    /// `Some` while the stream is being driven; taken by
-    /// `finalize_and_record`.
-    scanner: Option<ResponsesUsageScanner>,
-    errored: bool,
     expose_upstream_details: bool,
-    /// Rate-limit ticket from the router's pacing gate. Settled with the
-    /// terminal event's usage; the concurrency permit returns when this
-    /// struct drops (including a client disconnect).
-    ticket: Option<RateTicket>,
+    recorder: StreamRecorder<ResponsesUsageScanner>,
 }
 
 impl ResponsesMappedStream {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
-        Self {
-            provider: provider.to_string(),
-            model: model.to_string(),
+    fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
             inner,
-            done: false,
             start,
             stats,
             failed_providers,
-            scanner: Some(ResponsesUsageScanner::new()),
-            errored: false,
             expose_upstream_details,
             ticket,
+        } = init;
+        Self {
+            inner,
+            done: false,
+            expose_upstream_details,
+            recorder: StreamRecorder::new(
+                provider_name,
+                model,
+                start,
+                stats,
+                failed_providers,
+                ResponsesUsageScanner::new(),
+                ticket,
+            ),
         }
-    }
-
-    fn finalize_and_record(&mut self) {
-        let Some(scanner) = self.scanner.take() else {
-            return;
-        };
-        let ended_at = Timestamp::now();
-        let saw_error = scanner.saw_error();
-        let usage = scanner.finalize();
-        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-        let stats = self.stats.clone();
-        let elapsed_ms = self.start.elapsed_ms();
-        let provider = std::mem::take(&mut self.provider);
-        let model = std::mem::take(&mut self.model);
-        let was_errored = self.errored || saw_error;
-        // Replace the pre-charged window estimate with the terminal
-        // event's usage. A silent stream reports 0, which keeps the
-        // estimate charged (the conservative direction).
-        if let Some(t) = self.ticket.take() {
-            t.settle(total_tokens);
-        }
-        let record = UsageRecord {
-            started_at: self.start.started_at(),
-            ended_at,
-            elapsed_ms,
-            provider: provider.clone(),
-            model: model.clone(),
-            stream: true,
-            outcome: if was_errored {
-                Outcome::Errored
-            } else {
-                Outcome::Success
-            },
-            usage: if usage == StreamUsage::default() {
-                None
-            } else {
-                Some(usage)
-            },
-            failed_providers: std::mem::take(&mut self.failed_providers),
-            total_tokens,
-        };
-        stats.record(record);
-        if was_errored {
-            log_streaming_aborted(
-                &model,
-                &provider,
-                elapsed_ms,
-                crate::router::AbortReason::UpstreamError,
-            );
-        } else {
-            log_streaming_completed(&model, &provider, elapsed_ms);
-        }
-    }
-}
-
-impl Drop for ResponsesMappedStream {
-    /// A stream dropped before `Ready(None)` is a client disconnect (or
-    /// axum tearing the body down). Same policy as [`MappedStream`]:
-    /// record nothing, log nothing — we cannot tell whether upstream
-    /// tokens were billed for bytes the client never saw.
-    fn drop(&mut self) {
-        let _ = self.scanner.take();
     }
 }
 
@@ -2693,54 +2687,42 @@ impl Stream for ResponsesMappedStream {
         }
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(b))) => {
-                if let Some(s) = self.scanner.as_mut() {
-                    s.observe(&b);
-                }
+                self.recorder.observe(&b);
                 Poll::Ready(Some(Ok(b)))
             }
             Poll::Ready(Some(Err(e))) => {
-                // The upstream already delivered a terminal event to the
-                // client. A transport error after it (reset, timeout) is
-                // not a new failure: synthesizing an `event: error` here
-                // would give the client two terminal frames and record
-                // an otherwise successful response as errored. End
-                // cleanly instead.
                 if self
-                    .scanner
-                    .as_ref()
+                    .recorder
+                    .scanner()
                     .is_some_and(ResponsesUsageScanner::saw_terminal)
                 {
                     tracing::debug!(
-                        provider = %self.provider,
-                        model = %self.model,
+                        provider = %self.recorder.provider(),
+                        model = %self.recorder.model(),
                         error = %crate::util::summarize_for_log(&e.to_string(), "<empty error message>"),
                         "transport error after the terminal event; ending the stream"
                     );
                     self.done = true;
-                    self.finalize_and_record();
+                    self.recorder.finalize(StreamEnd::Completed);
                     return Poll::Ready(None);
                 }
                 let status = e.status_code().as_u16();
                 let detail =
                     crate::util::summarize_for_log(&e.to_string(), "<empty error message>");
                 tracing::error!(
-                    provider = %self.provider,
-                    model = %self.model,
+                    provider = %self.recorder.provider(),
+                    model = %self.recorder.model(),
                     status = %status,
                     error = %detail,
                     "upstream stream error"
                 );
-                // Continue the upstream's own event numbering so a spec
-                // client sees a monotonic `sequence_number` across the
-                // synthesized frame. Read before `finalize_and_record`
-                // takes the scanner.
+                // Read before finalizing takes the scanner.
                 let sequence_number = self
-                    .scanner
-                    .as_ref()
+                    .recorder
+                    .scanner()
                     .map(ResponsesUsageScanner::next_sequence_number)
                     .unwrap_or(0);
-                self.errored = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::UpstreamError);
                 self.done = true;
                 Poll::Ready(Some(Ok(format_responses_stream_error(
                     &e,
@@ -2750,7 +2732,7 @@ impl Stream for ResponsesMappedStream {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::Completed);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -2787,19 +2769,22 @@ fn format_responses_stream_error(
 /// Build the SSE response for a `/v1/chat/completions` stream.
 ///
 /// The Chat twin of [`responses_stream_response`]: same header
-/// construction, same `x-llmproxy-failed-providers` view (full history
-/// minus the serving provider), same contract-violation guard when a
-/// provider returns JSON for a `stream: true` request.
+/// construction, same contract-violation guard when a provider returns
+/// JSON for a `stream: true` request. Its `x-llmproxy-failed-providers`
+/// header lists upstream failures only, minus the serving provider.
 fn chat_stream_response(
-    provider_name: &str,
-    model: &str,
+    context: StreamResponseContext<'_>,
     output: ChatOutput,
-    attempts: Vec<crate::router::RouteStep>,
-    start: StartedAt,
-    stats: UsageStats,
-    expose_upstream_details: bool,
-    ticket: Option<RateTicket>,
 ) -> Result<Response> {
+    let StreamResponseContext {
+        provider_name,
+        model,
+        attempts,
+        start,
+        stats,
+        expose_upstream_details,
+        ticket,
+    } = context;
     let failed_providers = filter_failed_providers_for(&attempts, provider_name);
     let ChatOutput::Stream(stream) = output else {
         if let Some(t) = ticket {
@@ -2820,11 +2805,13 @@ fn chat_stream_response(
         record_errored(
             &stats,
             &start,
-            provider_name,
-            model,
-            &failed_providers,
-            true,
-            false,
+            ErroredRequest {
+                provider: provider_name,
+                model,
+                failed_providers: &failed_providers,
+                is_stream: true,
+                is_all_providers_failed: false,
+            },
             "chat_stream_response: provider returned non-Stream output".to_string(),
         );
         return Err(ProxyError::Internal("expected stream output".into()));
@@ -2836,19 +2823,16 @@ fn chat_stream_response(
     log_streaming_fallback(model, provider_name, start.elapsed_ms(), &attempts);
 
     let mut resp_headers = HeaderMap::new();
-    // Header policy: real upstream failures only. `failed_providers` above
-    // feeds the UsageRecord and keeps local skips; the client-facing header
-    // must not name a provider that never received the request (same rule
-    // as the non-streaming path).
-    if expose_upstream_details && !attempts.is_empty() {
-        if let Some(s) = crate::router::format_attempts_header(&attempts, Some(provider_name)) {
-            if let Ok(v) = s.parse() {
-                resp_headers.insert("x-llmproxy-failed-providers", v);
-            }
-        }
-    }
+    insert_failed_providers_header(
+        &mut resp_headers,
+        expose_upstream_details,
+        FailedProvidersView::UpstreamOnly {
+            attempts: &attempts,
+            served_by: provider_name,
+        },
+    );
 
-    let body = Body::from_stream(ChatMappedStream::new(
+    let body = Body::from_stream(ChatMappedStream::new(MappedStreamInit {
         provider_name,
         model,
         inner,
@@ -2857,7 +2841,7 @@ fn chat_stream_response(
         failed_providers,
         expose_upstream_details,
         ticket,
-    ));
+    }));
 
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -2880,117 +2864,44 @@ fn chat_stream_response(
 /// before it is surfaced as one `data: {"error":{…}}` chunk (the shape the
 /// OpenAI SDKs raise on) and no `[DONE]` follows.
 struct ChatMappedStream {
-    provider: String,
-    model: String,
     inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
     done: bool,
-    start: StartedAt,
-    stats: UsageStats,
-    failed_providers: Vec<String>,
-    /// `Some` while the stream is being driven; taken by
-    /// `finalize_and_record` (which also runs as soon as `[DONE]` is
-    /// forwarded, so an upstream that keeps the socket open cannot cost the
-    /// row).
-    scanner: Option<ChatUsageScanner>,
     /// A terminal signal (`[DONE]` or an in-band error payload) has been
-    /// forwarded.
+    /// forwarded. Kept on the wrapper because the scanner may already
+    /// have been taken by the early finalize when a later transport
+    /// error arrives.
     terminal: bool,
-    errored: bool,
     expose_upstream_details: bool,
-    /// Rate-limit ticket from the router's pacing gate. Settled with the
-    /// final `include_usage` chunk; the concurrency permit returns when
-    /// this struct drops (including a client disconnect).
-    ticket: Option<RateTicket>,
+    recorder: StreamRecorder<ChatUsageScanner>,
 }
 
 impl ChatMappedStream {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        provider: &str,
-        model: &str,
-        inner: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, ProxyError>> + Send>>,
-        start: StartedAt,
-        stats: UsageStats,
-        failed_providers: Vec<String>,
-        expose_upstream_details: bool,
-        ticket: Option<RateTicket>,
-    ) -> Self {
-        Self {
-            provider: provider.to_string(),
-            model: model.to_string(),
+    fn new(init: MappedStreamInit<'_>) -> Self {
+        let MappedStreamInit {
+            provider_name,
+            model,
             inner,
-            done: false,
             start,
             stats,
             failed_providers,
-            scanner: Some(ChatUsageScanner::new()),
-            terminal: false,
-            errored: false,
             expose_upstream_details,
             ticket,
+        } = init;
+        Self {
+            inner,
+            done: false,
+            terminal: false,
+            expose_upstream_details,
+            recorder: StreamRecorder::new(
+                provider_name,
+                model,
+                start,
+                stats,
+                failed_providers,
+                ChatUsageScanner::new(),
+                ticket,
+            ),
         }
-    }
-
-    fn finalize_and_record(&mut self) {
-        let Some(scanner) = self.scanner.take() else {
-            return;
-        };
-        let ended_at = Timestamp::now();
-        let saw_error = scanner.saw_error();
-        let usage = scanner.finalize();
-        let total_tokens = UsageRecord::compute_total_tokens(Some(&usage));
-        let stats = self.stats.clone();
-        let elapsed_ms = self.start.elapsed_ms();
-        let provider = std::mem::take(&mut self.provider);
-        let model = std::mem::take(&mut self.model);
-        let was_errored = self.errored || saw_error;
-        // Replace the pre-charged window estimate with the final usage
-        // chunk's figure. A stream that never delivered one reports 0,
-        // which keeps the estimate charged (the conservative direction).
-        if let Some(t) = self.ticket.take() {
-            t.settle(total_tokens);
-        }
-        let record = UsageRecord {
-            started_at: self.start.started_at(),
-            ended_at,
-            elapsed_ms,
-            provider: provider.clone(),
-            model: model.clone(),
-            stream: true,
-            outcome: if was_errored {
-                Outcome::Errored
-            } else {
-                Outcome::Success
-            },
-            usage: if usage == StreamUsage::default() {
-                None
-            } else {
-                Some(usage)
-            },
-            failed_providers: std::mem::take(&mut self.failed_providers),
-            total_tokens,
-        };
-        stats.record(record);
-        if was_errored {
-            log_streaming_aborted(
-                &model,
-                &provider,
-                elapsed_ms,
-                crate::router::AbortReason::UpstreamError,
-            );
-        } else {
-            log_streaming_completed(&model, &provider, elapsed_ms);
-        }
-    }
-}
-
-impl Drop for ChatMappedStream {
-    /// A stream dropped before `Ready(None)` is a client disconnect (or
-    /// axum tearing the body down). Same policy as [`MappedStream`]:
-    /// record nothing, log nothing — we cannot tell whether upstream
-    /// tokens were billed for bytes the client never saw.
-    fn drop(&mut self) {
-        let _ = self.scanner.take();
     }
 }
 
@@ -3003,60 +2914,48 @@ impl Stream for ChatMappedStream {
         }
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(b))) => {
-                if let Some(s) = self.scanner.as_mut() {
-                    s.observe(&b);
-                }
-                // Chat's terminal marker is `[DONE]` (or an in-band error
-                // payload). Record and settle as soon as it is forwarded:
-                // an upstream — or a keep-alive proxy in front of it —
-                // that leaves the body open after `[DONE]` must not cost
-                // the request its usage row when the client disconnects.
-                // `finalize_and_record` takes the scanner, so a later EOF
-                // or error cannot record twice.
+                self.recorder.observe(&b);
+                // Record as soon as the terminal marker is forwarded so
+                // an upstream that leaves the body open cannot cost the
+                // request its row when the client disconnects.
                 if self
-                    .scanner
-                    .as_ref()
+                    .recorder
+                    .scanner()
                     .is_some_and(ChatUsageScanner::saw_terminal)
                 {
                     self.terminal = true;
-                    self.finalize_and_record();
+                    self.recorder.finalize(StreamEnd::Completed);
                 }
                 Poll::Ready(Some(Ok(b)))
             }
             Poll::Ready(Some(Err(e))) => {
-                // A terminal signal was already delivered (`[DONE]` or an
-                // in-band error payload). A transport error after it is not
-                // a new failure: synthesizing an error chunk would hand the
-                // client two terminal signals and record an otherwise
-                // successful response as errored.
                 if self.terminal
                     || self
-                        .scanner
-                        .as_ref()
+                        .recorder
+                        .scanner()
                         .is_some_and(ChatUsageScanner::saw_terminal)
                 {
                     tracing::debug!(
-                        provider = %self.provider,
-                        model = %self.model,
+                        provider = %self.recorder.provider(),
+                        model = %self.recorder.model(),
                         error = %crate::util::summarize_for_log(&e.to_string(), "<empty error message>"),
                         "transport error after the terminal signal; ending the stream"
                     );
                     self.done = true;
-                    self.finalize_and_record();
+                    self.recorder.finalize(StreamEnd::Completed);
                     return Poll::Ready(None);
                 }
                 let status = e.status_code().as_u16();
                 let detail =
                     crate::util::summarize_for_log(&e.to_string(), "<empty error message>");
                 tracing::error!(
-                    provider = %self.provider,
-                    model = %self.model,
+                    provider = %self.recorder.provider(),
+                    model = %self.recorder.model(),
                     status = %status,
                     error = %detail,
                     "upstream stream error"
                 );
-                self.errored = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::UpstreamError);
                 self.done = true;
                 Poll::Ready(Some(Ok(format_chat_stream_error(
                     &e,
@@ -3065,7 +2964,7 @@ impl Stream for ChatMappedStream {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                self.finalize_and_record();
+                self.recorder.finalize(StreamEnd::Completed);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -3306,7 +3205,7 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
             let Some(obj) = entry.as_object_mut() else {
                 continue;
             };
-            // Invariant (plan §1.1): every aggregated entry carries the
+            // Invariant: every aggregated entry carries the
             // configured provider name in `owned_by`. Anything a provider
             // put in `owned_by` is upstream ownership — relocate it.
             if let Some(upstream) = obj.remove("owned_by") {
@@ -3434,7 +3333,7 @@ async fn all_models_handler(State(state): State<AppState>) -> impl IntoResponse 
 /// Report current health of every configured provider.
 ///
 /// The response shape is the contract for the Claude Code statusline
-/// hook — see `docs/PLANS/provider-status-endpoint.md`. Each row carries
+/// hook — see `docs/architecture/08-config-semantics.md`. Each row carries
 /// a stable machine-readable `status` keyword (`available`/`cooling_down`)
 /// that mirrors the router's own cooldown state, the provider kind label,
 /// served models, and — when cooling — the triggering upstream status and
@@ -3500,11 +3399,10 @@ async fn admin_usage_handler(
     };
 
     // 1. Single-pass query: builds both the records page AND the
-    //    rollup under one read lock with bounded allocation
-    //    (opus review #6 — the previous two-step flow cloned ALL
-    //    matching records just to keep `limit` of them). The
-    //    rollup aggregates over the FULL filtered set so `limit`
-    //    never skews totals (plan §Endpoint L591, L601).
+    //    rollup under one read lock with bounded allocation (a
+    //    single pass avoids cloning all matching records just to
+    //    keep `limit` of them). The rollup aggregates over the FULL
+    //    filtered set so `limit` never skews totals.
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT).max(1);
     let (records, rollup) = state.usage.query(
         since,
@@ -3560,7 +3458,7 @@ fn parse_rfc3339(s: &str) -> crate::error::Result<Timestamp> {
 /// or 409 if a bootstrap is already in progress, or 404 if no Copilot
 /// provider is configured. The actual device flow + token exchange runs
 /// in a spawned task; this handler returns as soon as the device code is
-/// issued so the operator can move on. See fix-R2.
+/// issued so the operator can move on.
 async fn admin_copilot_auth_handler(State(state): State<AppState>) -> Response {
     let Some(provider) = state.copilot.clone() else {
         return (
@@ -3711,20 +3609,231 @@ mod tests {
     const AUTO_MODE_MESSAGE_STOP: &[u8] =
         b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
+    #[test]
+    fn failed_providers_header_value_views_and_gating() {
+        use crate::router::RouteStep;
+        let attempts = vec![
+            RouteStep::Failed {
+                provider: "a".into(),
+                status: 500,
+                body: String::new(),
+            },
+            RouteStep::LocalSkip {
+                provider: "b".into(),
+                reason: crate::router::LocalSkipReason::Cooldown,
+            },
+            RouteStep::Failed {
+                provider: "served".into(),
+                status: 500,
+                body: String::new(),
+            },
+        ];
+        let labels = vec!["a:500".to_string(), "b:cooldown".to_string()];
+        assert!(failed_providers_header_value(
+            false,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            }
+        )
+        .is_none());
+        assert!(failed_providers_header_value(
+            false,
+            FailedProvidersView::HistoryExcludingServing(&labels)
+        )
+        .is_none());
+        let upstream = failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        )
+        .expect("upstream failures produce a header");
+        assert_eq!(upstream.to_str().unwrap(), "a:500");
+        let local_only = vec![RouteStep::LocalSkip {
+            provider: "b".into(),
+            reason: crate::router::LocalSkipReason::Cooldown,
+        }];
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &local_only,
+                served_by: "served",
+            }
+        )
+        .is_none());
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &[],
+                served_by: "served",
+            }
+        )
+        .is_none());
+        let full = failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&labels),
+        )
+        .expect("history labels produce a header");
+        assert_eq!(full.to_str().unwrap(), "a:500,b:cooldown");
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&[])
+        )
+        .is_none());
+        let bad = vec!["bad\nvalue".to_string()];
+        assert!(failed_providers_header_value(
+            true,
+            FailedProvidersView::HistoryExcludingServing(&bad)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn insert_failed_providers_header_controls_map() {
+        use crate::router::RouteStep;
+        let attempts = vec![RouteStep::Failed {
+            provider: "a".into(),
+            status: 500,
+            body: String::new(),
+        }];
+        let mut headers = HeaderMap::new();
+        insert_failed_providers_header(
+            &mut headers,
+            true,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        );
+        assert_eq!(
+            headers.get(FAILED_PROVIDERS_HEADER).unwrap().to_str().unwrap(),
+            "a:500"
+        );
+        let mut empty = HeaderMap::new();
+        insert_failed_providers_header(
+            &mut empty,
+            false,
+            FailedProvidersView::UpstreamOnly {
+                attempts: &attempts,
+                served_by: "served",
+            },
+        );
+        assert!(empty.is_empty());
+    }
+
     fn fresh_mapped() -> MappedStream {
-        MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
+        MappedStream::new(MappedStreamInit {
+            provider_name: "test",
+            model: "test",
             inner: make_stream(vec![]),
-            done: false,
             start: StartedAt::now(),
             stats: UsageStats::new(8),
             failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
             expose_upstream_details: true,
             ticket: None,
-        }
+        })
+    }
+
+    #[test]
+    fn stream_recorder_finalize_is_idempotent() {
+        let stats = UsageStats::new(8);
+        let mut rec = StreamRecorder::new(
+            "p",
+            "m",
+            StartedAt::now(),
+            stats.clone(),
+            Vec::new(),
+            UsageScanner::new(),
+            None,
+        );
+        rec.observe(&Bytes::from_static(
+            b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
+        ));
+        rec.finalize(StreamEnd::Completed);
+        rec.finalize(StreamEnd::Completed);
+        assert_eq!(stats.snapshot(None, None, None).len(), 1);
+    }
+
+    #[test]
+    fn stream_recorder_drop_without_finalize_records_nothing() {
+        let stats = UsageStats::new(8);
+        let rec = StreamRecorder::new(
+            "p",
+            "m",
+            StartedAt::now(),
+            stats.clone(),
+            Vec::new(),
+            UsageScanner::new(),
+            None,
+        );
+        drop(rec);
+        assert!(stats.snapshot(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn stream_recorder_records_error_outcome_from_scanner() {
+        let stats = UsageStats::new(8);
+        let mut rec = StreamRecorder::new(
+            "p",
+            "m",
+            StartedAt::now(),
+            stats.clone(),
+            Vec::new(),
+            UsageScanner::new(),
+            None,
+        );
+        rec.observe(&Bytes::from_static(
+            b"event: error\ndata: {\"type\":\"error\"}\n\n",
+        ));
+        rec.finalize(StreamEnd::Completed);
+        let recs = stats.snapshot(None, None, None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].outcome, Outcome::Errored);
+    }
+
+    #[test]
+    fn stream_recorder_validates_stream_end_transport_error() {
+        let stats = UsageStats::new(8);
+        let mut rec = StreamRecorder::new(
+            "p",
+            "m",
+            StartedAt::now(),
+            stats.clone(),
+            Vec::new(),
+            UsageScanner::new(),
+            None,
+        );
+        rec.finalize(StreamEnd::UpstreamError);
+        let recs = stats.snapshot(None, None, None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].outcome, Outcome::Errored);
+        assert!(recs[0].usage.is_none());
+    }
+
+    #[test]
+    fn stream_recorder_records_usage_and_total() {
+        let stats = UsageStats::new(8);
+        let mut rec = StreamRecorder::new(
+            "p",
+            "m",
+            StartedAt::now(),
+            stats.clone(),
+            Vec::new(),
+            UsageScanner::new(),
+            None,
+        );
+        rec.observe(&Bytes::from_static(
+            b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: message_delta\ndata: {\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n",
+        ));
+        rec.finalize(StreamEnd::Completed);
+        let recs = stats.snapshot(None, None, None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].outcome, Outcome::Success);
+        assert_eq!(recs[0].usage.as_ref().and_then(|u| u.input_tokens), Some(3));
+        assert_eq!(recs[0].usage.as_ref().and_then(|u| u.output_tokens), Some(7));
+        assert_eq!(recs[0].total_tokens, 10);
     }
 
     #[tokio::test]
@@ -3793,19 +3902,9 @@ mod tests {
     fn mapped_stream_returns_none_when_already_done() {
         // Once `done` is set, poll_next must short-circuit to Ready(None)
         // without touching the inner stream at all.
-        let mut s = MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
-            inner: make_stream(vec![Err(ProxyError::Internal("unused".into()))]),
-            done: true,
-            start: StartedAt::now(),
-            stats: UsageStats::new(8),
-            failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
-            expose_upstream_details: true,
-            ticket: None,
-        };
+        let mut s = fresh_mapped();
+        s.inner = make_stream(vec![Err(ProxyError::Internal("unused".into()))]);
+        s.done = true;
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
         let poll = Pin::new(&mut s).poll_next(&mut cx);
@@ -3816,19 +3915,8 @@ mod tests {
     fn mapped_stream_propagates_pending_from_inner() {
         // When the inner stream returns Poll::Pending, the wrapper must
         // also return Poll::Pending (and must NOT mark itself done).
-        let mut s = MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
-            inner: Box::pin(stream::pending::<std::result::Result<Bytes, ProxyError>>()),
-            done: false,
-            start: StartedAt::now(),
-            stats: UsageStats::new(8),
-            failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
-            expose_upstream_details: true,
-            ticket: None,
-        };
+        let mut s = fresh_mapped();
+        s.inner = Box::pin(stream::pending::<std::result::Result<Bytes, ProxyError>>());
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
         let poll = Pin::new(&mut s).poll_next(&mut cx);
@@ -3843,19 +3931,8 @@ mod tests {
         // anything went wrong. We inject an Anthropic `event: error`
         // chunk so the SDK can distinguish aborted streams from normal
         // end-of-stream.
-        let mut s = MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
-            inner: make_stream(vec![Err(ProxyError::Internal("boom".into()))]),
-            done: false,
-            start: StartedAt::now(),
-            stats: UsageStats::new(8),
-            failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
-            expose_upstream_details: true,
-            ticket: None,
-        };
+        let mut s = fresh_mapped();
+        s.inner = make_stream(vec![Err(ProxyError::Internal("boom".into()))]);
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
 
@@ -3880,27 +3957,16 @@ mod tests {
 
     #[tokio::test]
     async fn mapped_stream_records_errored_when_stream_ends_cleanly_after_inband_error() {
-        // C2 regression: a mid-stream failure arriving as an in-band
+        // A mid-stream failure arriving as an in-band
         // Anthropic `event: error` frame (responses/OAI adapters emit
         // these; see format_stream_error) terminates the byte stream
         // HEALTHILY — no transport Err, body closes normally, HTTP 200.
         // The UsageRecord must still be Errored so the operator doesn't
         // see a "success" row for a failed generation.
-        let mut s = MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
-            inner: make_stream(vec![Ok(Bytes::from_static(
-                b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"boom\"}}\n\n",
-            ))]),
-            done: false,
-            start: StartedAt::now(),
-            stats: UsageStats::new(8),
-            failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
-            expose_upstream_details: true,
-            ticket: None,
-        };
+        let mut s = fresh_mapped();
+        s.inner = make_stream(vec![Ok(Bytes::from_static(
+            b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"message\":\"boom\"}}\n\n",
+        ))]);
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
 
@@ -3914,7 +3980,7 @@ mod tests {
         assert!(matches!(p2, Poll::Ready(None)));
         assert!(s.done);
 
-        let recs = s.stats.snapshot(None, None, None);
+        let recs = s.recorder.stats.snapshot(None, None, None);
         assert_eq!(recs.len(), 1, "healthy end must still record one usage row");
         assert_eq!(
             recs[0].outcome,
@@ -3950,7 +4016,7 @@ mod tests {
         s.inner = make_stream(vec![Ok(Bytes::from_static(
             b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":3}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
         ))]);
-        s.ticket = Some(ticket);
+        s.recorder.ticket = Some(ticket);
 
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
@@ -3964,7 +4030,7 @@ mod tests {
             "finalize must settle the estimate down to the stream-reported total"
         );
         // Cross-check: the usage row carries the same figure settle used.
-        let recs = s.stats.snapshot(None, None, None);
+        let recs = s.recorder.stats.snapshot(None, None, None);
         assert_eq!(recs.len(), 1, "one usage row for one stream");
         assert_eq!(recs[0].total_tokens, 10);
     }
@@ -4173,6 +4239,144 @@ mod tests {
         }
     }
 
+    #[test]
+    fn auto_mode_review_stream_warns_on_broken_and_unclosed_tool_use_blocks() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut s = AutoModeReviewStream::new(
+            scripted_inner(vec![]),
+            auto_mode_test_plan(),
+            None,
+        );
+        s.process_event(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{bad\"}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_open\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        );
+        s.process_event(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        );
+        let log = capture.take();
+        assert!(
+            log.contains(
+                "auto mode review: tool_use arguments did not parse; action will be unavailable"
+            ),
+            "expected the argument parse WARN, got:\n{log}"
+        );
+        assert!(log.contains("tool_id=toolu_bad"), "{log}");
+        assert!(log.contains("tool_name=Bash"), "{log}");
+        assert!(log.contains("args_bytes=4"), "{log}");
+        assert!(
+            log.contains(
+                "auto mode review: tool_use block never received content_block_stop; action will be unavailable"
+            ),
+            "expected the unclosed-block WARN, got:\n{log}"
+        );
+        assert!(log.contains("tool_id=toolu_open"), "{log}");
+        assert!(log.contains("args_bytes=2"), "{log}");
+        assert!(
+            log.contains("auto mode review: stream parked on message_delta; classifying"),
+            "{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("actions=2"), "{log}");
+        assert!(log.contains("incomplete_actions=2"), "{log}");
+    }
+
+    #[test]
+    fn auto_mode_review_stream_logs_why_message_delta_passed_through() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut s = AutoModeReviewStream::new(
+            scripted_inner(vec![]),
+            auto_mode_test_plan(),
+            None,
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"safeguard_results\":[{\"type\":\"dangerous_tool_use\",\"tool_use_id\":\"t1\",\"verdict\":\"allowed\"}]}}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":\"oops\"}\n\n",
+        );
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        );
+        s.release_held(None);
+        s.process_event(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        );
+        let log = capture.take();
+        assert!(
+            log.contains("auto mode review: message_delta passed through unpatched"),
+            "{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("reason=upstream_verdicts"), "{log}");
+        assert!(log.contains("reason=non_object_delta"), "{log}");
+        assert!(log.contains("reason=second_delta"), "{log}");
+        assert_eq!(
+            log.matches("auto mode review: message_delta passed through unpatched")
+                .count(),
+            3,
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inject_nonstreaming_verdicts_logs_when_upstream_already_has_verdicts() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let mut resp: MessagesResponse = serde_json::from_value(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": {"command": "ls"}
+            }],
+            "model": "m",
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 2, "output_tokens": 3},
+            "safeguard_results": [{
+                "type": "dangerous_tool_use",
+                "tool_use_id": "toolu_1",
+                "verdict": "allowed"
+            }]
+        }))
+        .expect("response parses");
+        let plan = auto_mode_test_plan();
+        inject_nonstreaming_verdicts(&plan, &mut resp).await;
+        let log = capture.take();
+        assert_eq!(
+            resp.extra.get("safeguard_results"),
+            Some(&json!([{
+                "type": "dangerous_tool_use",
+                "tool_use_id": "toolu_1",
+                "verdict": "allowed"
+            }])),
+            "upstream verdicts stay untouched"
+        );
+        assert!(
+            log.contains(
+                "auto mode review: upstream safeguard_results present; skipping local review"
+            ),
+            "expected the upstream-verdicts debug line, got:\n{log}"
+        );
+        assert!(log.contains("model=m"), "{log}");
+        assert!(log.contains("mode=batched"), "{log}");
+    }
+
     #[tokio::test]
     async fn stream_response_contract_violation_settles_the_ticket() {
         // A provider answering a stream request with Json still reached
@@ -4193,17 +4397,19 @@ mod tests {
         let ticket = lim.acquire(600).await.expect("600 admits under tpm 1000");
 
         let resp = stream_response(
-            "test",
-            "test",
+            StreamResponseContext {
+                provider_name: "test",
+                model: "test",
+                attempts: Vec::new(),
+                start: StartedAt::now(),
+                stats: UsageStats::new(8),
+                expose_upstream_details: true,
+                ticket: Some(ticket),
+            },
             ProviderOutput::Json(json!({
                 "content": [{"type": "text", "text": "x"}],
                 "usage": {"input_tokens": 30, "output_tokens": 40},
             })),
-            Vec::new(),
-            StartedAt::now(),
-            UsageStats::new(8),
-            true,
-            Some(ticket),
             None,
         );
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -4216,22 +4422,11 @@ mod tests {
 
     #[tokio::test]
     async fn mapped_stream_emits_bytes_then_terminates() {
-        let mut s = MappedStream {
-            provider: "test".to_string(),
-            model: "test".to_string(),
-            inner: make_stream(vec![
-                Ok(Bytes::from_static(b"event: foo\n\n")),
-                Ok(Bytes::from_static(b"event: bar\n\n")),
-            ]),
-            done: false,
-            start: StartedAt::now(),
-            stats: UsageStats::new(8),
-            failed_providers: Vec::new(),
-            usage_scanner: Some(UsageScanner::new()),
-            errored: false,
-            expose_upstream_details: true,
-            ticket: None,
-        };
+        let mut s = fresh_mapped();
+        s.inner = make_stream(vec![
+            Ok(Bytes::from_static(b"event: foo\n\n")),
+            Ok(Bytes::from_static(b"event: bar\n\n")),
+        ]);
         let waker = futures_util::task::noop_waker_ref();
         let mut cx = std::task::Context::from_waker(waker);
 

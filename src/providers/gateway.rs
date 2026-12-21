@@ -10,26 +10,17 @@
 //! every dispatch is delegated to the wrapper that already implements that
 //! protocol. The composite exists so that one provider *name* — one
 //! cooldown entry, one client-side rate-limit window, one `model_rewrite`
-//! table — can own both dialects, which is what lets the router and the
-//! server stay protocol-agnostic and untouched. See
-//! plans/feat-dual-protocol-gateway.md.
+//! table — can own both dialects, which lets the router and the server
+//! stay protocol-agnostic and untouched. Routing by inbound route and
+//! protocol-skip rules: `docs/architecture/05-gateway.md`.
 //!
-//! Routing matrix (each cell maps to an existing implementation):
-//!
-//! | inbound | `anthropic:` present | otherwise |
-//! |---|---|---|
-//! | `/v1/messages` | native passthrough to `{base}/messages` | the OpenAI side's converter |
-//! | `/v1/responses` | the OpenAI side (or protocol skip when absent) | same |
-//! | `/v1/chat/completions` | the OpenAI side when `api: chat`, else protocol skip | same |
-//! | `/v1/systemone` | the System One side (or protocol skip when absent) | same |
-//!
-//! `unreachable` states: config validation rejects a gateway with neither an
-//! `anthropic:` nor an `openai:` endpoint, so `build` always produces at
-//! least one LLM side. The `systemone:` side is strictly additive — a
-//! systemone-only gateway would leave `/v1/messages` with no side and no
-//! protocol-skip path, so it is rejected too. The dispatch methods still fail
-//! closed (an `Internal` error) instead of panicking if that invariant is
-//! ever violated programmatically.
+//! Config validation rejects a gateway with neither an `anthropic:` nor
+//! an `openai:` endpoint, so `build` always produces at least one LLM
+//! side. The `systemone:` side is strictly additive — a systemone-only
+//! gateway would leave `/v1/messages` with no side and no protocol-skip
+//! path, so it is rejected too. The dispatch methods still fail closed
+//! (an `Internal` error) instead of panicking if that invariant is ever
+//! violated programmatically.
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,7 +47,7 @@ pub enum OpenAiSide {
 
 pub struct GatewayProvider {
     name: String,
-    /// One table for both endpoints (D1): empty = pass any name through
+    /// One table for both endpoints: empty = pass any name through
     /// verbatim, non-empty = explicit allow-list, exactly as on the
     /// single-protocol provider types.
     model_rewrite: HashMap<String, String>,
@@ -121,21 +112,8 @@ impl Provider for GatewayProvider {
         &self.name
     }
 
-    fn can_serve_model(&self, model: &str) -> bool {
-        // The rule is enforced once, from the gateway's own shared table,
-        // so both endpoints agree by construction. Delegating to a side
-        // would work too, but keeping it here documents that the table is
-        // protocol-agnostic (D1) and avoids picking a side arbitrarily.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
-    }
-
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<Value>> {
@@ -175,7 +153,7 @@ impl Provider for GatewayProvider {
         req: &MessagesRequest,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ProviderOutput> {
-        // Native protocol first (D4): an Anthropic inbound never falls
+        // Native protocol first: an Anthropic inbound never falls
         // over to the OpenAI side within one provider — the routing chain
         // is the failover mechanism.
         if let Some(anthropic) = &self.anthropic {
@@ -414,7 +392,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        // The OpenAI side must not be touched on the native path (D4).
+        // The OpenAI side must not be touched on the native path.
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(500))

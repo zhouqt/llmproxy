@@ -38,8 +38,7 @@ pub const DEFAULT_USAGE_CAPACITY: usize = 100_000;
 /// tens of GB). One million rows ≈ a few hundred MB at the per-record
 /// size we observe and gives the admin endpoint plenty of headroom
 /// for a long-window query. Values above this are silently clamped
-/// with a one-time startup `tracing::warn!` (plan L790-792 surfaces
-/// the cap; opus review #7).
+/// with a one-time startup `tracing::warn!`.
 pub const MAX_USAGE_CAPACITY: usize = 1_000_000;
 
 /// Step size for the process-wide rate-limited
@@ -118,7 +117,7 @@ pub struct UsageRecord {
     /// `output_tokens`, `cache_creation_input_tokens`,
     /// `cache_read_input_tokens`, `thinking_tokens`,
     /// `server_tool_use`) — matches the documented `/admin/usage`
-    /// record shape (plan §"Endpoint", "Top-level fields"). When
+    /// record shape. When
     /// `usage` is `None`, the fields are simply absent from the
     /// JSON; the alternative (a nested `usage` object) was
     /// rejected to keep the wire additive and avoid an
@@ -134,7 +133,7 @@ pub struct UsageRecord {
     /// Computed at construction time:
     /// `input_tokens + output_tokens + cache_creation_input_tokens`.
     /// Surfaced on the wire so dashboards don't have to sum the
-    /// per-bucket fields themselves. Plan §Endpoint L572.
+    /// per-bucket fields themselves.
     #[serde(default)]
     pub total_tokens: u64,
 }
@@ -230,7 +229,7 @@ impl MessageDeltaUsage {
 
 impl UsageRecord {
     /// Compute `total_tokens` from the per-bucket fields on
-    /// `usage`. Plan §Endpoint L572: `input_tokens + output_tokens +
+    /// `usage`: `input_tokens + output_tokens +
     /// cache_creation_input_tokens` (cache reads and thinking tokens
     /// are not part of the total — cache_read_input_tokens are already
     /// counted in `input_tokens` upstream; thinking_tokens is a
@@ -354,10 +353,10 @@ impl StreamUsage {
         //
         // Output: Anthropic's `message_start` always carries the
         // placeholder `output_tokens: 1` for streaming responses (the
-        // real final count arrives on `message_delta`). Review "undo"
-        // (code-review final round): applying the start-non-zero-wins
-        // rule to output_tokens would freeze every passthrough stream
-        // at 1 token. Delta is unconditionally authoritative for
+        // real final count arrives on `message_delta`). Applying the
+        // start-non-zero-wins rule to output_tokens would freeze every
+        // passthrough stream at 1 token. Delta is unconditionally
+        // authoritative for
         // output; the same reasoning covers thinking_tokens (which
         // only ever lives on message_delta anyway).
         let pick_start = |start_v: Option<u32>, delta_v: Option<u32>| match start_v {
@@ -404,16 +403,15 @@ impl StreamUsage {
 /// `MappedStream` (background task) and the admin handler can both
 /// reach it without a channel.
 ///
-/// **Locking** (settles plan L431/511-519). `std::sync::RwLock` is
+/// **Locking**. `std::sync::RwLock` is
 /// chosen deliberately: the critical sections are short
 /// (`push_back` / `pop_front` / one filter-and-sum pass) and never
 /// hold the lock across an await point. Going async would force
 /// `record()` to be `.await`-ed from `MappedStream::poll_next` where
 /// awaiting is impossible, or require `tokio::spawn` per write which
-/// adds a scheduler trip on every request. Both rejections are
-/// captured in the plan's "Locking decision" section.
+/// adds a scheduler trip on every request.
 ///
-/// **Lock-poisoning policy** (settles plan L452-458). The lock is
+/// **Lock-poisoning policy**. The lock is
 /// acquired via `.write().unwrap_or_else(|e| e.into_inner())` so a
 /// panic in one holder does NOT poison subsequent writes — the
 /// proxy must keep recording even after an unrelated component
@@ -456,7 +454,7 @@ impl UsageStats {
     /// Construct a new store. `capacity == 0` is treated as **disabled**
     /// — `record` is a no-op, `snapshot` returns empty, `capacity()`
     /// reports 0 (no allocation). This lets operators turn the feature
-    /// off in low-RAM environments without a rebuild (plan L776-782).
+    /// off in low-RAM environments without a rebuild.
     ///
     /// `capacity` is also **hard-clamped to [`MAX_USAGE_CAPACITY`]**
     /// (one million rows) so a misconfiguration can't pre-allocate
@@ -497,8 +495,7 @@ impl UsageStats {
 
     /// Wall-clock creation time of this store. Surfaced via the
     /// `/admin/usage` endpoint so consumers can distinguish
-    /// "accumulated history" from "since the last restart" (plan
-    /// L434-438, L610-615).
+    /// "accumulated history" from "since the last restart".
     pub fn started_at(&self) -> Timestamp {
         self.started_at
     }
@@ -518,9 +515,7 @@ impl UsageStats {
             return;
         }
         // Poison recovery: a panic in a previous holder must not
-        // take the store down. Matches the pattern at the existing
-        // `take_captured_usage` call in the base branch's server.rs
-        // (plan L452-458).
+        // take the store down.
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.len() == self.capacity {
             guard.pop_front();
@@ -535,8 +530,8 @@ impl UsageStats {
             // monotonic across racing writers — if multiple streams
             // evict concurrently we don't double-advance.
             let threshold = self.evict_warn_at.load(Ordering::Relaxed);
-            if new_total >= threshold {
-                if self
+            if new_total >= threshold
+                && self
                     .evict_warn_at
                     .compare_exchange(
                         threshold,
@@ -545,13 +540,12 @@ impl UsageStats {
                         Ordering::Relaxed,
                     )
                     .is_ok()
-                {
-                    tracing::warn!(
-                        evicted_total = new_total,
-                        capacity = self.capacity,
-                        "usage stats buffer saturated; oldest entry evicted (rate-limited warn every capacity/10 evictions)"
-                    );
-                }
+            {
+                tracing::warn!(
+                    evicted_total = new_total,
+                    capacity = self.capacity,
+                    "usage stats buffer saturated; oldest entry evicted (rate-limited warn every capacity/10 evictions)"
+                );
             }
         }
         guard.push_back(rec);
@@ -568,8 +562,7 @@ impl UsageStats {
     /// side". Invalid ranges (since > until) return empty.
     ///
     /// `limit` is hard-clamped to `MAX_LIMIT` (10 000) so a client
-    /// can't OOM the response by asking for the whole buffer (plan
-    /// L462-464, L593).
+    /// can't OOM the response by asking for the whole buffer.
     pub fn snapshot(
         &self,
         since: Option<Timestamp>,
@@ -585,7 +578,7 @@ impl UsageStats {
             .iter()
             // `since` inclusive, `until` exclusive (half-open window) so
             // back-to-back queries (e.g. one query per day) don't
-            // double-count the boundary row. See plan L604-605.
+            // double-count the boundary row.
             .filter(|r| since.map(|s| r.started_at >= s).unwrap_or(true))
             .filter(|r| until.map(|u| r.started_at < u).unwrap_or(true))
             .cloned()
@@ -600,7 +593,7 @@ impl UsageStats {
 
     /// Unfiltered store size. Surfaces as `retained` in the admin
     /// response so consumers see the absolute ring size independent
-    /// of the filter applied to `records` / `rollup` (plan L591).
+    /// of the filter applied to `records` / `rollup`.
     pub fn retained(&self) -> usize {
         if self.capacity == 0 {
             return 0;
@@ -638,14 +631,13 @@ impl UsageStats {
     /// Single-pass admin query: filters once, builds the records
     /// page AND the rollup under the same read lock, with no
     /// allocation beyond the page itself. Used by
-    /// `admin_usage_handler` to avoid the O(N) full-set clone that
-    /// `snapshot_filtered` + `rollup` did before (opus review #6).
+    /// `admin_usage_handler` to avoid an O(N) full-set clone.
     ///
     /// `records_limit` is clamped to `[1, MAX_LIMIT]`. The returned
     /// `records` vec is **newest-first** and bounded by
     /// `records_limit` (≤ MAX_LIMIT = 10 000). The `rollup` is
     /// aggregated over the FULL filtered set, so the limit never
-    /// skews totals (plan L591, L601).
+    /// skews totals.
     pub fn query(
         &self,
         since: Option<Timestamp>,
@@ -664,9 +656,8 @@ impl UsageStats {
         // Rollup: two-level `BTreeMap<String, BTreeMap<String, UsageRollup>>`.
         // Each level probes with `&str` (zero alloc on existing-key hit);
         // we allocate once per new model and once per new (model,
-        // provider) pair. Review #8: the old flat
-        // `BTreeMap<(String, String), _>` with
-        // `entry((r.model.clone(), r.provider.clone()))` allocated two
+        // provider) pair. A flat `BTreeMap<(String, String), _>` using
+        // `entry((r.model.clone(), r.provider.clone()))` allocates two
         // Strings per record regardless of bucket hit/miss. With
         // `BTreeMap<String, _>::get(&str)` on each side, the dominant
         // existing-bucket path is zero allocation. The standalone
@@ -677,22 +668,19 @@ impl UsageStats {
         // Determinism: outer is sorted by `model` (empty `""` sorts
         // first), inner by `provider`. The flatten step below
         // iterates outer → inner, which gives `(model, provider)`
-        // ascending order — matching the plan's contract and the
-        // standalone rollup helper's output.
+        // ascending order — matching the standalone rollup helper's
+        // output.
         use std::collections::BTreeMap;
         let mut buckets: BTreeMap<String, BTreeMap<String, UsageRollup>> = BTreeMap::new();
 
         // Records page: a small ring of buffer *indices*, not the
-        // records themselves. Review #7: the previous `VecDeque<UsageRecord>`
-        // with `push_back(r.clone())` deep-cloned every matching record
-        // — full record copy including `Option<StreamUsage>`,
-        // `Option<Value>` `server_tool_use`, and `Vec<String>`
-        // `failed_providers` — to return only the trailing `limit`
-        // entries. 100k matches → 100k full deep-clones for a 10k page.
-        // Index ring: 8 bytes per push, materialize the page ONCE at
-        // the end. (Same flush strategy the old ring used, but with
-        // one clone per output record instead of one per matching
-        // record.)
+        // records themselves. Cloning each matching record into a
+        // `VecDeque<UsageRecord>` would deep-clone full records —
+        // including `Option<StreamUsage>`, `Option<Value>`
+        // `server_tool_use`, and `Vec<String>` `failed_providers` — to
+        // return only the trailing `limit` entries. Index ring: 8 bytes
+        // per push; materialize the page ONCE at the end, cloning one
+        // record per output entry instead of one per matching record.
         use std::collections::VecDeque;
         let mut page: VecDeque<usize> = VecDeque::with_capacity(records_limit);
 
@@ -786,7 +774,7 @@ impl UsageStats {
             entry.cache_creation_tokens += cache_creation;
             entry.reasoning_tokens = entry.reasoning_tokens.saturating_add(reasoning);
 
-            // Records page — index ring (Review #7). Push the buffer
+            // Records page — index ring. Push the buffer
             // index; materialize only the trailing `records_limit`
             // records at the end.
             if page.len() == records_limit {
@@ -829,7 +817,7 @@ impl UsageStats {
         // Materialize the records page: the `page` ring holds buffer
         // indices for the trailing `records_limit` matches. Look up
         // each index and clone — exactly `records_limit` deep-clones,
-        // not `matches` deep-clones (Review #7). Newest-first: the
+        // not `matches` deep-clones. Newest-first: the
         // indices are in ascending order, so reverse for descending.
         let mut records: Vec<UsageRecord> = Vec::with_capacity(page.len());
         for &idx in page.iter().rev() {
@@ -849,7 +837,7 @@ impl UsageStats {
 /// the operator wants "spend per logical model" ignoring which
 /// fallback served it). Time bucketing is **not** supported in v1 —
 /// the operator's "per day/week" ask requires multiple queries (one
-/// per window) or client-side bucketing; see plan L596-603.
+/// per window) or client-side bucketing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBy {
@@ -874,7 +862,7 @@ impl GroupBy {
 /// All numeric fields are summed across the records that fall into
 /// the same group. `cache_read_ratio` is `null` when the group has no
 /// records with `cache_read_input_tokens > 0`, so "no cache hits" is
-/// distinguishable from "no data" (plan L980-983).
+/// distinguishable from "no data".
 #[derive(Debug, Serialize)]
 pub struct UsageRollup {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -891,7 +879,7 @@ pub struct UsageRollup {
     pub cache_creation_tokens: u64,
     pub reasoning_tokens: u64,
     /// `cache_read_tokens / input_tokens` when both > 0; `None`
-    /// otherwise. Review #6: must use the same `skip_serializing_if`
+    /// otherwise. Must use the same `skip_serializing_if`
     /// convention as the sibling `model`/`provider` `Option`s — the
     /// wire shape must not mix "absent == no value" with
     /// "present-but-null == no value" rules.
@@ -901,7 +889,7 @@ pub struct UsageRollup {
     /// (the same assumption [`UsageRecord::compute_total_tokens`]
     /// makes), so `cache_read / (cache_read + input)` would double-count
     /// the cache portion and a fully-cached request would report 0.5
-    /// instead of 1.0 (code-review final round C4). The ratio is "what
+    /// instead of 1.0. The ratio is "what
     /// fraction of the total input was served from cache" — the
     /// dashboard contract.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -909,9 +897,9 @@ pub struct UsageRollup {
 }
 
 /// Group `records` by the chosen [`GroupBy`] and return one rollup
-/// row per group. Sort order matches the plan's `(model, provider)`
-/// ascending rule for `model_provider`, with `model` and `provider`
-/// modes ordering on the single present key.
+/// row per group. Sort order is `(model, provider)` ascending for
+/// `model_provider`, with `model` and `provider` modes ordering on
+/// the single present key.
 ///
 /// Aggregation rules:
 /// - token counts: missing → 0 (so a streaming record that lifted
@@ -924,8 +912,7 @@ pub struct UsageRollup {
 ///   missing-as-zero
 pub fn rollup(records: &[UsageRecord], group_by: GroupBy) -> Vec<UsageRollup> {
     use std::collections::BTreeMap;
-    // BTreeMap gives deterministic ascending iteration by the key,
-    // which is what the plan promises (`(model, provider)` ascending).
+    // BTreeMap gives deterministic ascending iteration by the key.
     let mut buckets: BTreeMap<(String, String), UsageRollup> = BTreeMap::new();
     for r in records {
         let key = match group_by {
@@ -982,14 +969,14 @@ pub fn rollup(records: &[UsageRecord], group_by: GroupBy) -> Vec<UsageRollup> {
 
 /// Default `limit` when the client omits the query parameter.
 pub const DEFAULT_LIMIT: usize = 1000;
-/// Hard ceiling on `limit` to prevent response OOM. Plan L462-464.
+/// Hard ceiling on `limit` to prevent response OOM.
 pub const MAX_LIMIT: usize = 10_000;
 
 /// Streaming SSE-byte scanner. Lives inside `MappedStream` and is
 /// driven by `observe()` on every `Poll::Ready(Some(Ok(bytes)))`.
 /// `finalize()` produces a [`StreamUsage`] from whatever was lifted.
 ///
-/// **Hardening contract** (see plan sixth-round finding N5):
+/// **Hardening contract**:
 ///
 /// - Buffers bytes across `observe()` calls; a single SSE event may
 ///   be split across many upstream polls.
@@ -1013,8 +1000,7 @@ pub struct UsageScanner {
     framer: SseFramer,
     /// Split off into its own field so `process_event` can take a
     /// mutable borrow of `state` while the framer holds the carry
-    /// buffer. This is the linchpin that lets us avoid the per-event
-    /// `to_vec()` that review #2 flagged.
+    /// buffer. This avoids a per-event `to_vec()`.
     state: ScannerState,
 }
 
@@ -1024,18 +1010,14 @@ pub struct UsageScanner {
 /// Buffers bytes across `observe()` calls and hands every complete
 /// event block (terminated by a blank line) to a callback.
 ///
-/// Review #2: the previous design used `self.carry.drain(..end)`
-/// after every event — O(M²) byte moves (drain memmoves the
-/// entire trailing slice, then the next drain memmoves again).
-/// The slice also got `to_vec()`'d into a fresh heap allocation
-/// per event (one malloc + one copy per SSE block). Under chatty
-/// streams (text deltas + pings in ~4-16 KiB reqwest chunks
-/// containing many events) this dominated the request-path CPU.
-///
-/// The current design uses a `carry_start` cursor: events are
-/// sliced zero-copy via `&self.carry[start..end]`, and the
-/// front of the buffer is only `drain(..cursor)`'d when the
-/// cursor crosses a 4 KiB threshold (or on overflow).
+/// A `carry_start` cursor keeps slices zero-copy via
+/// `&self.carry[start..end]`, and the front of the buffer is only
+/// `drain(..cursor)`'d when the cursor crosses a 4 KiB threshold
+/// (or on overflow). Draining after every event would cost O(M²)
+/// byte moves, and copying each event into a fresh `Vec` adds one
+/// malloc + copy per SSE block; under chatty streams (text deltas
+/// + pings in ~4-16 KiB reqwest chunks containing many events) that
+/// dominates the request-path CPU.
 #[derive(Debug, Default)]
 struct SseFramer {
     /// Bytes carried over from the previous `observe()` call that
@@ -1056,7 +1038,7 @@ struct ScannerState {
     start: Option<MessageDeltaUsage>,
     /// Latest message_delta payload observed. Each `message_delta`
     /// carries cumulative usage; the last one observed is
-    /// authoritative (code-review final round C5).
+    /// authoritative.
     delta: Option<MessageDeltaUsage>,
     /// Set once we see a `message_start`; consumed by the type system
     /// to make the merge semantics explicit.
@@ -1067,8 +1049,7 @@ struct ScannerState {
     /// aborting the transport — the client sees a partial stream that
     /// *terminates with error*, not a dead connection. The usage record
     /// must reflect `outcome: errored` for such requests even though
-    /// every byte arrived on a healthy transport (code-review final
-    /// round C2).
+    /// every byte arrived on a healthy transport.
     error_seen: bool,
 }
 
@@ -1098,13 +1079,12 @@ impl SseFramer {
     /// (or `\r\n\r\n`), hands each completed event to `on_event`, and
     /// stashes the trailing partial event for the next call.
     ///
-    /// Review #2 — hot-path discipline:
+    /// Hot-path discipline:
     /// 1. Slice events zero-copy from `&self.carry[start..end]` —
     ///    no `to_vec()` per event.
     /// 2. `carry.drain(..start)` runs at most once per ~4 KiB of
     ///    consumed bytes (the `CARRY_DRAIN_THRESHOLD` watermark),
-    ///    so the cumulative cost is O(M) over M consumed bytes,
-    ///    not O(M²) like the previous per-event drain.
+    ///    so the cumulative cost is O(M) over M consumed bytes.
     fn observe(&mut self, bytes: &Bytes, mut on_event: impl FnMut(&[u8])) {
         if bytes.is_empty() {
             return;
@@ -1181,35 +1161,55 @@ impl SseFramer {
 /// - `:`-prefixed lines are comments and are ignored.
 /// - A line without a colon is a field name with an empty value; since
 ///   none of those names are recognized it can never clobber the event
-///   name (opus review #8).
+///   name.
 ///
 /// The event name is bound to this block only — it starts empty, which
 /// is what makes a bare-`data:` frame unattributable to the previous
-/// block's type (C7).
-fn parse_sse_event(event: &[u8]) -> (String, Option<Vec<u8>>) {
-    // Normalize CRLF to LF for line splitting. Skip the allocation
-    // entirely when the input has no `\r` bytes — the dominant case
-    // for Anthropic's LF-only SSE.
-    let normalized: Cow<[u8]> = if event.contains(&b'\r') {
-        let mut v = Vec::with_capacity(event.len());
-        let mut i = 0;
-        while i < event.len() {
-            if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
-                v.push(b'\n');
-                i += 2;
-            } else {
-                v.push(event[i]);
-                i += 1;
-            }
-        }
-        Cow::Owned(v)
-    } else {
-        Cow::Borrowed(event)
-    };
+/// block's type.
+struct ParsedSseEvent<'a> {
+    event: Option<Cow<'a, str>>,
+    data: Option<Cow<'a, [u8]>>,
+}
 
-    let mut last_event = String::new();
-    let mut data_lines: Vec<&[u8]> = Vec::new();
-    for raw_line in normalized.split(|b| *b == b'\n') {
+fn parse_sse_event(event: &[u8]) -> ParsedSseEvent<'_> {
+    // Normalize CRLF to LF for line splitting. A CR anywhere takes the
+    // owned path because the borrowed slice would point into the local
+    // normalized buffer.
+    if event.contains(&b'\r') {
+        let normalized = normalize_sse_crlf(event);
+        let (event_name, data) = scan_sse_event(&normalized);
+        return ParsedSseEvent {
+            event: event_name.map(|name| Cow::Owned(name.into_owned())),
+            data: data.map(|data| Cow::Owned(data.into_owned())),
+        };
+    }
+    let (event_name, data) = scan_sse_event(event);
+    ParsedSseEvent {
+        event: event_name,
+        data,
+    }
+}
+
+fn normalize_sse_crlf(event: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(event.len());
+    let mut i = 0;
+    while i < event.len() {
+        if event[i] == b'\r' && event.get(i + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            i += 2;
+        } else {
+            normalized.push(event[i]);
+            i += 1;
+        }
+    }
+    normalized
+}
+
+fn scan_sse_event(event: &[u8]) -> (Option<Cow<'_, str>>, Option<Cow<'_, [u8]>>) {
+    let mut event_name: Option<Cow<'_, str>> = None;
+    let mut first_data: Option<&[u8]> = None;
+    let mut joined_data: Option<Vec<u8>> = None;
+    for raw_line in event.split(|b| *b == b'\n') {
         // Strip a single trailing CR (defensive, after the LF split).
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() || line[0] == b':' {
@@ -1224,30 +1224,40 @@ fn parse_sse_event(event: &[u8]) -> (String, Option<Vec<u8>>) {
         };
         match field {
             b"event" => {
-                last_event = String::from_utf8_lossy(value).into_owned();
+                event_name = Some(decode_sse_event_name(value));
             }
-            b"data" => data_lines.push(value),
+            b"data" => {
+                if let Some(joined) = joined_data.as_mut() {
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
+                } else if let Some(first) = first_data {
+                    let mut joined = Vec::with_capacity(first.len() + 1 + value.len());
+                    joined.extend_from_slice(first);
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
+                    joined_data = Some(joined);
+                } else {
+                    first_data = Some(value);
+                }
+            }
             // `id` and `retry` are spec fields we explicitly ignore.
             _ => {}
         }
     }
 
-    if data_lines.is_empty() {
-        return (last_event, None);
-    }
-    let joined = if data_lines.len() == 1 {
-        data_lines[0].to_vec()
-    } else {
-        let mut v = Vec::new();
-        for (i, line) in data_lines.iter().enumerate() {
-            if i > 0 {
-                v.push(b'\n');
-            }
-            v.extend_from_slice(line);
-        }
-        v
+    let data = match (joined_data, first_data) {
+        (Some(joined), _) => Some(Cow::Owned(joined)),
+        (None, Some(first)) => Some(Cow::Borrowed(first)),
+        (None, None) => None,
     };
-    (last_event, Some(joined))
+    (event_name, data)
+}
+
+fn decode_sse_event_name(value: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(value) {
+        Ok(name) => Cow::Borrowed(name),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(value).into_owned()),
+    }
 }
 
 impl UsageScanner {
@@ -1265,14 +1275,19 @@ impl UsageScanner {
     }
 
     fn process_event(state: &mut ScannerState, event: &[u8]) {
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
+        let event_name = event_name.as_deref().unwrap_or("");
 
-        match event_name.as_str() {
+        match event_name {
             "message_start" => {
                 if !state.seen_start {
-                    match serde_json::from_slice::<MessageDeltaUsageEnvelope>(&joined) {
+                    match serde_json::from_slice::<MessageDeltaUsageEnvelope>(data.as_ref()) {
                         Ok(env) => {
                             if let Some(u) = env.into_usage() {
                                 state.start = Some(u);
@@ -1293,12 +1308,10 @@ impl UsageScanner {
                 // (flow-based streams interleave deltas across output
                 // blocks / stop-reason transitions). Each carries the
                 // cumulative usage; the LAST one is authoritative, so
-                // overwrite on every occurrence — the earlier
-                // `seen_delta`-guarded Take-First dropped any later
-                // authoritative totals (code-review final round C5).
-                // A delta whose `usage` block is missing/absent keeps
+                // overwrite on every occurrence. A delta whose `usage`
+                // block is missing/absent keeps
                 // the previous value (the `if let Some(..)` below).
-                match serde_json::from_slice::<MessageDeltaUsageEnvelope>(&joined) {
+                match serde_json::from_slice::<MessageDeltaUsageEnvelope>(data.as_ref()) {
                     Ok(env) => {
                         if let Some(u) = env.into_usage() {
                             state.delta = Some(u);
@@ -1419,11 +1432,16 @@ impl ResponsesUsageScanner {
         // Responses API repeats the type inside the payload, and spec
         // clients only read the payload. Falling back to the SSE name
         // tolerates an upstream that omits `type` from the JSON.
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
+        let event_name = event_name.as_deref().unwrap_or("");
 
-        let Ok(peek) = serde_json::from_slice::<ResponsesPeek>(&joined) else {
+        let Ok(peek) = serde_json::from_slice::<ResponsesPeek>(data.as_ref()) else {
             // Fail-soft: a payload we cannot parse is not a reason to
             // fail the stream, and there is nothing to lift from it.
             tracing::debug!("responses scanner: unparseable event payload; ignoring");
@@ -1435,7 +1453,7 @@ impl ResponsesUsageScanner {
                 None => seq,
             });
         }
-        let kind = peek.event_type.as_deref().unwrap_or(event_name.as_str());
+        let kind = peek.event_type.as_deref().unwrap_or(event_name);
 
         match kind {
             "response.completed" | "response.incomplete" => {
@@ -1545,21 +1563,26 @@ impl ChatUsageScanner {
     }
 
     fn process_event(state: &mut ChatScannerState, event: &[u8]) {
-        let (event_name, Some(joined)) = parse_sse_event(event) else {
+        let ParsedSseEvent {
+            event: event_name,
+            data: Some(data),
+        } = parse_sse_event(event)
+        else {
             return;
         };
-        if joined.as_slice() == b"[DONE]" {
+        let event_name = event_name.as_deref().unwrap_or("");
+        if data.as_ref() == b"[DONE]" {
             state.terminal_seen = true;
             return;
         }
         // The `event:` name is an identity signal in its own right: some
         // gateways send `event: error` with a payload that carries no
         // `error` key (or no JSON at all).
-        if matches!(event_name.as_str(), "error" | "response.failed") {
+        if matches!(event_name, "error" | "response.failed") {
             state.error_seen = true;
             state.terminal_seen = true;
         }
-        let Ok(peek) = serde_json::from_slice::<ChatPeek>(&joined) else {
+        let Ok(peek) = serde_json::from_slice::<ChatPeek>(data.as_ref()) else {
             // Fail-soft: a payload we cannot parse is not a reason to fail
             // the stream, and there is nothing to lift from it.
             tracing::debug!("chat scanner: unparseable event payload; ignoring");
@@ -1646,15 +1669,13 @@ impl MessageDeltaUsageEnvelope {
 /// ending). The caller drains `buf[..end]` to consume one event.
 ///
 /// Implemented with `memchr::memchr` over the LF character — single
-/// pass through `buf` and SIMD-accelerated. The earlier byte-by-byte
-/// scan was O(N) per call but with a 4-byte branch per byte; for
-/// chatty streams (interleaved pings and content_block_deltas) and
-/// CRLF-terminated reverse-proxied events this was a measurable
-/// hot-path cost (opus review #5). For CRLF, after locating the
-/// first `\n` we check whether the four-byte sequence starting one
-/// position before forms `\r\n\r\n` — that lets us consume the full
-/// terminator and avoid leaving trailing bytes in carry (the earlier
-/// `pos + 2` truncation bug, opus review #2).
+/// pass through `buf` and SIMD-accelerated, avoiding a per-byte
+/// branch on chatty streams (interleaved pings and
+/// content_block_deltas) and CRLF-terminated reverse-proxied events.
+/// For CRLF, after locating the first `\n` we check whether the
+/// four-byte sequence starting one position before forms `\r\n\r\n`
+/// — that consumes the full terminator and leaves no trailing bytes
+/// in carry.
 fn find_event_boundary(buf: &[u8]) -> Option<usize> {
     let mut search_from = 0;
     while let Some(rel) = memchr::memchr(b'\n', &buf[search_from..]) {
@@ -1698,6 +1719,161 @@ mod tests {
 
     fn scanner() -> UsageScanner {
         UsageScanner::new()
+    }
+
+    #[test]
+    fn parse_sse_event_borrows_single_lf_data_and_valid_event_name() {
+        let raw = b"id: 7\nevent: message_start\ndata: {\"x\":1}\n\n";
+        let parsed = parse_sse_event(raw);
+        let Some(Cow::Borrowed(name)) = parsed.event else {
+            panic!("valid LF event name should borrow the input");
+        };
+        assert_eq!(name, "message_start");
+        let Some(Cow::Borrowed(data)) = parsed.data else {
+            panic!("single LF data line should borrow the input");
+        };
+        assert_eq!(data, br#"{"x":1}"#);
+    }
+
+    #[test]
+    fn parse_sse_event_owns_crlf_and_multiline_data_and_replaces_invalid_names() {
+        let crlf = parse_sse_event(b"event: message_start\r\ndata: {\"x\":1}\r\n\r\n");
+        assert!(matches!(
+            crlf.event,
+            Some(Cow::Owned(ref name)) if name == "message_start"
+        ));
+        assert!(matches!(
+            crlf.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"{\"x\":1}"
+        ));
+
+        let multiline = parse_sse_event(
+            b"event: message_start\ndata: first\ndata: second\ndata: third\n\n",
+        );
+        assert!(matches!(
+            multiline.event,
+            Some(Cow::Borrowed("message_start"))
+        ));
+        assert!(matches!(
+            multiline.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"first\nsecond\nthird"
+        ));
+
+        let crlf_multiline = parse_sse_event(b"event: delta\r\ndata: a\r\ndata: b\r\n\r\n");
+        assert!(matches!(
+            crlf_multiline.event,
+            Some(Cow::Owned(ref name)) if name == "delta"
+        ));
+        assert!(matches!(
+            crlf_multiline.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"a\nb"
+        ));
+
+        let invalid_name = parse_sse_event(b"event: bad\xffname\ndata: x\n\n");
+        assert!(matches!(
+            invalid_name.event,
+            Some(Cow::Owned(ref name)) if name == "bad\u{FFFD}name"
+        ));
+        assert!(matches!(
+            invalid_name.data,
+            Some(Cow::Borrowed(data)) if data == b"x"
+        ));
+
+        let multibyte = parse_sse_event(
+            "event: événement\ndata: {\"text\":\"héllo 世界\"}\n\n".as_bytes(),
+        );
+        assert!(matches!(
+            multibyte.event,
+            Some(Cow::Borrowed("événement"))
+        ));
+        assert!(matches!(
+            multibyte.data,
+            Some(Cow::Borrowed(data)) if data == "{\"text\":\"héllo 世界\"}".as_bytes()
+        ));
+    }
+
+    #[test]
+    fn parse_sse_event_preserves_tolerant_field_rules() {
+        let mixed = parse_sse_event(
+            b": comment\n\nid: 1\nevent: first\nevent:  second\nretry: 5\ndata:  two spaces\n\n",
+        );
+        assert!(matches!(
+            mixed.event,
+            Some(Cow::Borrowed(" second"))
+        ));
+        assert!(matches!(
+            mixed.data,
+            Some(Cow::Borrowed(data)) if data == b" two spaces"
+        ));
+
+        let no_colon_field = parse_sse_event(b"banner\ndata: x\n\n");
+        assert!(matches!(no_colon_field.event, None));
+        assert!(matches!(
+            no_colon_field.data,
+            Some(Cow::Borrowed(data)) if data == b"x"
+        ));
+
+        let no_colon_data = parse_sse_event(b"data\n\n");
+        assert!(matches!(no_colon_data.event, None));
+        assert!(matches!(
+            no_colon_data.data,
+            Some(Cow::Borrowed(data)) if data.is_empty()
+        ));
+
+        let empty_data = parse_sse_event(b"data:\n\n");
+        assert!(matches!(empty_data.event, None));
+        assert!(matches!(
+            empty_data.data,
+            Some(Cow::Borrowed(data)) if data.is_empty()
+        ));
+
+        let missing_data = parse_sse_event(b"event: ping\n\n");
+        assert!(matches!(missing_data.event, Some(Cow::Borrowed("ping"))));
+        assert!(matches!(missing_data.data, None));
+
+        let comment_only = parse_sse_event(b": nothing\n   \n");
+        assert!(matches!(comment_only.event, None));
+        assert!(matches!(comment_only.data, None));
+
+        let lone_cr = parse_sse_event(b"data: trimmed\r");
+        assert!(matches!(lone_cr.event, None));
+        assert!(matches!(
+            lone_cr.data,
+            Some(Cow::Owned(ref data)) if data.as_slice() == b"trimmed"
+        ));
+    }
+
+    #[test]
+    fn framer_borrow_ends_before_carry_compaction() {
+        let mut framer = SseFramer::default();
+        let mut first = None;
+        framer.observe(&Bytes::from_static(b"event: ping\ndata: first\n\n"), |event| {
+            let parsed = parse_sse_event(event);
+            first = Some((
+                parsed.event.as_deref().unwrap_or("").to_string(),
+                parsed.data.as_deref().unwrap_or(&[]).to_vec(),
+            ));
+        });
+        assert_eq!(first, Some(("ping".to_string(), b"first".to_vec())));
+
+        let mut large = Vec::with_capacity(5009);
+        large.extend_from_slice(b"data: ");
+        large.extend_from_slice(&vec![b'x'; 5_000]);
+        large.extend_from_slice(b"\n\n");
+        let mut borrowed_len = 0;
+        framer.observe(&Bytes::from(large), |event| {
+            let parsed = parse_sse_event(event);
+            let Some(Cow::Borrowed(data)) = parsed.data else {
+                panic!("large LF-only event data should borrow the carry buffer");
+            };
+            borrowed_len = data.len();
+        });
+        assert_eq!(borrowed_len, 5_000);
+        assert_eq!(
+            framer.carry_start, 0,
+            "carry should compact only after the callback returns"
+        );
+        assert!(framer.carry.is_empty());
     }
 
     #[test]
@@ -1959,7 +2135,7 @@ mod tests {
         // lives on `message_delta`. The start-non-zero-wins rule that
         // guards against translator `Some(0)` loss must NOT apply to
         // output_tokens, or every passthrough stream is recorded as
-        // exactly 1 output token (code-review final round finding C1).
+        // exactly 1 output token.
         let start = MessageDeltaUsage {
             input_tokens: Some(10),
             output_tokens: Some(1), // Anthropic placeholder on message_start
@@ -2034,9 +2210,8 @@ mod tests {
 
     #[tokio::test]
     async fn usage_stats_capacity_zero_is_disabled() {
-        // Per plan L432 / L777-780: `capacity == 0` means the feature is
-        // disabled — no allocation, no lock, record() is a no-op,
-        // snapshot() returns empty.
+        // `capacity == 0` means the feature is disabled — no allocation,
+        // no lock, record() is a no-op, snapshot() returns empty.
         let stats = UsageStats::new(0);
         stats.record(UsageRecord {
             started_at: ts("2026-09-09T10:00:00Z"),
@@ -2056,9 +2231,9 @@ mod tests {
 
     #[tokio::test]
     async fn usage_stats_capacity_clamped_to_max() {
-        // Opus review #7: requesting a capacity above the ceiling must
-        // be silently clamped to MAX_USAGE_CAPACITY so a typo can't
-        // OOM the proxy at boot via VecDeque::with_capacity(big).
+        // Requesting a capacity above the ceiling must be silently clamped
+        // to MAX_USAGE_CAPACITY so a typo can't OOM the proxy at boot via
+        // VecDeque::with_capacity(big).
         let requested = MAX_USAGE_CAPACITY * 10;
         let stats = UsageStats::new(requested);
         assert_eq!(stats.capacity(), MAX_USAGE_CAPACITY);
@@ -2459,7 +2634,7 @@ mod tests {
 
     #[test]
     fn observe_flags_inband_event_error() {
-        // C2 regression: a mid-stream upstream failure is surfaced as
+        // A mid-stream upstream failure is surfaced as
         // an in-band Anthropic `event: error` SSE frame (responses/OAI
         // adapters + server::format_stream_error) over an
         // otherwise-healthy byte stream — no transport Err. The scanner
@@ -2492,7 +2667,7 @@ mod tests {
 
     #[test]
     fn observe_last_event_resets_across_event_boundaries() {
-        // C7 regression: SSE spec (WHATWG §6.4) says the `event:`
+        // SSE spec (WHATWG §6.4) says the `event:`
         // type applies ONLY to the immediately-following `data:` and
         // must reset to empty after dispatch. Without the reset, a
         // bare-`data:` event (one whose upstream omitted the
@@ -2540,16 +2715,14 @@ mod tests {
 
     #[test]
     fn observe_handles_crlf_terminated_events() {
-        // Opus #2 regression. Some upstream reverse-proxies emit
-        // CRLF line endings (`\r\n`) per the SSE spec, including the
-        // blank-line terminator (`\r\n\r\n`). The previous
-        // implementation located the first `\n` in the blank-line
-        // and drained `pos + 2`, leaving the trailing `\r\n` in
-        // `self.carry`. The next event then started with a
-        // leading `\r\n`, which event-alignment drift turned into
-        // a blank line that swallowed the next event's `data:`
-        // line. End-to-end symptom: the scanner lifted the FIRST
-        // event's usage and missed every subsequent one.
+        // Some upstream reverse-proxies emit CRLF line endings (`\r\n`)
+        // per the SSE spec, including the blank-line terminator
+        // (`\r\n\r\n`). The boundary must consume the full `\r\n\r\n`;
+        // otherwise the next event starts with a leading `\r\n`, which
+        // event-alignment drift turns into a blank line that swallows
+        // the next event's `data:` line. End-to-end symptom: the scanner
+        // lifts only the FIRST event's usage and misses every subsequent
+        // one.
         //
         // Note: the scanner keeps the LAST delta it sees (each
         // `message_delta` carries cumulative usage; see the
@@ -2572,7 +2745,7 @@ mod tests {
         assert_eq!(
             u.output_tokens,
             Some(11),
-            "last CRLF delta is authoritative (multi-delta streams keep the final total; code-review final round C5)"
+            "last CRLF delta is authoritative (multi-delta streams keep the final total)"
         );
     }
 
@@ -2647,7 +2820,7 @@ mod tests {
         // line as the field name and empty value. We don't
         // recognise such field names, so they MUST NOT update
         // `last_event` (otherwise the next `data:` line would be
-        // tagged with a bogus event name). Opus review #8.
+        // tagged with a bogus event name).
         let mut s = UsageScanner::new();
         s.observe(&Bytes::from_static(
             b"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":7}}}\n\nweirdline\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":3}}\n\n",
@@ -2710,8 +2883,8 @@ mod tests {
         stats.record(mk(10));
         stats.record(mk(20));
 
-        // since=10 inclusive (>=), until=20 exclusive (<) per plan
-        // L604-605 → only the record at exactly 10 falls in [10, 20).
+        // since=10 inclusive (>=), until=20 exclusive (<) → only the
+        // record at exactly 10 falls in [10, 20).
         let since = Timestamp::from_unix(1_700_000_010, 0).unwrap();
         let until = Timestamp::from_unix(1_700_000_020, 0).unwrap();
         let snap = stats.snapshot(Some(since), Some(until), None);
@@ -2918,7 +3091,7 @@ mod tests {
     fn rollup_missing_usage_fields_treated_as_zero() {
         // A streaming record lifted only `output_tokens` must NOT
         // zero out `input_tokens` for the group; missing fields
-        // contribute 0 to the sum (plan §"Aggregation rules").
+        // contribute 0 to the sum.
         let records = vec![
             mk_with_usage(
                 1,

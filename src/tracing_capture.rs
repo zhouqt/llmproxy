@@ -1,7 +1,7 @@
 //! Capture helpers for tracing output during tests.
 //!
-//! Why this module exists (Phase 2 of `plans/feat-fallback-logging-rework.md`)
-//! ---------------------------------------------------------------------------
+//! Why this module exists
+//! -----------------------
 //!
 //! Tracing's callsite `Interest` cache (`tracing::callsite::register_callsite`)
 //! inspects the current subscriber the first time each `tracing::event!` macro
@@ -119,7 +119,7 @@ pub fn drain(w: &CaptureWriter) -> String {
 /// The formatter is configured for **unquoted field values** to match
 /// the production operator log format (`model=m` not `model="m"`) so
 /// test assertions can grep for the same shape that appears in
-/// production logs. Plan §Phase 2 design constraint #6.
+/// production logs.
 pub fn capture_tracing<F: FnOnce() -> R, R>(writer: &CaptureWriter, f: F) -> (R, String) {
     use tracing_subscriber::fmt::format::FmtSpan;
     let subscriber = tracing_subscriber::fmt()
@@ -190,9 +190,8 @@ mod tests {
         // `Debug` for non-numeric values, so string-typed fields are
         // quoted (`model="m"`). Tests assert on this shape — it's
         // what the production operator sees, and is also the only
-        // stable shape regardless of subscriber config. Plan §Phase 2
-        // design constraint #6 explicitly notes the quoting can vary
-        // with the Rust / tracing version; this test pins the actual
+        // stable shape regardless of subscriber config. The quoting can
+        // vary with the Rust / tracing version; this test pins the actual
         // observed shape so future changes don't silently drift.
         let w = CaptureWriter::new();
         let (_, captured) = capture_tracing(&w, || {

@@ -41,9 +41,15 @@
 # test knob, and it is also a switch for turning the tmpfs check off.
 # See docs/tpm-sealed-secrets-deploy.md.
 #
-# See plans/feat-vault-secret-backend.md (A-Phase 3) for the design.
+# See docs/tpm-sealed-secrets-deploy.md for the design.
 
 set -eu
+
+# Resolve sibling files from this script's own directory, not the caller's
+# cwd: the image invokes the entrypoint by absolute path while host checks
+# may invoke it from anywhere.
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+. "$SELF_DIR/pcr-lib.sh"
 
 # The paths are overridable so the unseal logic can be exercised on the
 # host (where /secrets and /run/llmproxy do not exist) without rebuilding
@@ -68,17 +74,13 @@ SCRATCH=${LLMPROXY_SCRATCH:-$(dirname "$KEYS")/seal.ctx}
 #
 # WARNING: production must **not** set this variable. It exists only so the
 # tmpfs check can be exercised on a host (see
-# docs/tpm-sealed-secrets-deploy.md). It is also a switch that turns the T12
+# docs/tpm-sealed-secrets-deploy.md). It is also a switch that turns the tmpfs
 # check off: point it at a file with no tmpfs for the target directory and
 # the entrypoint treats the target as a non-tmpfs (more conservative on the
 # plaintext path); point it at a forged mount table instead and plaintext can
 # land on the host disk undetected. So it is a test knob, not a
 # configuration option.
 MOUNTS=${LLMPROXY_MOUNTS:-/proc/mounts}
-
-# The PCRs the sealed chunks are bound to: 0 = firmware code,
-# 7 = Secure Boot policy. Must match deploy/seal.sh.
-PCR_LIST="sha256:0,7"
 
 # Glob expansion must be byte-ordered, not locale-ordered: the chunk
 # index is a zero-padded number, and "llmproxy.0010" has to sort after
@@ -174,37 +176,10 @@ require_tmpfs_target() {
     exit 1
 }
 
-# The current values of the PCRs the policy is bound to, normalized to
-# one "sha256:<index>=<hex>" line per PCR, sorted by index.
-#
-# tpm2_pcrread prints a different layout in different tpm2-tools
-# releases ("    0 : 0xABCD", "  0=0xabcd", "sha256:0=0xabcd"), and
-# the seal is made with the host's tools while the unseal runs with
-# the image's, so the two outputs cannot be compared raw. Both sides
-# normalize to the same shape before comparing.
-#
-# Keep this in sync with deploy/seal.sh and deploy/seal-check.sh.
-current_pcrs() {
-    command -v tpm2_pcrread > /dev/null 2>&1 || return 0
-    tpm2_pcrread "$PCR_LIST" 2>/dev/null | awk '
-        {
-            if (match($0, /0x[0-9A-Fa-f]+/)) {
-                val = substr($0, RSTART, RLENGTH)
-                pre = substr($0, 1, RSTART - 1)
-                if (match(pre, /[0-9]+[ \t]*[:=]?[ \t]*$/)) {
-                    idx = substr(pre, RSTART, RLENGTH)
-                    gsub(/[^0-9]/, "", idx)
-                    printf "sha256:%s=%s\n", idx, tolower(val)
-                }
-            }
-        }
-    ' | sort
-}
-
 # Is the seal still bound to this machine's boot state?
 #
 # A sealed chunk is bound to two things: the TPM that holds it (the
-# persistent primary 0x81000001) and the exact PCR 0/7 values that
+# persistent primary $PARENT) and the exact PCR 0/7 values that
 # were current when it was sealed -- a PolicyPCR assertion names the
 # values, so the object's policy is the digest of those values. When
 # they no longer match, the TPM refuses the policy session with
@@ -320,7 +295,7 @@ elif ls "$SEAL"/llmproxy.*.pub > /dev/null 2>&1; then
     # bare 0x99D. Check first, so the operator gets the reason.
     check_seal_binding
 
-    # The parent must be the PERSISTENT primary at 0x81000001, not a
+    # The parent must be the PERSISTENT primary at $PARENT, not a
     # freshly created one: tpm2_createprimary derives a different
     # sensitive seed every time, so a new primary cannot unseal a blob
     # sealed under an older one.
@@ -358,7 +333,7 @@ elif ls "$SEAL"/llmproxy.*.pub > /dev/null 2>&1; then
             echo "ERROR: $priv is missing (private half of $pub)" >&2
             exit 1
         fi
-        if ! tpm2_load -C 0x81000001 \
+        if ! tpm2_load -C "$PARENT" \
             -u "$pub" \
             -r "$priv" \
             -c "$SCRATCH" > /dev/null; then
@@ -367,7 +342,7 @@ elif ls "$SEAL"/llmproxy.*.pub > /dev/null 2>&1; then
             echo "        scratch file's directory -- $SCRATCH -- must be" >&2
             echo "        on a writable mount)" >&2
             echo "       (the chunk must also exist under the persistent" >&2
-            echo "        parent 0x81000001 of THIS TPM: a seal directory" >&2
+            echo "        parent $PARENT of THIS TPM: a seal directory" >&2
             echo "        copied from another machine cannot be loaded)" >&2
             exit 1
         fi

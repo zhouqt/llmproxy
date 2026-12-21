@@ -34,7 +34,7 @@ chain entries as usual.
 
 The gateway's own code contains no conversion and no HTTP: it composes the
 existing wrappers, which also means every provider-specific outbound fix
-(thinking injection, PR-9 strip, endpoint quirks of that wrapper) applies
+(thinking injection, high-risk field strip, endpoint quirks of that wrapper) applies
 unchanged on its side.
 
 ### One name, one budget

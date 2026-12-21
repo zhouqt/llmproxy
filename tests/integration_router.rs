@@ -46,6 +46,12 @@ use llmproxy::secrets::secret_string;
 use llmproxy::state::AppState;
 use llmproxy::usage::UsageStats;
 
+fn no_rewrite() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
+    &EMPTY
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // Mock LLM provider that talks real HTTP via wiremock.
 // ────────────────────────────────────────────────────────────────────────
@@ -85,6 +91,10 @@ struct WiremockOpenAiProvider {
 impl Provider for WiremockOpenAiProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -1566,15 +1576,11 @@ fn build_axum_app(
     provider_configs: Vec<ProviderConfig>,
     model_chain: Vec<String>,
 ) -> axum::Router {
-    // Review #10: thread the usage stats capacity into both the
-    // Config and AppState. Using `Config::default()` for the rest is
-    // fine — the bug was `..Config::default()` setting
-    // `usage_capacity: DEFAULT_USAGE_CAPACITY (100_000)` while the
-    // AppState held `UsageStats::new(8)` — a 4-order-of-magnitude
-    // drift that would have surfaced as a confusing test failure if
-    // any future test asserted on `body["capacity"]` or
-    // `body["evicted_total"]`. Sibling `tests/server.rs:build_app`
-    // already threads correctly; this fixture now matches.
+    // Thread the usage stats capacity into both Config and AppState.
+    // `..Config::default()` would leave `usage_capacity:
+    // DEFAULT_USAGE_CAPACITY (100_000)` while AppState holds
+    // `UsageStats::new(8)` — a 4-order-of-magnitude drift; assertions
+    // on `body["capacity"]` or `body["evicted_total"]` would fail.
     let usage = UsageStats::new(8);
     let cfg = Config {
         auto_mode_review: Default::default(),
@@ -1699,9 +1705,9 @@ async fn http_end_to_end_primary_succeeds_returns_requested_model_name() {
 
 #[tokio::test]
 async fn http_end_to_end_hosted_web_search_tool_passes_through_extractor() {
-    // Regression guard for the entry-level 400 that PR1 fixed.
-    // Before PR1, requests with `tools: [{type: "web_search_20250305", ...}]`
-    // (no `input_schema`) failed serde's required-field check at the
+    // Regression guard for the entry-level 400 on requests with
+    // `tools: [{type: "web_search_20250305", ...}]` (no `input_schema`),
+    // which used to fail serde's required-field check at the
     // AppJson extractor layer. This test sends the exact Claude Code
     // wire shape through the full axum stack and asserts:
     // 1. AppJson accepts it (status != 400 Bad Request)
@@ -1780,7 +1786,7 @@ async fn http_end_to_end_hosted_web_search_tool_passes_through_extractor() {
     assert_ne!(
         status,
         StatusCode::BAD_REQUEST,
-        "AppJson must accept Claude Code's hosted-tool wire shape (was 400'd before PR1)"
+        "AppJson must accept Claude Code's hosted-tool wire shape"
     );
 }
 
@@ -1943,8 +1949,8 @@ async fn http_end_to_end_chain_exhausted_returns_status_and_failed_providers_hea
 async fn http_end_to_end_unknown_model_returns_anthropic_envelope_400() {
     // A request for a model that doesn't exist in the router's config
     // must surface as a 400 with the Anthropic envelope, not as an
-    // opaque 502. This is the test that locks fix-R4 behaviour at the
-    // HTTP boundary.
+    // opaque 502. This test locks the Anthropic-error-envelope behavior
+    // at the HTTP boundary.
     let providers = HashMap::new();
     let app = build_axum_app(providers, vec![], vec!["primary".into()]);
 
@@ -1967,7 +1973,7 @@ async fn http_end_to_end_unknown_model_returns_anthropic_envelope_400() {
 
 #[tokio::test]
 async fn http_end_to_end_malformed_json_returns_anthropic_envelope_400() {
-    // Same envelope contract as fix-R4 — ensures the proxy never emits a
+    // Same error-envelope contract — ensures the proxy never emits a
     // raw "Failed to parse the request body as JSON..." text response.
     let providers = HashMap::new();
     let app = build_axum_app(providers, vec![], vec!["primary".into()]);
@@ -2024,6 +2030,11 @@ impl Provider for DeferredProvider {
     fn name(&self) -> &str {
         &self.name
     }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
+    }
+
     async fn complete(
         &self,
         _req: &MessagesRequest,
@@ -3168,7 +3179,7 @@ models:
 
 #[tokio::test]
 async fn gateway_429_on_the_anthropic_endpoint_cools_the_openai_route_too() {
-    // D2: one provider name = one cooldown entry. A 429 from the
+    // One provider name = one cooldown entry. A 429 from the
     // Anthropic endpoint must make the next /v1/responses request skip
     // the same provider (its OpenAI endpoint shares the upstream
     // account and therefore the quota).
@@ -3228,7 +3239,7 @@ models:
 
 #[tokio::test]
 async fn gateway_rate_limit_window_is_shared_by_both_endpoints() {
-    // D2: one limiter per provider name. With rpm=1 and no waiting,
+    // One limiter per provider name. With rpm=1 and no waiting,
     // the first dispatch (Anthropic inbound) consumes the window and
     // the second (Responses inbound) is a local throttle skip — even
     // though it would have used the other endpoint.

@@ -84,7 +84,7 @@ pub fn is_web_search_tool(t: &Tool) -> bool {
 /// - Conditional: `not`, `if`, `then`, `else`
 /// - Object validation: `propertyNames`
 ///
-/// # `$ref` handling (PR-13)
+/// # `$ref` handling
 ///
 /// - Same-schema fragment refs (`#/$defs/Foo`, `#/definitions/Foo`) are
 ///   **kept verbatim** — OpenAI strict mode supports non-recursive
@@ -97,7 +97,7 @@ pub fn is_web_search_tool(t: &Tool) -> bool {
 ///   under strict mode, so forwarding them would 400. Callers with such
 ///   schemas must inline the referenced schema first.
 pub fn strictify_schema(schema: &mut Value) -> Result<(), SchemaError> {
-    // PR-13: snapshot the top-level definition tables once so same-schema
+    // Snapshot the top-level definition tables once so same-schema
     // `$ref` targets can be resolved for cycle detection without a second
     // mutable borrow of `schema`.
     let defs = collect_defs(schema);
@@ -212,7 +212,7 @@ fn strictify_inner(
         return Ok(());
     };
 
-    // PR-13: a `$ref` key makes this node a reference, not an inline
+    // A `$ref` key makes this node a reference, not an inline
     // schema. Same-schema fragment refs are kept verbatim (and checked
     // for cycles); external URIs are an error.
     if let Some(ref_val) = obj.get("$ref") {
@@ -279,9 +279,9 @@ fn strictify_inner(
     Ok(())
 }
 
-/// PR-11: shared Anthropic `Usage` constructor for all four conversion
-/// paths (Chat NS / Chat S / Responses NS / Responses S). Plan v0.11
-/// R6 + v0.10 key names:
+/// Shared Anthropic `Usage` constructor for all four conversion
+/// paths (Chat NS / Chat S / Responses NS / Responses S).
+/// Key names:
 /// - `cached_tokens` (Anthropic read key) → `cache_read_input_tokens`
 ///   (None when 0 so wire stays absent — Some(0) would change shape).
 /// - `reasoning_tokens` (OpenAI read key) → `output_tokens_details
@@ -290,9 +290,6 @@ fn strictify_inner(
 /// - `reasoning_tokens` is clamped to `[0, output_tokens]` —
 ///   Anthropic spec guarantees `thinking_tokens ≤ output_tokens`,
 ///   so we never emit a wire shape that violates the invariant.
-///   This may suppress the R6 "reasoning_tokens >= completion_tokens"
-/// warning (plan v0.11 R6 note: semantics unchanged, only the warn
-///   condition shifts; relevant tests adjusted to clamp consistently).
 pub fn build_usage(
     input_tokens: u32,
     output_tokens: u32,
@@ -526,7 +523,7 @@ mod tests {
         assert!(required.contains(&"city"));
     }
 
-    /// PR-13: a same-schema `#/$defs/Foo` ref is kept verbatim (OpenAI
+    /// A same-schema `#/$defs/Foo` ref is kept verbatim (OpenAI
     /// strict mode supports non-recursive same-schema refs) while the
     /// referenced definition is strictified.
     #[test]
@@ -569,7 +566,7 @@ mod tests {
         );
     }
 
-    /// PR-13: an external URI `$ref` (`https://…`, bare path) cannot be
+    /// An external URI `$ref` (`https://…`, bare path) cannot be
     /// honored under OpenAI strict mode — the upstream can't resolve it —
     /// so strictification fails with the documented message template.
     #[test]
@@ -588,7 +585,7 @@ mod tests {
         );
     }
 
-    /// PR-13: a `$defs` chain that loops back on itself (`A` → `B` → `A`)
+    /// A `$defs` chain that loops back on itself (`A` → `B` → `A`)
     /// is unrepresentable and must be rejected rather than forwarded to
     /// the upstream.
     #[test]
@@ -613,7 +610,7 @@ mod tests {
         assert!(err.message.ends_with(" not supported"));
     }
 
-    /// PR-13: benign `$ref` cases must pass. A ref to a missing
+    /// Benign `$ref` cases must pass. A ref to a missing
     /// definition, a ref to a non-`$defs` fragment (`#/properties/foo`),
     /// and a definition whose target isn't an object are all kept
     /// verbatim without a cycle error.
@@ -1066,9 +1063,9 @@ mod tests {
         );
     }
 
-    // ── PR-11 · build_usage tests ─────────────────────────────────────
+    // ── build_usage tests ─────────────────────────────────────
 
-    /// PR-11: `build_usage` with non-zero cached + non-zero reasoning
+    /// `build_usage` with non-zero cached + non-zero reasoning
     /// populates both Anthropic write keys, uses `thinking_tokens` for
     /// the OpenAI→Anthropic key translation, and excludes cached from
     /// `input_tokens` (Anthropic convention).
@@ -1084,7 +1081,7 @@ mod tests {
         );
     }
 
-    /// PR-11: zero cached → `cache_read_input_tokens` is None (Some(0)
+    /// Zero cached → `cache_read_input_tokens` is None (Some(0)
     /// would change the wire shape from absent to zero).
     #[test]
     fn build_usage_zero_cached_keeps_field_absent() {
@@ -1092,14 +1089,14 @@ mod tests {
         assert!(u.cache_read_input_tokens.is_none());
     }
 
-    /// PR-11: zero reasoning → `output_tokens_details` is None.
+    /// Zero reasoning → `output_tokens_details` is None.
     #[test]
     fn build_usage_zero_reasoning_keeps_field_absent() {
         let u = build_usage(10, 50, 30, 0, None);
         assert!(u.output_tokens_details.is_none());
     }
 
-    /// PR-11 (clamp invariant): reasoning_tokens > output_tokens is
+    /// Reasoning_tokens > output_tokens is
     /// clamped to output_tokens so the wire shape never violates
     /// Anthropic's `thinking_tokens ≤ output_tokens` invariant.
     #[test]

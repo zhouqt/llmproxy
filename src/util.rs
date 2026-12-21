@@ -84,8 +84,8 @@ fn secret_span(input: &str, i: usize) -> Option<usize> {
 ///
 /// Mirrors the patterns in `tools/scan-secrets.sh` (single source of
 /// truth for "what counts as a secret"); thresholds are identical so a
-/// value the scanner would flag in the repo is also redacted in logs
-/// (audit L6). `Bearer <token>` is caught by the literal-prefix rule,
+/// value the scanner would flag in the repo is also redacted in logs.
+/// `Bearer <token>` is caught by the literal-prefix rule,
 /// which covers reflected Authorization headers in upstream error
 /// bodies. Hand-rolled on purpose — the patterns are fixed literals
 /// with fixed charsets, and no `regex` dependency is warranted.
@@ -131,7 +131,7 @@ pub fn redact_secrets(input: &str) -> String {
 /// Credential-shaped substrings (`sk-…`, `ghp_…`, `Bearer …`, … — see
 /// [`redact_secrets`]) are replaced **before** the whitespace collapse and
 /// the 200-char cut, so a token can never straddle the truncation
-/// boundary and survive in the log (audit L6).
+/// boundary and survive in the log.
 ///
 /// When the result would be empty, `empty_placeholder` is returned instead
 /// (e.g. `"<empty body>"` or `"<empty payload>"`).
@@ -226,7 +226,7 @@ pub fn summarize_for_log(input: &str, empty_placeholder: &str) -> String {
             _ => {}
         }
     }
-    // Redact credentials before the collapse/cut below (audit L6): a
+    // Redact credentials before the collapse/cut below: a
     // token must never be able to straddle the truncation boundary.
     let out = redact_secrets(&out);
     // Collapse whitespace and take the first non-empty line.
@@ -282,7 +282,7 @@ mod tests {
         assert!(!gpt5_family(""));
     }
 
-    /// T18: P1-4 — hoisted `summarize_for_log` handles HTML, plain text,
+    /// Hoisted `summarize_for_log` handles HTML, plain text,
     /// empty body, and multibyte payloads.
     #[test]
     fn summarize_for_log_in_util_handles_html_plain_empty_multibyte() {
@@ -355,7 +355,7 @@ mod tests {
         assert!(!out.contains("example.test"), "{out}");
     }
 
-    // ---- redact_secrets (audit L6) ----
+    // ---- redact_secrets ----
     // Fixture values are assembled at runtime so this file never contains
     // a scanner-shaped literal that would trip tools/scan-secrets.sh.
 
@@ -468,7 +468,7 @@ mod tests {
 
 /// Truncate `body` to at most `cap` bytes, snapping to the previous
 /// UTF-8 char boundary if `cap` lands mid-codepoint so the result
-/// is always valid UTF-8. Plan §Phase 1 commit 7 — used at the
+/// is always valid UTF-8. Used at the
 /// `RouteStep::Failed` push site in `src/router.rs` to keep the
 /// upstream body that ends up in the WARN line bounded (otherwise a
 /// hundred-KiB Cloudflare HTML page would land in the log; the

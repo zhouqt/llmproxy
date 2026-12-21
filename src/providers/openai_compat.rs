@@ -25,6 +25,9 @@ use crate::conversion::{
 use crate::error::{ProxyError, Result};
 use crate::identity::OutboundIdentity;
 use crate::openai::{looks_like_error_envelope, ChatMessage, ChatRequest};
+use crate::providers::sse::{
+    encode_anthropic_event, AnthropicSseDriver, AnthropicSsePipeline, SseStep,
+};
 use crate::providers::{Provider, ProviderOutput};
 
 pub struct OpenAiCompatProvider {
@@ -59,6 +62,18 @@ pub struct OpenAiCompatProvider {
     /// config block; the default is the empty identity, i.e. the global
     /// User-Agent applies and nothing else is sent.
     identity: OutboundIdentity,
+}
+
+#[cfg(test)]
+struct OpenAiCompatProviderTestInit {
+    name: String,
+    api_base: String,
+    api_key: SecretString,
+    model_rewrite: HashMap<String, String>,
+    routing: Option<ProviderRouting>,
+    reasoning_echo: bool,
+    force_openrouter: bool,
+    http: reqwest::Client,
 }
 
 impl OpenAiCompatProvider {
@@ -191,16 +206,17 @@ impl OpenAiCompatProvider {
     /// `true`, the gate permits injection regardless of `api_base`;
     /// when `false`, the gate suppresses injection.
     #[cfg(test)]
-    fn new_for_test(
-        name: String,
-        api_base: String,
-        api_key: SecretString,
-        model_rewrite: HashMap<String, String>,
-        routing: Option<ProviderRouting>,
-        reasoning_echo: bool,
-        force_openrouter: bool,
-        http: reqwest::Client,
-    ) -> Result<Self> {
+    fn new_for_test(init: OpenAiCompatProviderTestInit) -> Result<Self> {
+        let OpenAiCompatProviderTestInit {
+            name,
+            api_base,
+            api_key,
+            model_rewrite,
+            routing,
+            reasoning_echo,
+            force_openrouter,
+            http,
+        } = init;
         let api_base = api_base.trim_end_matches('/').to_string();
         Ok(Self {
             name,
@@ -348,22 +364,8 @@ impl Provider for OpenAiCompatProvider {
         &self.name
     }
 
-    fn can_serve_model(&self, model: &str) -> bool {
-        // Empty rewrite table means "this provider exposes its own model
-        // catalog — pass the name through verbatim". A non-empty table
-        // is an explicit allow-list; the proxy must not forward names
-        // that aren't in it, because doing so produces a misleading 400
-        // from the upstream and breaks the fallback chain — see fix-R11.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
-    }
-
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<serde_json::Value>> {
@@ -383,32 +385,7 @@ impl Provider for OpenAiCompatProvider {
             return None;
         }
         let body: serde_json::Value = resp.json().await.ok()?;
-        let data = body.get("data")?.as_array()?;
-        Some(
-            data.iter()
-                .filter_map(|entry| {
-                    let id = entry.get("id")?.as_str()?;
-                    let display_name = entry
-                        .get("display_name")
-                        .or_else(|| entry.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(id);
-                    // Upstream `owned_by` is passed through verbatim (the
-                    // handler fills in `owned_by` with the configured
-                    // provider name); no type-label fallback here.
-                    let mut out = serde_json::json!({
-                        "id": id,
-                        "object": "model",
-                        "created": entry.get("created").and_then(|v| v.as_i64()).unwrap_or(0),
-                        "display_name": display_name,
-                    });
-                    if let Some(owned_by) = entry.get("owned_by").and_then(|v| v.as_str()) {
-                        out["upstream_owned_by"] = serde_json::Value::String(owned_by.to_string());
-                    }
-                    Some(out)
-                })
-                .collect(),
-        )
+        crate::providers::normalize_model_list(&body)
     }
 
     async fn complete(
@@ -634,7 +611,7 @@ impl Provider for OpenAiCompatProvider {
     /// the `response_format` downgrade retry below, and the per-request
     /// outbound identity. The reasoning-echo strip does not apply: a
     /// Responses request has no assistant `reasoning_content` history to
-    /// strip (D13).
+    /// strip.
     async fn responses_complete(
         &self,
         req: &crate::responses::ResponsesRequest,
@@ -858,16 +835,7 @@ impl Provider for OpenAiCompatProvider {
                 return Err(ProxyError::Upstream { status: 502, body: text });
             }
         };
-        // A real completion wins: some aggregators attach an informational
-        // `error` object beside valid `choices`. Only a body with no
-        // `choices` can be an error envelope / contract violation.
-        if value.get("choices").and_then(Value::as_array).is_some() {
-            return Ok(crate::providers::ChatOutput::Json(value));
-        }
-        if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream { status: 400, body: text });
-        }
-        Err(ProxyError::Upstream { status: 502, body: text })
+        crate::providers::classify_chat_completion_response(value, text)
     }
 
     /// Streaming twin of [`Self::chat_complete`]: the upstream already
@@ -914,13 +882,8 @@ impl Provider for OpenAiCompatProvider {
     }
 }
 
-/// Adapter: reads an OpenAI SSE byte stream and emits Anthropic SSE byte stream.
-pub struct OpenAiSseToAnthropic<S> {
-    inner: S,
+struct ChatSsePipeline {
     translator: Option<crate::conversion::stream::StreamTranslator>,
-    pending: BytesMut,
-    finished: bool,
-    output_buffer: VecDeque<Bytes>,
     /// The value of `server.expose_upstream_details` (default `true`).
     ///
     /// When the upstream sends `{"error":{...}}` inside a 200 SSE stream, this
@@ -930,21 +893,113 @@ pub struct OpenAiSseToAnthropic<S> {
     expose_upstream_details: bool,
 }
 
+impl ChatSsePipeline {
+    fn new(model: &str) -> Self {
+        Self {
+            translator: Some(crate::conversion::stream::StreamTranslator::new(
+                make_message_id(),
+                model,
+            )),
+            expose_upstream_details: true,
+        }
+    }
+
+    fn set_expose_upstream_details(&mut self, expose: bool) {
+        self.expose_upstream_details = expose;
+    }
+}
+
+impl AnthropicSsePipeline for ChatSsePipeline {
+    fn on_data(&mut self, payload: &str, out: &mut VecDeque<Bytes>) -> SseStep {
+        if payload == "[DONE]" {
+            if let Some(mut t) = self.translator.take() {
+                for ev in t.finalize() {
+                    out.push_back(encode_anthropic_event(&ev));
+                }
+            }
+            return SseStep::Stop;
+        }
+        let parsed = match serde_json::from_str::<Value>(payload) {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::debug!(
+                    "skipping malformed SSE line: {} ({e})",
+                    crate::util::summarize_for_log(payload, "<empty payload>")
+                );
+                return SseStep::Continue;
+            }
+        };
+        // `chat_stream_error` recognises every in-stream error
+        // shape: a nested object, a bare string (`{"error":"..."}`),
+        // a top-level `{"type":"error",...}` and vLLM's
+        // `{"object":"error",...}`. The old `looks_like_error_envelope`
+        // check required an object-valued `error`, so the other
+        // shapes fell through to the ChatChunk parse (every field
+        // defaults) and finished as a successful empty response.
+        if let Some((message, _code)) = chat_stream_error(&parsed) {
+            // `expose_upstream_details=false` keeps upstream text from the client
+            // (this frame is Ok(bytes), invisible to the server-level handling).
+            let message = if self.expose_upstream_details {
+                message
+            } else {
+                crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
+            };
+            let event = StreamEvent::Error {
+                error: serde_json::json!({
+                    "type": "upstream_error",
+                    "message": message,
+                }),
+            };
+            out.push_back(encode_anthropic_event(&event));
+            self.translator.take();
+            return SseStep::Stop;
+        }
+        match serde_json::from_value::<crate::openai::ChatChunk>(parsed) {
+            Ok(c) => {
+                if c.extra.get("x-opencode-type").is_some() {
+                    tracing::trace!(
+                        extra = %c.extra,
+                        "absorbing upstream metadata line (not a ChatChunk)"
+                    );
+                }
+                if let Some(t) = self.translator.as_mut() {
+                    for ev in t.push_chunk(&c) {
+                        out.push_back(encode_anthropic_event(&ev));
+                    }
+                }
+                SseStep::Continue
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "skipping malformed SSE line: {} ({e})",
+                    crate::util::summarize_for_log(payload, "<empty payload>")
+                );
+                SseStep::Continue
+            }
+        }
+    }
+
+    fn on_eof(&mut self, out: &mut VecDeque<Bytes>) {
+        if let Some(mut t) = self.translator.take() {
+            for ev in t.finalize() {
+                out.push_back(encode_anthropic_event(&ev));
+            }
+        }
+    }
+}
+
+/// Adapter: reads an OpenAI SSE byte stream and emits Anthropic SSE byte stream.
+pub struct OpenAiSseToAnthropic<S> {
+    driver: AnthropicSseDriver<S, ChatSsePipeline>,
+}
+
 impl<S> OpenAiSseToAnthropic<S>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
     pub fn new(inner: S, model: &str) -> Self {
         Self {
-            inner,
-            translator: Some(crate::conversion::stream::StreamTranslator::new(
-                make_message_id(),
-                model,
-            )),
-            pending: BytesMut::new(),
-            finished: false,
-            output_buffer: VecDeque::new(),
-            expose_upstream_details: true,
+            driver: AnthropicSseDriver::new(inner, ChatSsePipeline::new(model)),
         }
     }
 
@@ -954,99 +1009,10 @@ where
     /// longer carry upstream text; they use `ProxyError::GENERIC_UPSTREAM_MESSAGE`.
     /// The default (`true`) leaves the wire bytes unchanged, character for character.
     pub fn with_expose_upstream_details(mut self, expose: bool) -> Self {
-        self.expose_upstream_details = expose;
+        self.driver
+            .pipeline_mut()
+            .set_expose_upstream_details(expose);
         self
-    }
-
-    fn encode(ev: &StreamEvent) -> Bytes {
-        let payload = serde_json::to_string(ev).unwrap_or_default();
-        Bytes::from(format!("event: {}\ndata: {}\n\n", event_name(ev), payload))
-    }
-
-    fn process_lines(&mut self) {
-        // Drain complete `\n`-terminated lines and feed to translator.
-        loop {
-            let Some(pos) = self.pending.iter().position(|&b| b == b'\n') else {
-                break;
-            };
-            let line_bytes = self.pending.split_to(pos);
-            self.pending.advance(1); // consume the '\n'
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim_end_matches('\r');
-            let Some(rest) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.trim();
-            if payload.is_empty() {
-                continue;
-            }
-            if payload == "[DONE]" {
-                if let Some(mut t) = self.translator.take() {
-                    for ev in t.finalize() {
-                        self.output_buffer.push_back(Self::encode(&ev));
-                    }
-                }
-                self.finished = true;
-                return;
-            }
-            let parsed = match serde_json::from_str::<Value>(payload) {
-                Ok(value) => value,
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping malformed SSE line: {} ({e})",
-                        crate::util::summarize_for_log(payload, "<empty payload>")
-                    );
-                    continue;
-                }
-            };
-            // `chat_stream_error` recognises every in-stream error
-            // shape: a nested object, a bare string (`{"error":"..."}`),
-            // a top-level `{"type":"error",...}` and vLLM's
-            // `{"object":"error",...}`. The old `looks_like_error_envelope`
-            // check required an object-valued `error`, so the other
-            // shapes fell through to the ChatChunk parse (every field
-            // defaults) and finished as a successful empty response.
-            if let Some((message, _code)) = chat_stream_error(&parsed) {
-                // `expose_upstream_details=false` keeps upstream text from the client
-                // (this frame is Ok(bytes), invisible to the server-level handling).
-                let message = if self.expose_upstream_details {
-                    message
-                } else {
-                    crate::error::ProxyError::GENERIC_UPSTREAM_MESSAGE.to_string()
-                };
-                let event = StreamEvent::Error {
-                    error: serde_json::json!({
-                        "type": "upstream_error",
-                        "message": message,
-                    }),
-                };
-                self.output_buffer.push_back(Self::encode(&event));
-                self.translator.take();
-                self.finished = true;
-                return;
-            }
-            match serde_json::from_value::<crate::openai::ChatChunk>(parsed) {
-                Ok(c) => {
-                    if c.extra.get("x-opencode-type").is_some() {
-                        tracing::trace!(
-                            extra = %c.extra,
-                            "absorbing upstream metadata line (not a ChatChunk)"
-                        );
-                    }
-                    if let Some(t) = self.translator.as_mut() {
-                        for ev in t.push_chunk(&c) {
-                            self.output_buffer.push_back(Self::encode(&ev));
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "skipping malformed SSE line: {} ({e})",
-                        crate::util::summarize_for_log(payload, "<empty payload>")
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1057,60 +1023,7 @@ where
     type Item = Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(b) = self.output_buffer.pop_front() {
-            return Poll::Ready(Some(Ok(b)));
-        }
-        if self.finished {
-            return Poll::Ready(None);
-        }
-
-        loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    self.pending.extend_from_slice(&chunk);
-                    self.process_lines();
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    if self.finished {
-                        return Poll::Ready(None);
-                    }
-                    // No events yet — keep reading.
-                    continue;
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    self.finished = true;
-                    return Poll::Ready(Some(Err(ProxyError::Http(e))));
-                }
-                Poll::Ready(None) => {
-                    // EOF: close translator if not already.
-                    if let Some(mut t) = self.translator.take() {
-                        for ev in t.finalize() {
-                            self.output_buffer.push_back(Self::encode(&ev));
-                        }
-                    }
-                    self.finished = true;
-                    if let Some(b) = self.output_buffer.pop_front() {
-                        return Poll::Ready(Some(Ok(b)));
-                    }
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-fn event_name(ev: &StreamEvent) -> &'static str {
-    match ev {
-        StreamEvent::MessageStart { .. } => "message_start",
-        StreamEvent::ContentBlockStart { .. } => "content_block_start",
-        StreamEvent::Ping => "ping",
-        StreamEvent::ContentBlockDelta { .. } => "content_block_delta",
-        StreamEvent::ContentBlockStop { .. } => "content_block_stop",
-        StreamEvent::MessageDelta { .. } => "message_delta",
-        StreamEvent::MessageStop => "message_stop",
-        StreamEvent::Error { .. } => "error",
+        Pin::new(&mut self.driver).poll_next(cx)
     }
 }
 
@@ -1338,6 +1251,7 @@ mod tests {
     use super::*;
     use crate::expect_variant;
     use crate::openai::{ChatTool, FunctionCall, FunctionDef, ToolCall, UserContent};
+    use crate::providers::sse::anthropic_event_name as event_name;
     use crate::secrets::secret_string;
     use futures_util::{stream, StreamExt};
     use serde_json::json;
@@ -1345,7 +1259,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Wire-level matcher + wire fixtures shared with openai_responses
-    /// (PR-10 consolidated them into crate::test_support).
+    /// (consolidated into crate::test_support).
     use crate::test_support::{
         cache_request_with, chat_response, openai_request as request, JsonFieldAbsent,
     };
@@ -2051,7 +1965,7 @@ mod tests {
     #[test]
     fn can_serve_model_accepts_anything_when_rewrite_is_empty() {
         // An empty model_rewrite means "this provider exposes its own
-        // model catalog; pass names through verbatim" — see fix-R11.
+        // model catalog; pass names through verbatim".
         let p = provider_with_rewrite(HashMap::new());
         assert!(p.can_serve_model("any-random-name"));
         assert!(p.can_serve_model("claude-sonnet-4.5"));
@@ -2257,7 +2171,7 @@ mod tests {
             .unwrap();
     }
 
-    /// T19: P1-4 — the openai_compat SSE malformed-line debug log uses
+    /// The openai_compat SSE malformed-line debug log uses
     /// `crate::util::summarize_for_log` so an HTML error page (e.g.
     /// Copilot 502) does not dump a full document into the log output.
     #[test]
@@ -2690,7 +2604,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_strips_and_retries() {
-        // C1: first 400 (reasoning_content wording) + second 200 → the proxy
+        // First 400 (reasoning_content wording) + second 200 → the proxy
         // strips the reasoning signals from the SAME request and retries once
         // (wiremock expect(2)). The retried body must keep the full message
         // structure (3 messages, assistant content == "previous answer", user
@@ -2771,11 +2685,11 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_surfaces_second_attempt_body() {
-        // C2: both attempts return the reasoning-echo 400. The proxy strips
+        // Both attempts return the reasoning-echo 400. The proxy strips
         // and retries exactly once (expect(2)), then surfaces the SECOND
         // attempt's raw body verbatim — not the first, not a friendly
         // envelope. The retried body is captured and asserted with the same
-        // "only reasoning signals stripped" checks as C1.
+        // "only reasoning signals stripped" checks.
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let captured_for_responder = captured.clone();
@@ -2850,7 +2764,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_reasoning_echo_error_does_not_strip_non_reasoning_400() {
-        // C3: a non-reasoning 400 ("model not found") on a request that DOES
+        // A non-reasoning 400 ("model not found") on a request that DOES
         // carry reasoning_effort must NOT trigger strip-and-retry — the
         // two-substring gate rejects it — so the upstream is hit exactly once
         // (expect(1)) and the raw body passes through verbatim.
@@ -2888,7 +2802,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_success_path_with_reasoning_effort_unchanged() {
-        // C4: a plain 200 success on a thinking request keeps the existing
+        // A plain 200 success on a thinking request keeps the existing
         // behavior — exactly one request, reasoning_effort present on the
         // wire, normal response conversion. Strip-and-retry must not fire on
         // a success.
@@ -3192,7 +3106,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_downgrades_and_retries() {
-        // G1: first 400 (response_format ... unavailable) + second 200 → the
+        // First 400 (response_format ... unavailable) + second 200 → the
         // proxy downgrades `response_format` from json_schema to json_object
         // and retries once (wiremock expect(2)). The retried body must keep
         // the full message structure and carry the new response_format.
@@ -3260,7 +3174,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_surfaces_second_attempt_body() {
-        // G2: both attempts return the response_format 400. The proxy
+        // Both attempts return the response_format 400. The proxy
         // downgrades and retries exactly once (expect(2)), then surfaces
         // the SECOND attempt's body verbatim — not the first.
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3332,7 +3246,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_response_format_error_does_not_retry_other_400() {
-        // G3: a non-matching 400 (no "response_format" / no "unavailable"
+        // A non-matching 400 (no "response_format" / no "unavailable"
         // substring) must NOT trigger the downstream retry — the
         // two-substring gate rejects it. Wiremock counter == 1, raw body
         // passes through verbatim.
@@ -3370,7 +3284,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_both_reasoning_echo_and_format_downgrade_cascade() {
-        // G4: a request carrying BOTH thinking history AND json_schema
+        // A request carrying BOTH thinking history AND json_schema
         // format hits a 400 with reasoning_echo wording first, then a
         // 400 with response_format wording, then 200. The retry loop must
         // cascade: strip reasoning → downgrade response_format → succeed.
@@ -3653,16 +3567,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3686,16 +3600,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "deepseek-proxy".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            false, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "deepseek-proxy".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3712,8 +3626,8 @@ mod tests {
     /// that would 400 the strict upstream. Empty-list case is covered
     /// by `complete_omits_provider_field_on_non_openrouter_api_base`
     /// above; this test exercises the *non-empty* list specifically.
-    /// (Plan: "non-empty + non-OpenRouter host → no injection + startup
-    /// warn"; we assert the wire-side guarantee directly.)
+    /// (non-empty + non-OpenRouter host → no injection + startup warn;
+    /// this test asserts the wire-side guarantee directly.)
     #[tokio::test]
     async fn complete_omits_provider_when_nonempty_and_not_openrouter() {
         let server = MockServer::start().await;
@@ -3728,16 +3642,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "deepseek-proxy".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]), // non-empty list
-            false,
-            false, // force_openrouter=false → gate suppresses injection
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "deepseek-proxy".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3760,16 +3674,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            true, // force_openrouter (even so, empty list means no injection)
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3781,8 +3695,8 @@ mod tests {
     /// `provider_ignore` must survive the strip-and-retry loop: when
     /// the upstream first 400s on reasoning-echo wording and then 200s,
     /// the second attempt's body must still carry
-    /// `provider: {ignore:[…]}`. (Tests the plan's §6.1 guarantee that
-    /// the retry downgrades don't clear `extra` keys.)
+    /// `provider: {ignore:[…]}`. Retry downgrades must not clear
+    /// `extra` keys.
     #[tokio::test]
     async fn complete_provider_ignore_survives_reasoning_strip_retry() {
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3807,16 +3721,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -3850,7 +3764,7 @@ mod tests {
     /// rewrites `extra.response_format` from json_schema to
     /// json_object, but must not touch `extra.provider` — otherwise
     /// the retry request loses the ignore list and OpenRouter routes
-    /// to the excluded backend on the second attempt. (Plan §5.2.)
+    /// to the excluded backend on the second attempt.
     #[tokio::test]
     async fn complete_provider_ignore_survives_response_format_downgrade_retry() {
         let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
@@ -3882,16 +3796,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         // Build a request that exercises the response_format downgrade
@@ -3949,16 +3863,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure", "Together"], &[]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure", "Together"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -4013,8 +3927,7 @@ mod tests {
     // `provider_allow` is the allowlist half of the same `provider` object
     // `provider_ignore` writes (OpenRouter's wire field is `only`). Both
     // lists are forwarded verbatim into ONE `provider` key; the proxy
-    // never computes their intersection locally. See
-    // plans/openrouter-provider-allow-plan.md §1.4 for why.
+    // never computes their intersection locally.
 
     /// `provider_allow` + `is_openrouter=true` → wire body carries
     /// `provider: {only: [...]}`.
@@ -4031,16 +3944,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true, // force_openrouter
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4071,16 +3984,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra", "Together"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra", "Together"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4130,19 +4043,19 @@ mod tests {
             "CoreWeave".to_string(),
             "Phala".to_string(),
         ];
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            Some(ProviderRouting {
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: Some(ProviderRouting {
                 only: Some(allow.clone()),
                 ..Default::default()
             }),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4185,16 +4098,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&["Azure"], &[]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &[]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4224,16 +4137,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            None,
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4257,16 +4170,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            false, // force_openrouter = false → gate suppresses injection
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4302,16 +4215,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra", "Together"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra", "Together"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let _ = provider
@@ -4364,16 +4277,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let req: MessagesRequest = serde_json::from_value(json!({
@@ -4424,16 +4337,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            server.uri(),
-            secret_string("key"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: server.uri(),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let output = provider
@@ -4455,16 +4368,16 @@ mod tests {
     #[test]
     fn inject_provider_routing_merges_allow_and_ignore_into_one_object() {
         // Both lists set → one object with both keys.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&["Azure"], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&["Azure"], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
@@ -4474,32 +4387,32 @@ mod tests {
         );
 
         // Allow only → no `ignore` key.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
         assert_eq!(req.extra["provider"], json!({"only": ["DeepInfra"]}));
 
         // Both empty → no `provider` key at all.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            None,
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: None,
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         p.inject_provider_routing(&mut req);
@@ -4509,16 +4422,16 @@ mod tests {
         );
 
         // `extra: Value::Null` → defensive no-op, no panic.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = Value::Null;
@@ -4532,16 +4445,16 @@ mod tests {
     /// pre-existing object untouched.
     #[test]
     fn inject_provider_routing_replaces_an_existing_provider_object() {
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = json!({"provider": {"only": ["ClientChoice"], "sort": "latency"}});
@@ -4553,16 +4466,16 @@ mod tests {
         );
 
         // Gate OFF → the pre-existing object is left alone.
-        let p = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            "https://example.test/v1".to_string(),
-            secret_string("k"),
-            HashMap::new(),
-            routing(&[], &["DeepInfra"]),
-            false,
-            false,
-            reqwest::Client::new(),
-        )
+        let p = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: "https://example.test/v1".to_string(),
+            api_key: secret_string("k"),
+            model_rewrite: HashMap::new(),
+            routing: routing(&[], &["DeepInfra"]),
+            reasoning_echo: false,
+            force_openrouter: false,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
         let mut req = minimal_chat_request();
         req.extra = json!({"provider": {"only": ["ClientChoice"]}});
@@ -5186,16 +5099,16 @@ data: [DONE]\n\n";
             ignore: Some(vec!["Azure".to_string()]),
             ..Default::default()
         };
-        let provider = OpenAiCompatProvider::new_for_test(
-            "p".to_string(),
-            format!("{}/v1/", server.uri()),
-            secret_string("key"),
-            HashMap::new(),
-            Some(routing),
-            false,
-            true,
-            reqwest::Client::new(),
-        )
+        let provider = OpenAiCompatProvider::new_for_test(OpenAiCompatProviderTestInit {
+            name: "p".to_string(),
+            api_base: format!("{}/v1/", server.uri()),
+            api_key: secret_string("key"),
+            model_rewrite: HashMap::new(),
+            routing: Some(routing),
+            reasoning_echo: false,
+            force_openrouter: true,
+            http: reqwest::Client::new(),
+        })
         .unwrap();
 
         let mut raw = chat_body("m");

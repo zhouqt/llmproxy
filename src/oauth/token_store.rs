@@ -16,8 +16,7 @@ use crate::oauth::token_crypto::{open, parse_key, seal, seal_migrated, TokenEnve
 /// has no `Serialize` impl at all (secrecy gates `Serialize` behind an
 /// opt-in marker trait that `str` cannot implement), so persisting a
 /// secret would require hand-writing a serializer that emits the real
-/// bytes anyway (see the audit note in
-/// plans/fix-security-audit-2026-10-25.md, phase 2).
+/// bytes anyway.
 ///
 /// What we seal instead is the *log face*: `Debug` is hand-written below
 /// so that a `{:?}` of anything holding tokens can never print them.

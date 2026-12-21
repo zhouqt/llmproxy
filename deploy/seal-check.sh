@@ -25,35 +25,12 @@
 #     2  the seal directory or the tooling is missing
 set -eu
 
-PARENT=0x81000001
-PCR_LIST="sha256:0,7"
-
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+. "$SELF_DIR/pcr-lib.sh"
 SEAL=${1:-$SELF_DIR/secrets/seal}
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-
-# The current values of the PCRs the policy is bound to, normalized to
-# one "sha256:<index>=<hex>" line per PCR. tpm2_pcrread prints a
-# different layout in different tpm2-tools releases, so the values are
-# normalized before they are compared with the recorded ones.
-current_pcrs() {
-    command -v tpm2_pcrread > /dev/null 2>&1 || return 0
-    tpm2_pcrread "$PCR_LIST" 2>/dev/null | awk '
-        {
-            if (match($0, /0x[0-9A-Fa-f]+/)) {
-                val = substr($0, RSTART, RLENGTH)
-                pre = substr($0, 1, RSTART - 1)
-                if (match(pre, /[0-9]+[ \t]*[:=]?[ \t]*$/)) {
-                    idx = substr(pre, RSTART, RLENGTH)
-                    gsub(/[^0-9]/, "", idx)
-                    printf "sha256:%s=%s\n", idx, tolower(val)
-                }
-            }
-        }
-    ' | sort
-}
 
 fail() {
     echo "FAIL: $1" >&2

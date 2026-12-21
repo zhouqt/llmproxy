@@ -3,8 +3,8 @@
 Part of the [architecture index](../architecture.md).
 
 
-See `plans/harden-cargo-deps.md` for the experiments behind these and
-`docs/build-integrity.md` for what is enforced vs. what only reports.
+See `docs/build-integrity.md` for the experiments behind these and what is
+enforced vs. what only reports.
 
 Three facts that are easy to get wrong, so they are written down:
 

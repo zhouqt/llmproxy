@@ -117,6 +117,13 @@ jobs:
       - name: Test
         run: cargo test --offline --locked --lib --bins --tests
 
+      # The selected lints in Cargo.toml `[lints.clippy]` are denied;
+      # the rest of the pre-existing clippy baseline stays advisory.
+      - name: Clippy (selected lints)
+        run: |
+          rustup component add clippy
+          cargo clippy --offline --locked --all-targets
+
       # The canary lives in its own workspace, so the repo-wide
       # `cargo fmt --all` does not reach it. This one IS clean, so it is
       # a real gate.

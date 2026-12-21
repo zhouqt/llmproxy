@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::state::AppState;
 
 /// Length of the fixed window over which failed authentication attempts
-/// are counted (audit L7).
+/// are counted.
 pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
 /// How many failed attempts are answered with 401 inside one window;
@@ -48,7 +48,7 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
             next.run(req).await
         }
         _ => {
-            // Audit L7: guessing the key must not be free. Failures share
+            // Guessing the key must not be free. Failures share
             // one in-process fixed window; once [`AUTH_FAILURE_LIMIT`] is
             // exceeded, further bad attempts get 429 + Retry-After instead
             // of 401. Valid tokens never touch the limiter (arm above), and
@@ -131,8 +131,8 @@ fn is_systemone_route(path: &str) -> bool {
 
 /// Per-process fixed-window counter of failed authentication attempts.
 ///
-/// Deliberately in-process only (audit L7 is about making online
-/// brute-force *slow*, not about multi-replica accounting): the proxy
+/// Deliberately in-process only: it makes online
+/// brute-force *slow*, not multi-replica accounting. The proxy
 /// runs as a single podman container in deployment, and a shared store
 /// would add a failure mode to every authenticated request for little
 /// gain. Successful authentications never touch this limiter, and with
@@ -215,9 +215,9 @@ impl AuthRateLimiter {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    // Hash both sides before comparing (audit L3): the raw loop used to
-    // return early on a length mismatch, which leaks the expected API
-    // key's length through timing. SHA-256 digests are always 32 bytes,
+    // Hash both sides before comparing: comparing raw bytes would return
+    // early on a length mismatch, which leaks the expected API key's
+    // length through timing. SHA-256 digests are always 32 bytes,
     // so the comparison below has no length-dependent branch at all, and
     // SHA-256 collision resistance makes the extra step invisible to
     // correct-token traffic. `ring` is already a direct dependency (it
@@ -246,9 +246,8 @@ mod tests {
 
     #[test]
     fn constant_time_eq_has_no_length_shortcut() {
-        // Audit L3: unequal lengths must still yield `false`, but through
-        // the same 32-byte digest comparison as every other input — the
-        // historical early `return false` on a length mismatch is gone.
+        // Unequal lengths must still yield `false` through the same
+        // 32-byte digest comparison as every other input.
         assert!(!constant_time_eq(b"", b"a"));
         assert!(!constant_time_eq(b"a", b""));
         assert!(!constant_time_eq(&[0u8; 64], &[0u8; 65]));

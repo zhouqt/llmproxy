@@ -45,7 +45,7 @@ services:
       # is secret, and the mount is noexec/nosuid/nodev.
       - /tmp:rw,noexec,nosuid,nodev,size=4m
 
-    # Hardening (security audit L5): the proxy is a self-contained Rust
+    # Hardening: the proxy is a self-contained Rust
     # binary that needs no privileges beyond its bind-mounts, the TPM
     # device, and the two tmpfs mounts above.
     # - read_only: an exploited process cannot persist a payload or

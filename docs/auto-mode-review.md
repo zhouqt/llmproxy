@@ -1,9 +1,7 @@
 # Auto mode server-side review (`auto_mode_review`)
 
 This document explains how llmproxy answers Claude Code auto mode's safety review requests on
-behalf of the upstream backend. For the design background and all empirical findings see
-`plans/20261214-140848-feat-auto-mode-review.md` (working notes, not committed); this document is
-the operator-facing reference.
+behalf of the upstream backend, and is the operator-facing reference.
 
 ## Background
 
@@ -64,9 +62,12 @@ The classifier uses the two-stage templates captured from the client (`classifie
   only one round trip.
 - `mode: per_action`: keeps the client's original protocol — each `tool_use` block runs the
   two-stage classifier **separately**; the template reviews only the last transcript entry, with
-  earlier pending calls carried as context lines; all pending calls run sequentially, sharing one
-  total review budget (`timeout_ms`), and any remaining actions after it is exhausted are
-  directly `unavailable`.
+  earlier pending calls carried as context lines; up to 4 eligible actions of the same request
+  run concurrently (`PER_ACTION_CLASSIFIER_CONCURRENCY`), sharing one absolute total review
+  budget (`timeout_ms`), and actions not yet finished or not yet started when it is exhausted
+  become directly `unavailable`. Stage 2 is entered only after an action's stage 1 completes,
+  based on its result; verdicts are written into output slots in original action order, so
+  completion order does not affect verdict output order.
 
 The transcript the classifier sees is the recent tail of the session, truncated from oldest to
 newest per `transcript_max_bytes`; when the last line alone exceeds the budget it is truncated on
@@ -95,7 +96,7 @@ Top-level block (off by default):
 ```yaml
 auto_mode_review:
   enabled: true
-  # mode: batched               # batched (default: one call judges all) | per_action (two-stage, one by one)
+  # mode: batched               # batched (default: one call judges all) | per_action (two-stage per action, up to 4 concurrent)
   # timeout_ms: 8000            # total budget for the whole review (all pending calls), 1..=600000
   # max_verdicts: 16            # max tool_use blocks reviewed per request
   # transcript_max_bytes: 32768 # transcript tail byte cap
@@ -126,6 +127,20 @@ Key points:
   in the whole chain is available, every action is `unavailable`, which is not an error.
 - Review calls go through the provider's normal outbound path: existing adjustments such as
   `thinking` injection, identity headers and the OpenRouter `provider` block all apply.
+- The classifier request is assembled by the proxy itself and **does not inherit** the main
+  request's `thinking` / `output_config` (those are tiers the client picked for the main model),
+  nor does it fall on the upstream's default reasoning tier: Anthropic-dialect providers
+  (`type: anthropic`, or a gateway with an `anthropic:` side) determine their posture from that
+  provider's own `thinking_when_absent` policy — `disabled` turns thinking off, `effort_low`
+  pins the lowest effort the backend accepts (MiniMax forces thinking on and rejects
+  `thinking:{"type":"disabled"}`, and low is the lowest tier it offers), `omit` leaves it
+  untouched; providers speaking only the OpenAI dialect (`github_copilot`, `openai_compat`,
+  `openai_responses`, a gateway with only an `openai:` side) have no such policy, so the proxy
+  explicitly pins `output_config.effort = "low"`, which the conversion layer turns into
+  `reasoning_effort: "low"`. Not `none`: o-series / gpt-5 / Kimi K3 reject `none` outright, and
+  MiniMax rejects it too ("requires adaptive thinking"). If upstream answers 400 and names
+  effort / `output_config`, the proxy strips the field it pinned and retries once (same rule as
+  the fallback for provider self-injected parameters: only the proxy's own field is stripped).
 - Privacy surface: review sends the (truncated) session tail to that provider's classifier
   model. If that model is not the same upstream as the main model, session content flows to one
   more upstream — a decision made explicitly in the provider entry.
@@ -155,9 +170,32 @@ Key points:
   table: cooldown earned by a classifier call is recorded under the provider name and affects
   that provider's main traffic as well (by design: it is the same account's quota). Review has
   no client-visible error path — every failure converges to `unavailable`.
-- Each classifier call records one `/admin/usage` line (Outcome::Success) and emits one INFO log
-  `auto mode classifier call completed` (provider, model, elapsed); when the whole chain is
-  abandoned one WARN is emitted.
+- Each classifier call records one `/admin/usage` line (Outcome::Success) and emits one DEBUG
+  log `auto mode classifier call completed` (model, mode, stage, action_id, provider,
+  classifier_model, input/output/total tokens, prompt/output bytes, elapsed_ms); intermediate
+  streaming review transitions (stopping at `message_delta` to begin review, passthrough of
+  non-intercepted frames) are DEBUG too; when a single call produces no verdict, the per-action
+  explanation is likewise DEBUG (a whole-chain failure is separately explained by the terminal
+  WARN). When the whole chain is abandoned one WARN is emitted, listing model, attempts,
+  failed_providers, skipped (including deterministically rejected providers and scrubbed
+  errors), deadline_expired, last_error; the deadline suffix in skipped distinguishes three
+  ways the budget can run out: `:deadline` (budget already spent when it was that provider's
+  turn, not dispatched), `:deadline_wait` (budget spent while waiting for a rate-limit ticket,
+  never reached upstream), `:deadline_call` (an in-flight upstream call was cut by the budget).
+  At the end of each review a DEBUG line `auto mode review completed` summarizes
+  actions/eligible/allowed/flagged/unavailable plus the
+  over_budget/empty_id/incomplete_input/dispatch_failed/parse_failed/deadline_expired/
+  missing_id counts; a batched reply with a missing id or unparseable content, an unparseable
+  per-action stage reply, an expired deadline, and a streaming `tool_use` argument parse
+  failure or missing `content_block_stop` each also emit a WARN naming which actions therefore
+  became `unavailable`. With concurrent reviews these DEBUG records interleave in call
+  completion order. In other words, at the default INFO level auto mode leaves only WARN
+  (anomalies and degradation); normal review detail requires `RUST_LOG=llmproxy=debug`.
+- Concurrent `per_action` calls reuse the existing concurrency-safety machinery: the provider's
+  `rate_limit` RPM/TPM/concurrency slots are still shared by all calls, and each call settles or
+  releases its ticket independently; multiple failures writing the same provider cooldown at
+  once are recorded with the existing last-writer-wins semantics, with no new shared mutable
+  state introduced.
 
 ## Known limitations and follow-ups
 

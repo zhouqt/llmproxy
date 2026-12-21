@@ -69,15 +69,15 @@ pub struct ResponsesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningConfig>,
     /// OpenAI Responses-API `store` flag. **Deliberately never set by the
-    /// request translator** (PR-3: keep OpenAI's default `store: true`
-    /// rather than opt the user out) — `None` keeps the field absent from
+    /// request translator** (keep OpenAI's default `store: true` rather
+    /// than opt the user out) — `None` keeps the field absent from
     /// the wire. Modeled so a future `provider.store_default` knob can
     /// inject `Some(_)` without a wire-type change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
-    /// PR-7: OpenAI `service_tier` (top-level Responses-API field).
-    /// Forwarded from Anthropic `service_tier` per plan v0.7 mapping
-    /// (auto→auto same-value passthrough; standard_only dropped).
+    /// OpenAI `service_tier` (top-level Responses-API field).
+    /// Forwarded from Anthropic `service_tier` (auto→auto same-value
+    /// passthrough; standard_only dropped).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     /// The inbound client's conversation id, lifted from the request
@@ -257,8 +257,7 @@ pub enum KnownInputItem {
         status: Option<String>,
     },
     /// Reference to a previously-produced item (reasoning, message,
-    /// function_call, etc.) by id. Spec `ItemReferenceParam.id` (v0.11
-    /// correction — earlier plan draft used `reference`; spec is `id`).
+    /// function_call, etc.) by id. Spec `ItemReferenceParam.id`.
     ItemReference {
         id: String,
     },
@@ -465,11 +464,10 @@ pub struct ResponsesUsage {
     pub input_tokens_details: Option<InputTokensDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens_details: Option<OutputTokensDetails>,
-    /// PR-7: upstream `service_tier` (auto/default/flex/scale/priority/
+    /// Upstream `service_tier` (auto/default/flex/scale/priority/
     /// fast) echoed back as an Anthropic `Usage.service_tier` string.
     /// Anthropic's response enum is standard/priority/batch; only
-    /// `priority` overlaps — the rest pass through unvalidated (plan
-    /// v0.12 P1-B).
+    /// `priority` overlaps — the rest pass through unvalidated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
 }
@@ -763,8 +761,7 @@ pub enum ResponsesStreamEvent {
         sequence_number: u64,
     },
     /// SSE event closing a refusal part with its full text. Spec field
-    /// name is `refusal` (not `text` — v0.12 audit correction, see
-    /// `docs/openai-api-spec.json`).
+    /// name is `refusal`, not `text`.
     #[serde(rename = "response.refusal.done")]
     ResponseRefusalDone {
         item_id: String,
@@ -786,7 +783,7 @@ pub enum ResponsesStreamEvent {
         sequence_number: u64,
     },
     /// Spec fields: `item_id`/`output_index`/`delta`/`sequence_number`
-    /// (no `content_index` — v0.12 audit).
+    /// (no `content_index`).
     #[serde(rename = "response.function_call_arguments.delta")]
     ResponseFunctionCallArgumentsDelta {
         item_id: String,
@@ -955,7 +952,7 @@ mod tests {
         assert_eq!(v["stream"], false);
     }
 
-    /// PR-3: the request translator never sets `store`, so the wire must
+    /// The request translator never sets `store`, so the wire must
     /// not carry the field — OpenAI's default `store: true` is preserved.
     #[test]
     fn responses_request_omits_store_field_by_default() {
@@ -966,7 +963,7 @@ mod tests {
         );
     }
 
-    /// PR-3 wire-only: an explicit `store: Some(true)` serializes the
+    /// Wire-only: an explicit `store: Some(true)` serializes the
     /// field. No code path injects `Some` yet (translator keeps None), so
     /// this is a wire-layer test, not an end-to-end injection test.
     #[test]
@@ -1067,7 +1064,7 @@ mod tests {
         }
     }
 
-    // ── PR-4 · reasoning stream events ─────────────────────────────────
+    // ── reasoning stream events ─────────────────────────────────
 
     #[test]
     fn reasoning_text_delta_decodes_with_defaults_for_optional_fields() {
@@ -1224,11 +1221,11 @@ mod tests {
         }
     }
 
-    // ── PR-5 · refusal + ResponseInputItem + ResponsesTool ─────────────
+    // ── refusal + ResponseInputItem + ResponsesTool ─────────────
 
-    /// PR-5: `Refusal {refusal}` content part deserializes from spec
+    /// `Refusal {refusal}` content part deserializes from spec
     /// shape `{"type":"refusal","refusal":"..."}`. Empty string is
-    /// permitted (field is required but may be empty — see plan v0.11).
+    /// permitted (field is required but may be empty).
     #[test]
     fn output_content_refusal_decodes_with_text() {
         let raw = json!({"type": "refusal", "refusal": "I cannot comply."});
@@ -1241,7 +1238,7 @@ mod tests {
         }
     }
 
-    /// PR-5: an empty refusal string still decodes (the spec requires
+    /// An empty refusal string still decodes (the spec requires
     /// the field but allows empty content).
     #[test]
     fn output_content_refusal_with_empty_string_deserializes() {
@@ -1253,7 +1250,7 @@ mod tests {
         }
     }
 
-    /// PR-5: `ResponseInputItem::Reasoning` round-trips with id + status;
+    /// `ResponseInputItem::Reasoning` round-trips with id + status;
     /// missing `summary` and `content` default to empty Vec.
     #[test]
     fn response_input_reasoning_round_trip() {
@@ -1280,7 +1277,7 @@ mod tests {
         }
     }
 
-    /// PR-5: `Reasoning` with no `summary` / `content` / `status` fields
+    /// `Reasoning` with no `summary` / `content` / `status` fields
     /// decodes (all are `#[serde(default)]`). Pin: this is what makes the
     /// wire tolerant to partial reasoning items.
     #[test]
@@ -1303,8 +1300,8 @@ mod tests {
         }
     }
 
-    /// PR-5: `ItemReference {id}` round-trips — v0.11 spec field is `id`,
-    /// not `reference`.
+    /// `ItemReference {id}` round-trips; the spec field is `id`, not
+    /// `reference`.
     #[test]
     fn response_input_item_reference_round_trip() {
         let item = ResponseInputItem::Known(KnownInputItem::ItemReference { id: "msg_x".into() });
@@ -1320,7 +1317,7 @@ mod tests {
         }
     }
 
-    /// PR-5: `ResponsesTool::Unknown` catches all tool types we don't
+    /// `ResponsesTool::Unknown` catches all tool types we don't
     /// explicitly model (e.g. `code_interpreter`, `mcp`, `image_gen`).
     #[test]
     fn responses_tool_unknown_round_trip() {
@@ -1336,7 +1333,7 @@ mod tests {
         assert_eq!(v, json!({"type": "unknown"}));
     }
 
-    /// PR-5: known `Function` tool round-trips; does NOT fall to `Unknown`.
+    /// Known `Function` tool round-trips; does NOT fall to `Unknown`.
     #[test]
     fn responses_tool_function_round_trip_does_not_fall_to_unknown() {
         let raw = json!({
@@ -1352,8 +1349,7 @@ mod tests {
         }
     }
 
-    /// PR-5: `web_search` (no `_preview` suffix) is now a first-class
-    /// variant — plan v0.11 acceptance target.
+    /// `web_search` (no `_preview` suffix) is a first-class variant.
     #[test]
     fn responses_tool_web_search_round_trip() {
         let raw = json!({"type": "web_search", "search_context_size": "high"});
@@ -1372,8 +1368,8 @@ mod tests {
         assert_eq!(v["type"], "web_search");
     }
 
-    /// PR-5: `web_search_preview` still parses as the `WebSearchPreview`
-    /// variant — keep both names supported per plan.
+    /// `web_search_preview` still parses as the `WebSearchPreview`
+    /// variant — keep both names supported.
     #[test]
     fn responses_tool_web_search_preview_round_trip() {
         let raw = json!({"type": "web_search_preview"});
@@ -1383,7 +1379,7 @@ mod tests {
         assert_eq!(v["type"], "web_search_preview");
     }
 
-    /// PR-5: `OutputItem::Reasoning` decodes with the same wire shape as
+    /// `OutputItem::Reasoning` decodes with the same wire shape as
     /// `ResponseInputItem::Reasoning` — spec is symmetric. Missing arrays
     /// default to empty.
     #[test]
@@ -1412,7 +1408,7 @@ mod tests {
         }
     }
 
-    /// PR-5: refusal SSE events decode with default-tolerant fields
+    /// Refusal SSE events decode with default-tolerant fields
     /// (Copilot may omit `content_index` / `sequence_number`).
     #[test]
     fn refusal_delta_event_decodes_with_defaults_for_optional_fields() {
@@ -1442,9 +1438,8 @@ mod tests {
 
     #[test]
     fn refusal_done_event_decodes() {
-        // Spec field name is `refusal` (v0.12 audit correction — the
-        // event previously modeled `text`, which made real
-        // `response.refusal.done` frames fall to `Unknown`).
+        // Spec field name is `refusal`: modeling `text` instead would
+        // make real `response.refusal.done` frames fall to `Unknown`.
         let raw = json!({
             "type": "response.refusal.done",
             "item_id": "msg_r",
@@ -1462,9 +1457,9 @@ mod tests {
         }
     }
 
-    // ── v0.12 · inbound /v1/responses wire-type hardening (D10) ────────
+    // ── inbound /v1/responses wire-type hardening ──────────────────────
 
-    /// D10(a): the string shorthand decodes as `ResponseInput::Text` and
+    /// The string shorthand decodes as `ResponseInput::Text` and
     /// serializes back as the bare string — a forwarded request must keep
     /// the client's original form.
     #[test]
@@ -1486,7 +1481,7 @@ mod tests {
         );
     }
 
-    /// D10(a): `to_items` normalizes the shorthand to a single user
+    /// `to_items` normalizes the shorthand to a single user
     /// message; the array form round-trips through the same helper.
     #[test]
     fn input_to_items_normalizes_shorthand_and_keeps_array() {
@@ -1513,7 +1508,7 @@ mod tests {
         assert!(text_input2.as_items().is_none());
     }
 
-    /// D10(b): an item type we don't model (future / compat-backend
+    /// An item type we don't model (future / compat-backend
     /// specific) must NOT reject the request — it lands in `Unknown` with
     /// the raw payload intact and serializes back verbatim.
     #[test]
@@ -1546,7 +1541,7 @@ mod tests {
         assert_eq!(back["input"], raw["input"]);
     }
 
-    /// D10(b): a known-shaped item with a malformed field (message
+    /// A known-shaped item with a malformed field (message
     /// without `content`) falls to `Unknown` instead of failing the whole
     /// request parse.
     #[test]
@@ -1563,7 +1558,7 @@ mod tests {
         }
     }
 
-    /// D10(b): `input_file` content parts (unmodeled) land in
+    /// `input_file` content parts (unmodeled) land in
     /// `ResponseInputPart::Unknown` with the raw payload preserved.
     #[test]
     fn unknown_input_part_round_trips_losslessly() {
@@ -1600,7 +1595,7 @@ mod tests {
         assert_eq!(back["input"], raw["input"]);
     }
 
-    /// D10(b): the empty array is a legal `input`; the string shorthand
+    /// The empty array is a legal `input`; the string shorthand
     /// decode must not swallow it (untagged tries `Text` first).
     #[test]
     fn input_empty_array_and_text_regressions() {
@@ -1613,7 +1608,7 @@ mod tests {
         assert!(matches!(req.input, ResponseInput::Text(ref s) if s.is_empty()));
     }
 
-    /// D10(c): BUG-R3-1 — `content_index` may be omitted by compat
+    /// BUG-R3-1 — `content_index` may be omitted by compat
     /// backends; all four delta/done text/content-part variants must
     /// decode without it.
     #[test]
@@ -1647,7 +1642,7 @@ mod tests {
         }
     }
 
-    /// D10(d): `sequence_number` is spec-required — the emit path must
+    /// `sequence_number` is spec-required — the emit path must
     /// always write it (no `skip_serializing_if`), even when the value is
     /// the default 0.
     #[test]
@@ -1680,7 +1675,7 @@ mod tests {
         assert_eq!(v["content_index"], 0);
     }
 
-    /// D10(c): the new `response.reasoning_summary_part.added/done`
+    /// The new `response.reasoning_summary_part.added/done`
     /// variants decode (and `done` tolerates the optional `status`).
     #[test]
     fn reasoning_summary_part_added_and_done_decode() {
@@ -1730,7 +1725,7 @@ mod tests {
         }
     }
 
-    /// D10(d): `response.created` tolerates a missing sequence_number on
+    /// `response.created` tolerates a missing sequence_number on
     /// parse (default 0) but a present one decodes.
     #[test]
     fn response_created_sequence_number_parse() {
@@ -1767,7 +1762,7 @@ mod tests {
         }
     }
 
-    /// D10(c) audit: a minimal spec-valid response body parses. Pins
+    /// A minimal spec-valid response body parses. Pins
     /// that the required-field set (id/object/model/status) matches the
     /// spec — valid upstream shapes must not 500 in the server's typed
     /// parse.

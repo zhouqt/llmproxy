@@ -3,10 +3,8 @@
 Containerised test environment for `llmproxy`. Two operating modes share
 one YAML config:
 
-| Compose file | Env | RUST_LOG | Use |
-|---|---|---|---|
-| `docker-compose.dev.yaml` (unchanged) | `dev.env` | `debug` | Functional testing against the real `:9999` endpoint |
-| `docker-compose.perf.yaml` (this dir) | `perf.env` | `warn` | Performance measurement against the mock |
+- `docker-compose.dev.yaml` (unchanged), `dev.env`, `RUST_LOG=debug` — functional testing against the real `:9999` endpoint.
+- `docker-compose.perf.yaml` (this dir), `perf.env`, `RUST_LOG=warn` — performance measurement against the mock.
 
 The shared config is `config.dev.yaml`. It contains both the real
 `local` / `local-openai` providers (pointing at `:9999`) and four
@@ -115,23 +113,22 @@ run the mock on the host.
 
 ### Mock
 
-| Env / control field | Default | Notes |
-|---|---|---|
-| `MOCK_PORT` | 9000 | listening port |
-| `MOCK_LATENCY_MS` | 80 | non-streaming sleep |
-| `MOCK_TTFT_MS` | 80 | streaming time-to-first-byte |
-| `MOCK_INTER_TOKEN_MS` | 5 | streaming delay between frames |
-| `MOCK_N_TOKENS` | 64 | streaming frames per response |
-| `MOCK_JITTER_MS` | 0 | Gaussian stdev added to every sleep; keep at 0 for constant-latency baselines |
+- `MOCK_PORT` (default 9000): listening port.
+- `MOCK_LATENCY_MS` (default 80): non-streaming sleep.
+- `MOCK_TTFT_MS` (default 80): streaming time-to-first-byte.
+- `MOCK_INTER_TOKEN_MS` (default 5): streaming delay between frames.
+- `MOCK_N_TOKENS` (default 64): streaming frames per response.
+- `MOCK_JITTER_MS` (default 0): Gaussian stdev added to every sleep; keep
+  at 0 for constant-latency baselines.
 
 Per-persona control: `POST /__mock/control` with
 `{"persona": "<name>", ...}` to override at runtime.
 
 ### Proxy debug image
 
-| Build arg | Default | Notes |
-|---|---|---|
-| `BUILD_PROFILE` | `release-debug` | `release-debug` keeps symbols and is the recommended profile; `release` matches prod; `dev` is debug build, numbers are not representative of prod |
+- `BUILD_PROFILE` (default `release-debug`): `release-debug` keeps symbols
+  and is the recommended profile; `release` matches prod; `dev` is a debug
+  build, numbers are not representative of prod.
 
 Image tags:
 
@@ -156,19 +153,14 @@ Image tags:
 
 Run with all three mock models and subtract:
 
-| Comparison | What it measures |
-|---|---|
-| `proxy − direct` | Routing + auth + IO forwarding overhead (no conversion) |
-| `proxy(mock_chat) − proxy(mock_anthropic)` | Anthropic ↔ Chat Completions conversion cost |
-| `proxy(mock_responses) − proxy(mock_anthropic)` | Anthropic ↔ Responses conversion cost |
-| `proxy(dev-model)` (real `:9999`) | What proxy overhead looks like next to real-world latency |
+- `proxy − direct`: routing + auth + IO forwarding overhead (no conversion).
+- `proxy(mock_chat) − proxy(mock_anthropic)`: Anthropic ↔ Chat Completions
+  conversion cost.
+- `proxy(mock_responses) − proxy(mock_anthropic)`: Anthropic ↔ Responses
+  conversion cost.
+- `proxy(dev-model)` (real `:9999`): what proxy overhead looks like next to
+  real-world latency.
 
-The last row is the only one that needs a real upstream — the mock
-plus the `dev-model` row can sit side-by-side in `results/` to answer
+The last item is the only one that needs a real upstream — the mock
+plus the `dev-model` item can sit side-by-side in `results/` to answer
 "is this overhead significant relative to typical LLM latency?".
-
-## See also
-
-- `plans/debug-env-mock-perf.md` — full design doc and rationale.
-- `plans/functional-testing.md` — the functional test harness (uses
-  `axum` fake providers in-process; complements this debug env).

@@ -1,4 +1,4 @@
-//! Secret overlay — the llmproxy half of the TPM-sealed `.env` plan.
+//! Secret overlay — the llmproxy half of the TPM-sealed `.env` backend.
 //!
 //! Historically every secret the proxy needed arrived through the
 //! process environment: `config.rs` expands `${VAR}` against
@@ -13,9 +13,6 @@
 //! container's tmpfs) or by hand (the plaintext fallback). The proxy
 //! itself never learns that a TPM exists — it only learns "read this
 //! file, resolve `${VAR}` from it first".
-//!
-//! See `plans/feat-vault-secret-backend.md` §5.2 (file format) and
-//! §5.5 (`secrets:` block) for the specification this implements.
 
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -28,8 +25,8 @@ use crate::error::{ProxyError, Result};
 ///
 /// `secrecy::SecretString` keeps the value out of `{:?}` output and
 /// zeroes it on drop, so a credential can never be printed by accident
-/// (a `tracing::debug!("{cfg:?}")` used to dump every API key in the
-/// process). See `plans/feat-vault-secret-backend.md` §A-Phase 5.
+/// (a `tracing::debug!("{cfg:?}")` would otherwise dump every API key
+/// in the process).
 ///
 /// This constructor exists because the crate's API takes a
 /// `SecretString` everywhere, and the construction sites (config
@@ -152,7 +149,7 @@ impl SecretsConfig {
 
 /// Parse a `.env`-format file into a flat name → value table.
 ///
-/// The rules (plan §5.2) are deliberately *not* the ones
+/// The rules are deliberately *not* the ones
 /// `docker compose`'s `env_file` uses — compose does not strip quotes
 /// and does interpolate values, and a secret value should be passed
 /// through byte-for-byte:

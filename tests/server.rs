@@ -22,7 +22,13 @@ use llmproxy::state::AppState;
 use llmproxy::tracing_capture::TracingCapture;
 use llmproxy::usage::{Outcome, UsageRecord, UsageStats};
 
-// Phase 2: install a benign global tracing subscriber at process
+fn no_rewrite() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
+    &EMPTY
+}
+
+// Install a benign global tracing subscriber at process
 // start so the integration-test binary's `tracing::event!` callsites
 // observe a real subscriber before the first event fires. Without
 // this ctor, the callsite `Interest` cache records `Interest::never()`
@@ -61,9 +67,9 @@ enum CompleteBehavior {
     /// upstream wording (e.g. "copilot /models returned 503: ...").
     UpstreamText(&'static str),
     /// First `fail_count` calls return `Upstream{status, body}`,
-    /// subsequent calls return a normal success JSON. C6 regression:
-    /// lets a single test exercise "primary retried N times before
-    /// succeeding" without standing up a per-test provider impl.
+    /// subsequent calls return a normal success JSON, so a single
+    /// test can exercise "primary retried N times before succeeding"
+    /// without standing up a per-test provider impl.
     FailThenSucceed {
         status: u16,
         fail_count: u8,
@@ -100,6 +106,10 @@ struct TestProvider {
 impl Provider for TestProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -549,10 +559,10 @@ async fn admin_status_marks_provider_cooling_down_after_failed_request() {
 
 #[tokio::test]
 async fn count_tokens_returns_word_based_estimate() {
-    // R5: the old `len(json) / 4` heuristic under-counted English
+    // The old `len(json) / 4` heuristic under-counted English
     // inputs by up to 27% (e.g. 9-word panagram: 11 estimated vs 14
     // actual). The new estimator walks the JSON tree and counts
-    // ceil(word_len / 3.5) per word. See fix-R5 in docs/TEST_ISSUES.md.
+    // ceil(word_len / 3.5) per word.
     let app = build_app(
         None,
         provider(
@@ -809,13 +819,12 @@ async fn unknown_model_and_malformed_json_are_rejected() {
 
 #[tokio::test]
 async fn malformed_json_returns_anthropic_error_envelope() {
-    // R4: axum's default Json extractor returns `text/plain`
+    // axum's default Json extractor returns `text/plain`
     // "Failed to parse the request body as JSON..." for malformed input,
     // which is inconsistent with every other error response (auth,
     // unknown model, etc.) that uses the Anthropic error envelope.
     // AppJson<T> wraps the rejection so the proxy emits the same
-    // `{"type":"error","error":{...}}` shape. See fix-R4 in
-    // docs/TEST_ISSUES.md.
+    // `{"type":"error","error":{...}}` shape.
     let app = build_app(
         None,
         provider(
@@ -858,7 +867,7 @@ async fn malformed_json_returns_anthropic_error_envelope() {
 
 #[tokio::test]
 async fn missing_content_type_returns_anthropic_error_envelope() {
-    // R4: a POST without `Content-Type: application/json` is a
+    // A POST without `Content-Type: application/json` is a
     // malformed request — the proxy should reject it with the same
     // Anthropic envelope instead of returning a default axum error.
     let app = build_app(
@@ -968,7 +977,7 @@ async fn all_providers_failed_includes_header_and_last_body() {
     // `x-llmproxy-failed-providers` header (so it knows the chain
     // was exhausted, not just one provider). Without this, callers
     // see a generic "all cooling down" message and lose the real
-    // cause — see fix-B in TEST_ISSUES.md.
+    // cause.
     let app = build_app(
         None,
         provider(
@@ -1015,7 +1024,7 @@ async fn all_providers_failed_includes_header_and_last_body() {
 
 #[tokio::test]
 async fn upstream_details_are_hidden_when_the_operator_turns_them_off() {
-    // `server.expose_upstream_details: false` (audit R0): the client
+    // `server.expose_upstream_details: false`: the client
     // must not learn the backend topology, nor read the upstream's own
     // error text. The status code stays -- the client still has to be
     // able to tell a 429 from a 500.
@@ -1146,7 +1155,7 @@ async fn a_stream_error_does_not_leak_the_upstream_body_when_details_are_hidden(
     );
 }
 
-/// A1: when the upstream sends `{"error":{...}}` inside a **200 SSE stream**,
+/// When the upstream sends `{"error":{...}}` inside a **200 SSE stream**,
 /// the OpenAI-compat adapter synthesises an `event: error` frame. That frame
 /// is `Ok(bytes)`, so `server.rs`'s `format_stream_error()` never sees it --
 /// `server.expose_upstream_details` must therefore be enforced by the adapter.
@@ -1462,7 +1471,7 @@ async fn sse_error_envelope_respects_expose_upstream_details() {
     );
 }
 
-/// B1 end-to-end: a summary-only reasoning item from an
+/// A summary-only reasoning item from an
 /// `openai_responses` upstream must surface as an Anthropic `thinking`
 /// block on `/v1/messages` (non-streaming), before the text block.
 #[tokio::test]
@@ -1513,7 +1522,7 @@ async fn responses_provider_reasoning_summary_reaches_messages_client() {
     assert_eq!(body["content"][1]["text"], "answer");
 }
 
-/// B2 end-to-end: an upstream that streams only
+/// An upstream that streams only
 /// `response.reasoning_summary_text.*` events must still produce a
 /// `thinking` block on the Anthropic SSE stream.
 #[tokio::test]
@@ -1628,7 +1637,7 @@ async fn responses_provider_reasoning_summary_streams_as_thinking_block() {
     );
 }
 
-/// A2: with `expose_upstream_details=false`, an error carrying upstream text
+/// With `expose_upstream_details=false`, an error carrying upstream text
 /// (`UpstreamText`) must not hand the text to the client; `true` keeps it verbatim.
 #[tokio::test]
 async fn upstream_text_errors_respect_expose_upstream_details() {
@@ -1688,7 +1697,7 @@ async fn upstream_text_errors_respect_expose_upstream_details() {
     assert_eq!(body["error"]["message"], UPSTREAM_HINT);
 }
 
-/// A2: the upstream URL must not leak through the error message either.
+/// The upstream URL must not leak through the error message either.
 #[tokio::test]
 async fn upstream_text_errors_do_not_leak_the_upstream_url_when_details_are_hidden() {
     const UPSTREAM_URL: &str =
@@ -1721,7 +1730,7 @@ async fn upstream_text_errors_do_not_leak_the_upstream_url_when_details_are_hidd
     );
 }
 
-/// A9: when a provider name is not header-safe, the streaming fallback path
+/// When a provider name is not header-safe, the streaming fallback path
 /// must still answer 200, just **without** `x-llmproxy-failed-providers`.
 ///
 /// `Config::validate` rejects such a name, so this test builds a provider
@@ -1828,7 +1837,7 @@ async fn stream_chain_exhaustion_includes_failed_providers_header() {
     // the chain is exhausted before any bytes start flowing. The
     // client must see `x-llmproxy-failed-providers` summarising which
     // providers were tried (otherwise it just sees a 5xx with no clue
-    // why). See fix-R9 in docs/TEST_ISSUES.md.
+    // why).
     let app = build_app(
         None,
         provider(
@@ -1864,7 +1873,7 @@ async fn stream_chain_exhaustion_includes_failed_providers_header() {
 #[tokio::test]
 async fn admin_copilot_auth_returns_404_when_no_copilot_provider() {
     // When the proxy is configured without a github_copilot provider,
-    // POST /admin/copilot/auth must return 404, not 500. See fix-R2.
+    // POST /admin/copilot/auth must return 404, not 500.
     let app = build_app(
         Some("admin-key"),
         provider(
@@ -2077,11 +2086,9 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
         "expected only the routable names: gpt-4o, claude-shared"
     );
 
-    // gpt-4o: the routing primary wins the id collision. Intentional
-    // behavior change (docs/models-api-split-plan.md §1.3): the old
-    // last-occurrence-wins dedup picked whichever provider happened to
-    // iterate last; now the entry from the chain's primary is kept, and
-    // the upstream's own `owned_by` is preserved as `upstream_owned_by`.
+    // gpt-4o: the routing primary wins the id collision — the entry
+    // from the chain's primary is kept, and the upstream's own
+    // `owned_by` is preserved as `upstream_owned_by`.
     let gpt4o = data
         .iter()
         .find(|m| m["id"] == "gpt-4o")
@@ -2486,7 +2493,7 @@ async fn admin_models_reports_fetch_failed_for_provider_without_catalog() {
 }
 
 // ---------------------------------------------------------------------------
-// /admin/usage endpoint tests (plan §Tests L846-857)
+// /admin/usage endpoint tests
 //
 // Coverage required:
 //   - 401 without bearer / 200 with (mirror /admin/status auth tests)
@@ -2507,16 +2514,27 @@ fn ts(s: &str) -> Timestamp {
     Timestamp::parse_rfc3339(s).unwrap()
 }
 
-fn mk_record(
-    started_at: &str,
-    provider: &str,
-    model: &str,
+struct RecordTokenCounts {
     input: Option<u32>,
     output: Option<u32>,
     cache_read: Option<u32>,
     cache_creation: Option<u32>,
     reasoning: Option<u32>,
+}
+
+fn mk_record(
+    started_at: &str,
+    provider: &str,
+    model: &str,
+    counts: RecordTokenCounts,
 ) -> UsageRecord {
+    let RecordTokenCounts {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+        reasoning,
+    } = counts;
     let sa = ts(started_at);
     let usage = StreamUsage {
         input_tokens: input,
@@ -2581,7 +2599,7 @@ async fn admin_usage_open_when_api_key_unset() {
 
 #[tokio::test]
 async fn admin_usage_capacity_zero_returns_empty_body() {
-    // Plan L432/777-780: capacity==0 ⇒ the feature is off, so the
+    // capacity==0 ⇒ the feature is off, so the
     // endpoint returns the empty-store invariant shape.
     let app = build_app_with_usage(
         Some("secret"),
@@ -2613,11 +2631,13 @@ async fn admin_usage_shape_snapshot_when_records_present() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(0),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(0),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2665,8 +2685,7 @@ async fn admin_usage_shape_snapshot_when_records_present() {
     assert_eq!(rec["output_tokens"], 20);
     assert_eq!(rec["total_tokens"], 120);
     // Wire field is `cache_read_input_tokens` (additive — matches the
-    // upstream Messages-API `usage` block); plan §Endpoint uses
-    // `cache_read_tokens` as a short alias in the example shape.
+    // upstream Messages-API `usage` block).
     assert_eq!(rec["cache_read_input_tokens"], 0);
     assert!(
         rec.get("cache_creation_tokens").is_none(),
@@ -2688,7 +2707,7 @@ async fn admin_usage_shape_snapshot_when_records_present() {
     assert_eq!(roll["input_tokens"], 100);
     assert_eq!(roll["output_tokens"], 20);
     assert_eq!(roll["total_tokens"], 120);
-    // cache_read_ratio == null because cache_read_tokens == 0 (plan L1039-1042)
+    // cache_read_ratio == null because cache_read_tokens == 0
     assert!(roll["cache_read_ratio"].is_null());
 }
 
@@ -2700,31 +2719,37 @@ async fn admin_usage_filter_by_since_until_half_open() {
         "2026-09-07T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-08T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2768,31 +2793,37 @@ async fn admin_usage_filter_by_model_and_provider() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p2",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m2",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2829,31 +2860,37 @@ async fn admin_usage_group_by_model_only() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p2",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m2",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2886,11 +2923,13 @@ async fn admin_usage_cache_read_ratio_when_cache_hit_present() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(40),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(40),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2909,28 +2948,30 @@ async fn admin_usage_cache_read_ratio_when_cache_hit_present() {
     let roll = &body["rollup"][0];
     // input=100, cache_read=40. Anthropic counts cache reads inside
     // input_tokens, so the ratio is 40/100 = 0.4 — NOT 40/140 (the old
-    // double-counting denominator; see C4).
+    // double-counting denominator).
     let ratio = roll["cache_read_ratio"].as_f64().unwrap();
     assert!((ratio - 0.4).abs() < 1e-9);
 }
 
 #[tokio::test]
 async fn admin_usage_cache_read_ratio_is_one_for_fully_cached_request() {
-    // C4 regression: a request whose input is entirely served from
-    // cache (input_tokens == cache_read_input_tokens) must report a
-    // cache hit ratio of 1.0. The old `cache_read / (cache_read +
-    // input)` denominator double-counted the cache portion and froze
-    // full-cache requests at 0.5.
+    // A request whose input is entirely served from cache
+    // (input_tokens == cache_read_input_tokens) must report a cache
+    // hit ratio of 1.0. Using `cache_read / (cache_read + input)` as
+    // the denominator would double-count the cache portion and
+    // report 0.5.
     let usage = UsageStats::new(8);
     usage.record(mk_record(
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        Some(100),
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: Some(100),
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -2956,7 +2997,7 @@ async fn admin_usage_cache_read_ratio_is_one_for_fully_cached_request() {
 
 #[tokio::test]
 async fn admin_usage_cache_read_ratio_absent_when_no_cache_hits() {
-    // Review #6 regression. When the group has no cache reads AND no
+    // When the group has no cache reads AND no
     // cache creation, `cache_read_ratio` is `None` and must serialize
     // as field-absent (skip_serializing_if = Option::is_none) — the
     // same convention as the sibling `model`/`provider` `Option`s.
@@ -2968,11 +3009,13 @@ async fn admin_usage_cache_read_ratio_absent_when_no_cache_hits() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(100),
-        Some(20),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(100),
+            output: Some(20),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -3010,7 +3053,7 @@ fn body_json_from_bytes(bytes: &bytes::Bytes) -> serde_json::Value {
 
 #[tokio::test]
 async fn admin_usage_limit_caps_records_but_not_rollup() {
-    // Plan §Endpoint L465-466 + L591: limit is a records-page cap, but
+    // limit is a records-page cap, but
     // rollup aggregates over the FULL filtered set.
     let usage = UsageStats::new(16);
     for i in 0..5 {
@@ -3019,11 +3062,13 @@ async fn admin_usage_limit_caps_records_but_not_rollup() {
             &stamp,
             "p1",
             "m1",
-            Some(10),
-            Some(2),
-            None,
-            None,
-            None,
+            RecordTokenCounts {
+                input: Some(10),
+                output: Some(2),
+                cache_read: None,
+                cache_creation: None,
+                reasoning: None,
+            },
         ));
     }
     let app = build_app_with_usage(
@@ -3093,7 +3138,7 @@ async fn admin_usage_invalid_since_returns_400() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_json(resp).await;
-    // The shape is the project-wide Anthropic-error envelope (C5 fix).
+    // The shape is the project-wide Anthropic-error envelope.
     assert_eq!(body["type"], "error");
 }
 
@@ -3119,18 +3164,20 @@ async fn admin_usage_invalid_group_by_returns_400() {
 
 #[tokio::test]
 async fn admin_usage_since_greater_than_until_returns_empty() {
-    // Plan §Endpoint L608: since > until is an HTTP 200 with empty
+    // since > until is an HTTP 200 with empty
     // records/rollup, not a special-case error.
     let usage = UsageStats::new(8);
     usage.record(mk_record(
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     let app = build_app_with_usage(
         Some("secret"),
@@ -3151,7 +3198,7 @@ async fn admin_usage_since_greater_than_until_returns_empty() {
     let body = body_json(resp).await;
     assert_eq!(body["records"].as_array().unwrap().len(), 0);
     assert_eq!(body["rollup"].as_array().unwrap().len(), 0);
-    // retained still reflects the unfiltered store size (plan L591).
+    // retained still reflects the unfiltered store size.
     assert_eq!(body["retained"], 1);
 }
 
@@ -3163,31 +3210,37 @@ async fn admin_usage_evicted_total_surfaces_in_body() {
         "2026-09-09T10:00:00Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:01Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     usage.record(mk_record(
         "2026-09-09T10:00:02Z",
         "p1",
         "m1",
-        Some(1),
-        Some(1),
-        None,
-        None,
-        None,
+        RecordTokenCounts {
+            input: Some(1),
+            output: Some(1),
+            cache_read: None,
+            cache_creation: None,
+            reasoning: None,
+        },
     ));
     assert_eq!(usage.evicted_total(), 1);
     let app = build_app_with_usage(
@@ -3212,8 +3265,7 @@ async fn admin_usage_evicted_total_surfaces_in_body() {
 #[tokio::test]
 async fn admin_usage_collects_via_messages_handler() {
     // End-to-end: a non-streaming /v1/messages request records one
-    // UsageRecord visible at /admin/usage. Same Arc wiring the
-    // plan prescribes (L850-857).
+    // UsageRecord visible at /admin/usage.
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let app = build_app_with_usage(
@@ -3253,11 +3305,10 @@ async fn admin_usage_collects_via_messages_handler() {
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_provider_returns_stream_for_json_request() {
-    // review #5 regression. A non-streaming request whose provider
-    // returns a `ProviderOutput::Stream` used to short-circuit on
-    // the `else` branch (`?`) before reaching `record()`, so the
-    // request left NO row in /admin/usage — even though upstream
-    // may have billed. Now we must record `outcome: "errored"`.
+    // A non-streaming request whose provider returns a
+    // `ProviderOutput::Stream` must still record `outcome: "errored"`
+    // — upstream may have billed, so the row cannot be skipped on
+    // the `Stream` return path.
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let app = build_app_with_usage(
@@ -3300,7 +3351,7 @@ async fn admin_usage_records_errored_when_provider_returns_stream_for_json_reque
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_provider_returns_malformed_json() {
-    // review #5 second shape: provider returns JSON that fails to
+    // Another malformed shape: provider returns JSON that fails to
     // parse as a MessagesResponse. Same expectation — one errored
     // row, not zero.
     let usage = UsageStats::new(8);
@@ -3335,10 +3386,9 @@ async fn admin_usage_records_errored_when_provider_returns_malformed_json() {
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_router_complete_fails() {
-    // Review #11 regression: `state.router.complete(...).await?` at
-    // src/server.rs:95 used to propagate `AllProvidersFailed` without
-    // writing a row. Now the leak is plugged — every router-level
-    // failure must still record exactly one `errored` row.
+    // Every router-level failure must still record exactly one
+    // `errored` row — propagating `AllProvidersFailed` before writing
+    // the row leaks it from /admin/usage.
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     // Single provider, returns 503 → router exhausts the chain with
@@ -3379,7 +3429,7 @@ async fn admin_usage_records_errored_when_router_complete_fails() {
     assert_eq!(rec["outcome"], "errored");
     assert_eq!(rec["stream"], false);
     assert!(rec["usage"].is_null());
-    // C3: the `<router>` row must carry the per-provider attempts that
+    // The `<router>` row must carry the per-provider attempts that
     // actually fired, not an empty list — otherwise the failure is
     // invisible to rollups.
     assert_eq!(
@@ -3391,19 +3441,18 @@ async fn admin_usage_records_errored_when_router_complete_fails() {
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_stream_response_guard_fires() {
-    // C9 regression. Symmetric to the complete→stream guard at
-    // review #5: when the client asks for a stream but the provider's
-    // `stream` method returns `ProviderOutput::Json` (or anything
-    // non-Stream), `stream_response`'s `else` branch used to return a
-    // 500 with NO usage row. The request then vanished from
-    // /admin/usage even though the proxy did receive it. Now the
-    // guard records an `errored` row before returning.
+    // Symmetric guard on the streaming path: when the client asks
+    // for a stream but the provider's `stream` method returns
+    // `ProviderOutput::Json` (or anything non-Stream),
+    // `stream_response` must record an `errored` row before
+    // returning — otherwise the request vanishes from /admin/usage
+    // even though the proxy did receive it.
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let app = build_app_with_usage(
         Some("secret"),
         // stream → Json: the streaming handler sees JSON where it
-        // expected a Stream, hitting the C9 guard.
+        // expected a Stream, hitting the contract guard.
         provider("primary", CompleteBehavior::Json, StreamBehavior::Json),
         None,
         usage_for_state,
@@ -3441,7 +3490,7 @@ async fn admin_usage_records_errored_when_stream_response_guard_fires() {
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_router_stream_fails() {
-    // Review #11 second half: same regression for the streaming path.
+    // Same router-level failure contract on the streaming path.
     // Single provider returns a 429 from `stream` → router exhausts
     // the chain → handler must record before propagating.
     let usage = UsageStats::new(8);
@@ -3479,11 +3528,11 @@ async fn admin_usage_records_errored_when_router_stream_fails() {
     let rec = &recs[0];
     assert_eq!(rec["model"], "claude-test");
     assert_eq!(rec["outcome"], "errored");
-    // Reviewed in debug-env against the mock: the router.stream error
-    // row must carry the client's `stream: true`, not the old
-    // hardcoded `false` that mislabeled failed streams as non-stream.
+    // The router.stream error row must carry the client's `stream:
+    // true`, not a hardcoded `false` that mislabels failed streams as
+    // non-stream.
     assert_eq!(rec["stream"], true, "failed stream row keeps stream=true");
-    // C3: same as the complete path — the `<router>` row carries the
+    // Same as the complete path — the `<router>` row carries the
     // per-provider attempts that fired.
     assert_eq!(
         rec["failed_providers"],
@@ -3494,12 +3543,12 @@ async fn admin_usage_records_errored_when_router_stream_fails() {
 
 #[tokio::test]
 async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() {
-    // C6 regression: when the serving provider had to be retried
-    // in-place (max_retries_per_provider > 1, primary fails N-1 times
-    // then succeeds), the SUCCESS row's `failed_providers` must drop
-    // the serving provider's own failure attempts — that field is
-    // for the failed *fallback chain*, not for in-place retries
-    // against the eventual winner.
+    // When the serving provider had to be retried in-place
+    // (max_retries_per_provider > 1, primary fails N-1 times then
+    // succeeds), the SUCCESS row's `failed_providers` must drop the
+    // serving provider's own failure attempts — that field is for
+    // the failed *fallback chain*, not for in-place retries against
+    // the eventual winner.
     //
     // Manually build the app (build_app_with_usage hardcodes
     // max_retries_per_provider = 1) so primary gets 3 attempts:
@@ -3608,11 +3657,11 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
 
 #[tokio::test]
 async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different() {
-    // C6 second leg: when the failed chain contains a DIFFERENT
-    // provider than the eventual winner, that provider's failure
-    // MUST remain in failed_providers. The filter only drops the
-    // serving provider's own attempts — co-existing fallback
-    // failures pass through untouched.
+    // When the failed chain contains a DIFFERENT provider than the
+    // eventual winner, that provider's failure MUST remain in
+    // failed_providers. The filter only drops the serving provider's
+    // own attempts — co-existing fallback failures pass through
+    // untouched.
     //
     // Build manually so primary returns 429 every time (max
     // retries=1), backup returns a normal JSON, served_by = "backup".
@@ -3735,10 +3784,9 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
 
 #[tokio::test]
 async fn admin_usage_records_errored_when_model_is_unknown() {
-    // Review #11 third leg: `find_model` returning `None` used to
-    // return `BadRequest` via `?` before `start` was even captured,
-    // so the row couldn't be written at all. Now `start` is captured
-    // first and the unknown-model branch records before propagating.
+    // `find_model` returning `None` must still write an `errored` row:
+    // `start` is captured first and the unknown-model branch records
+    // before propagating `BadRequest`.
     let usage = UsageStats::new(8);
     let usage_for_state = usage.clone();
     let app = build_app_with_usage(
@@ -3776,13 +3824,12 @@ async fn admin_usage_records_errored_when_model_is_unknown() {
 
 #[tokio::test]
 async fn admin_usage_dropped_stream_does_not_record_phantom_success() {
-    // opus #4 regression. When the client TCP socket closes mid-stream
-    // (or axum's `Body::from_stream` drops the wrapper before
-    // `Ready(None)` ever fires), `MappedStream::Drop` runs without a
-    // normal completion. The previous behaviour wrote a row tagged
-    // `outcome: "success"` — phantom accounting for work the client
-    // never received. Plan L751-757 says v1 accepts the undercount
-    // rather than mislabel, so Drop must not write any row.
+    // A dropped stream must not write a phantom success row. When the
+    // client TCP socket closes mid-stream (or axum's `Body::from_stream`
+    // drops the wrapper before `Ready(None)` ever fires),
+    // `MappedStream::Drop` runs without a normal completion. Writing a
+    // row tagged `outcome: "success"` would mislabel work the client
+    // never received; v1 accepts the undercount and Drop writes no row.
     //
     // We simulate by firing a streaming request whose provider emits
     // exactly one chunk then `None` — we drop the response body
@@ -3839,19 +3886,18 @@ async fn admin_usage_dropped_stream_does_not_record_phantom_success() {
     assert_eq!(
         usage.evicted_total(),
         0,
-        "undercount is the plan-aligned v1 behaviour"
+        "dropping an incomplete stream must not record usage"
     );
 }
 
 #[tokio::test]
 async fn admin_usage_mid_stream_error_records_errored_outcome() {
-    // Opus #1 regression: a streaming request where upstream emits
-    // some bytes then errors must produce a UsageRecord with
-    // `outcome: "errored"`. Before the fix, the `Some(Err)` arm set
-    // `done=true` and relied on `MappedStream::Drop` to record — but
-    // Drop is a no-op for incomplete streams (opus #4), so the row
-    // never landed. Operators couldn't see mid-stream upstream
-    // failures or their token spend.
+    // A streaming request where upstream emits some bytes then errors
+    // must produce a UsageRecord with `outcome: "errored"`. On the
+    // `Some(Err)` arm, setting `done=true` and relying on
+    // `MappedStream::Drop` would lose the row because Drop is a no-op
+    // for incomplete streams. Operators still need to see mid-stream
+    // upstream failures and their token spend.
     //
     // The TestProvider's `ItemError` stream behavior emits one
     // Bytes::from_static chunk then `Err(Internal)` — exactly the
@@ -3899,20 +3945,19 @@ async fn admin_usage_mid_stream_error_records_errored_outcome() {
 }
 
 // ---------------------------------------------------------------------------
-// Fallback-logging-rework targeted tests (F1–F4). These lock the four
-// behavioral contracts from the logging rework plan:
-//   F1 — mid-stream upstream errors are logged as *sanitized* ~200-char
-//        summaries, never the raw HTML body;
-//   F2 — a cooldown LocalSkip stays in `UsageRecord.failed_providers`
-//        (`primary:cooldown`) but is ABSENT from the `x-llmproxy-failed-
-//        providers` header (header is the upstream-only view);
-//   F3 — `derive_fail_reason` reads the mixed Cooldown+ModelUnmapped
-//        chain as `failed_reason=mixed` on the all-cooldown warn;
-//   F4 — the success `request completed` line carries BOTH
-//        `failed_providers=` and `last_error=` when fallback happened.
+// Fallback-logging targeted tests locking four behavioral contracts:
+// - mid-stream upstream errors are logged as *sanitized* ~200-char
+//   summaries, never the raw HTML body;
+// - a cooldown LocalSkip stays in `UsageRecord.failed_providers`
+//   (`primary:cooldown`) but is ABSENT from the `x-llmproxy-failed-
+//   providers` header (header is the upstream-only view);
+// - `derive_fail_reason` reads the mixed Cooldown+ModelUnmapped chain
+//   as `failed_reason=mixed` on the all-cooldown warn;
+// - the success `request completed` line carries BOTH
+//   `failed_providers=` and `last_error=` when fallback happened.
 // ---------------------------------------------------------------------------
 
-/// F1: `MappedStream::poll_next` must sanitize the upstream error body
+/// `MappedStream::poll_next` must sanitize the upstream error body
 /// before logging. The TestProvider emits `Err(Upstream{502, <html>})`
 /// — the raw page never appears in the `upstream stream error` line,
 /// only the summary (which preserves the human-readable `rate limited
@@ -3979,7 +4024,7 @@ async fn upstream_stream_error_is_sanitized_in_log() {
     );
 }
 
-/// F2: a provider on cooldown is a `LocalSkip` — it belongs in the
+/// A provider on cooldown is a `LocalSkip` — it belongs in the
 /// usage record (`failed_providers == ["primary:cooldown"]`, the all-
 /// history view) but NOT in the client-facing response header (the
 /// upstream-only view). Primary is pre-cooled; backup serves; the 200
@@ -4039,7 +4084,7 @@ async fn cooldown_skip_keeps_record_but_omits_header() {
     );
 }
 
-/// F3: `fail_reason=mixed` — a chain that hit a cooldown skip AND a
+/// `fail_reason=mixed` — a chain that hit a cooldown skip AND a
 /// model_skip (no upstream call at all) must classify as Mixed, and the
 /// WARN terminal line must carry the per-step snapshot.
 #[tokio::test]
@@ -4088,7 +4133,7 @@ async fn all_providers_unavailable_fail_reason_mixed() {
     );
 }
 
-/// F4: fallback happened via a real upstream 429 → the `request
+/// Fallback happened via a real upstream 429 → the `request
 /// completed` line carries BOTH `failed_providers=` (unquoted, wire-
 /// grep-friendly) AND the sanitized `last_error=` body, and the response
 /// header shows the upstream-only view `primary:429`.
@@ -4141,7 +4186,7 @@ async fn request_completed_carries_last_error_after_upstream_fallback() {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 integration tests — plan §Phase 2 §4. The `request started` line
+// Integration tests for request-started logs. The `request started` line
 // must appear for every request that reaches `messages_handler`, including
 // the unknown-model 4xx path. The streaming contract-violation path must
 // emit the paired `streaming aborted (contract violation)` + ERROR lines
@@ -4155,8 +4200,7 @@ async fn request_completed_carries_last_error_after_upstream_fallback() {
 /// `provider=primary`, `stream=false`. The `tracing_subscriber::fmt`
 /// default field renderer uses `Debug` for string values, so the
 /// asserted shape is `model="claude-test"` not `model=claude-test`
-/// (plan §Phase 2 design constraint #6 explicitly defers to observed
-/// behavior).
+/// (observed rendering behavior).
 #[tokio::test]
 async fn messages_request_starts_log_line() {
     let _guard = REQUEST_STARTED_TESTS_LOCK
@@ -4623,6 +4667,10 @@ impl Provider for ResponsesProvider {
         &self.name
     }
 
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
+    }
+
     async fn complete(
         &self,
         _req: &MessagesRequest,
@@ -4994,7 +5042,7 @@ async fn responses_route_drops_the_failed_providers_header_when_details_are_hidd
 
 #[tokio::test]
 async fn responses_route_keeps_the_internal_500_when_details_are_hidden() {
-    // Plan D5: the Responses route must not reuse the Anthropic-shaped
+    // The Responses route must not reuse the Anthropic-shaped
     // `without_upstream_details`, which rewrites `Internal` into an
     // `UpstreamText` (502). A 500 stays a 500; only the wording changes.
     let usage = UsageStats::new(8);
@@ -5354,6 +5402,10 @@ struct ChatProvider {
 impl Provider for ChatProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -5971,6 +6023,10 @@ struct SystemOneTestProvider {
 impl Provider for SystemOneTestProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        no_rewrite()
     }
 
     async fn complete(
@@ -6933,7 +6989,7 @@ async fn auto_mode_review_stream_without_tool_calls_gets_empty_map() {
     // A well-formed entry with an empty verdict map: the client only
     // ever adds entries to it, and an absent field is what its
     // session-pin logic treats as "no classification from the
-    // platform" (probe F0).
+    // platform".
     assert!(text.contains(r#""tool_uses":{}"#), "stream={text}");
     // No classifier call: there is nothing to judge.
     let reqs = server.received_requests().await.unwrap();

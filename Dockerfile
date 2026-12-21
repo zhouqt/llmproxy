@@ -4,8 +4,7 @@
 # third-party code that runs at build time no network and no credentials**,
 # and to make the binary in the image **readable to an external scanner**.
 #
-# Why the split (the measurements behind it are in
-# plans/harden-cargo-deps.md §2):
+# Why the split:
 #   - `cargo build --offline` is **not a sandbox** -- build.rs still reaches
 #     the network and still reads every environment variable.
 #   - A container with `--network=none` is real kernel-level isolation
@@ -129,6 +128,7 @@ RUN apk add --no-cache ca-certificates \
 
 COPY --from=builder /llmproxy /usr/local/bin/llmproxy
 COPY --from=builder /app/sbom.cdx.json /usr/local/share/llmproxy/sbom.cdx.json
+COPY deploy/pcr-lib.sh /usr/local/bin/pcr-lib.sh
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 

@@ -50,9 +50,9 @@ pub struct ResponsesStreamTranslator {
     final_stop_reason: Option<String>,
     /// `incomplete_details.reason` captured from the terminal
     /// `response.incomplete` event. `finalize` uses it to distinguish a
-    /// content-filter refusal (`refusal`, B2) and to let an incomplete
+    /// content-filter refusal (`refusal`) and to let an incomplete
     /// stream's stop reason override mid-stream function_call items
-    /// (`max_tokens`, B3).
+    /// (`max_tokens`).
     incomplete_reason: Option<String>,
     final_usage: Option<crate::responses::ResponsesUsage>,
     /// Set to true when the stream contains at least one function_call
@@ -410,7 +410,7 @@ impl ResponsesStreamTranslator {
                 delta,
                 ..
             } => {
-                // PR-5 (G3/G4 streaming): map refusal deltas to text deltas
+                // Map refusal deltas to text deltas
                 // on the same text block the upstream will use. We open a
                 // text block if needed (mirrors text_delta path) and route
                 // the delta through the same block. finalize() will land
@@ -644,7 +644,7 @@ impl ResponsesStreamTranslator {
         self.close_open_thinking_block(&mut out);
         let stop_reason = self.final_stop_reason.take();
         let incomplete_reason = self.incomplete_reason.take();
-        // B2 + B3 stop-reason priority:
+        // Stop-reason priority:
         //  1. content_filter → refusal (spec-confirmed reason value)
         //  2. an incomplete stream keeps max_tokens — overriding any
         //     function_call items seen mid-stream, so a truncated tool
@@ -1042,9 +1042,9 @@ mod tests {
         assert_eq!(usage.output_tokens, 10);
     }
 
-    // ── PR-2 · B2 + B3 (streaming) ─────────────────────────────────────
+    // ── stop-reason priority (streaming) ───────────────────────
 
-    /// B2 (streaming): a terminal `response.incomplete` with
+    /// A terminal `response.incomplete` with
     /// `incomplete_details.reason == "content_filter"` must finalize with
     /// stop_reason `refusal`.
     #[test]
@@ -1078,7 +1078,7 @@ mod tests {
         );
     }
 
-    /// B3 core (streaming): an incomplete stream that emitted a
+    /// An incomplete stream that emitted a
     /// function_call item mid-stream must finalize with `max_tokens`, NOT
     /// `tool_use` — a truncated tool call must not read as a completed
     /// tool_use request.
@@ -1125,7 +1125,7 @@ mod tests {
         );
     }
 
-    /// B3 positive regression (streaming): a *completed* stream with a
+    /// A *completed* stream with a
     /// function_call still finalizes with `tool_use`.
     #[test]
     fn stream_completed_with_function_call_returns_tool_use() {
@@ -1160,7 +1160,7 @@ mod tests {
         assert_eq!(delta.stop_reason.as_deref(), Some("tool_use"));
     }
 
-    /// v0.11: a terminal event with an unknown status (including the
+    /// A terminal event with an unknown status (including the
     /// official `cancelled`, which has no dedicated SSE event) falls through
     /// to the `_ => end_turn` fallback — it must NOT be misread as
     /// `max_tokens` and must not read as `tool_use` without a completed item.
@@ -1193,7 +1193,7 @@ mod tests {
         }
     }
 
-    // ── PR-4 · streaming reasoning (G2) ────────────────────────────────
+    // ── streaming reasoning ─────────────────────────────────────
 
     fn reasoning_delta(item_id: &str, delta: &str, seq: u64) -> ResponsesStreamEvent {
         ResponsesStreamEvent::ResponseReasoningTextDelta {
@@ -1592,7 +1592,7 @@ mod tests {
         assert!(evs.is_empty(), "summary_part.done must be a no-op, got {evs:?}");
     }
 
-    /// P2-9: a completed response carrying only reasoning (no text/tool
+    /// A completed response carrying only reasoning (no text/tool
     /// items) must finalize as end_turn with no leftover open blocks — the
     /// thinking block is closed and no text block is created.
     #[test]
@@ -1935,7 +1935,7 @@ mod tests {
             sequence_number: 0,
         });
         // No deltas were sent, so the done text is emitted as a fallback
-        // delta before the stop (P1-1: snapshot-only text blocks).
+        // delta before the stop (snapshot-only text blocks).
         assert_eq!(evs.len(), 2);
         assert!(matches!(
             evs[0],
@@ -2130,11 +2130,10 @@ mod tests {
         assert!(!t.block_map.contains_key(&0));
     }
 
-    /// T1: P0-1 regression — a stream containing a function_call output
-    /// item must produce `stop_reason: "tool_use"` in the final
-    /// MessageDelta, even when response.status says "completed". Without
-    /// this fix, the translator falls through to the status-based mapping
-    /// and emits `end_turn`, causing Claude Code to discard the tool call.
+    /// A stream containing a function_call output item must produce
+    /// `stop_reason: "tool_use"` in the final MessageDelta, even when
+    /// response.status says "completed". Without that, the status-based
+    /// mapping emits `end_turn` and Claude Code discards the tool call.
     #[test]
     fn streaming_function_call_response_reports_tool_use_stop_reason() {
         let mut t = ResponsesStreamTranslator::new("msg_1", "gpt-5");
@@ -2181,7 +2180,7 @@ mod tests {
         );
     }
 
-    /// T3: P0-3 regression — Copilot sometimes sends
+    /// Copilot sometimes sends
     /// `function_call_arguments.delta` / `.done` with a *different*
     /// `output_index` than the `output_item.added` used. The translator
     /// must route by `item_id` via `fc_item_index`, not by the raw
@@ -2247,7 +2246,7 @@ mod tests {
         assert!(stops.is_empty(), "no extra stops after finalize: {stops:?}");
     }
 
-    /// T5 (responses_stream.rs): P0-5 regression — `response.created` with
+    /// `response.created` with
     /// `"usage": null` must not prevent finalization. The translator
     /// should produce default-zero usage rather than erroring.
     #[test]
@@ -2326,7 +2325,7 @@ mod tests {
         assert_eq!(usage.output_tokens, 0);
     }
 
-    /// T6: P1-1 regression — text blocks that only carry content on the
+    /// Text blocks that only carry content on the
     /// `output_text.done` event (no `output_text.delta` in between) must
     /// emit the done text as a fallback delta. Without this fix the client
     /// sees an empty content block because the start block was intentionally
@@ -2389,7 +2388,7 @@ mod tests {
             .any(|e| matches!(e, StreamEvent::ContentBlockDelta { .. })));
     }
 
-    /// T8: P1-5 — a `text.done` event for an output_index that was never
+    /// A `text.done` event for an output_index that was never
     /// opened by `output_item.added` must be silently ignored (not create
     /// a phantom block via allocate_block).
     #[test]
@@ -2423,7 +2422,7 @@ mod tests {
             .any(|e| matches!(e, StreamEvent::ContentBlockStop { .. })));
     }
 
-    /// T9: P1-5 — a `function_call_arguments.done` with an item_id that
+    /// A `function_call_arguments.done` with an item_id that
     /// was never registered (no prior `output_item.added` for that fc
     /// item) must not allocate a phantom block via block_map.
     #[test]
@@ -2455,7 +2454,7 @@ mod tests {
             .any(|e| matches!(e, StreamEvent::ContentBlockStop { .. })));
     }
 
-    /// T15: P1-G — calling finalize() after an Error event has already
+    /// Calling finalize() after an Error event has already
     /// set finalized=true must return an empty vec (no message_delta or
     /// message_stop re-emitted).
     #[test]
@@ -2480,7 +2479,7 @@ mod tests {
         );
     }
 
-    /// T16: P1-G — calling finalize() twice is idempotent; the second
+    /// Calling finalize() twice is idempotent; the second
     /// call returns an empty vec.
     #[test]
     fn finalize_called_twice_emits_nothing_second_time() {
@@ -2505,7 +2504,7 @@ mod tests {
         );
     }
 
-    /// T20: P1-1 — in a multi-part output item, once ANY part receives a
+    /// In a multi-part output item, once ANY part receives a
     /// text delta (`deltas_seen` is keyed by `block_idx`, not
     /// `content_index`), the done event for other parts must NOT emit a
     /// fallback delta. This pins the current invariant — the translator
@@ -2602,7 +2601,7 @@ mod tests {
         );
     }
 
-    /// T23: Error event with missing or nested `message` field still
+    /// Error event with missing or nested `message` field still
     /// produces a terminating error event instead of panicking or being
     /// silently dropped.
     #[test]
@@ -2685,7 +2684,7 @@ mod tests {
         }
     }
 
-    /// T24: response.failed event surfaces error details as an Error event
+    /// response.failed event surfaces error details as an Error event
     /// instead of being silently mapped to end_turn.
     #[test]
     fn response_failed_event_surfaces_error_details_not_end_turn() {
@@ -2739,7 +2738,7 @@ mod tests {
         assert_eq!(error["code"], "rate_limited");
     }
 
-    /// T24b: response.failed without error details still emits an Error
+    /// response.failed without error details still emits an Error
     /// event with a fallback message.
     #[test]
     fn response_failed_without_error_details_uses_fallback_message() {
@@ -2761,7 +2760,7 @@ mod tests {
         assert!(t.finalized, "translator must be finalized");
     }
 
-    /// A1: with `server.expose_upstream_details=false`, an in-stream error frame
+    /// With `server.expose_upstream_details=false`, an in-stream error frame
     /// carries no upstream text (message and code both become generic wording).
     #[test]
     fn error_frames_hide_upstream_text_when_details_are_not_exposed() {
@@ -2820,7 +2819,7 @@ mod tests {
         assert!(error.get("code").is_none(), "{error}");
     }
 
-    /// T21: P2-2 — a text delta for an output_index that was never opened
+    /// A text delta for an output_index that was never opened
     /// (no prior output_item.added) must be silently ignored. Without this
     /// guard, the translator would allocate a phantom block via block_map.
     /// Note: ensure_started() still fires a MessageStart, so the output
@@ -2843,7 +2842,7 @@ mod tests {
         );
     }
 
-    /// T22: P2-2 — a function_call_arguments delta for an item_id that was
+    /// A function_call_arguments delta for an item_id that was
     /// never registered (no prior output_item.added for that fc item) must
     /// not allocate a phantom block via block_map.
     #[test]
@@ -2863,9 +2862,9 @@ mod tests {
         );
     }
 
-    // ── PR-5 · refusal (streaming) ───────────────────────────────────
+    // ── refusal (streaming) ───────────────────────────────────
 
-    /// PR-5 (G3/G4 streaming): a `response.refusal.delta` stream must
+    /// A `response.refusal.delta` stream must
     /// land on the same text block as the message item that opens it,
     /// delivered as a TextDelta (Anthropic has no refusal-specific
     /// delta type). The downstream stop_reason is decided by the
@@ -2907,7 +2906,7 @@ mod tests {
         ));
     }
 
-    /// PR-5: `response.refusal.done` closes the text block; if no delta
+    /// `response.refusal.done` closes the text block; if no delta
     /// preceded it, the done text is emitted as a fallback delta so the
     /// client doesn't see an empty block (parity with `output_text.done`).
     #[test]
@@ -2972,9 +2971,9 @@ mod tests {
         assert_eq!(delta.stop_reason.as_deref(), Some("refusal"));
     }
 
-    // ── PR-6b · output_tokens_details.thinking_tokens (Responses stream) ──
+    // ── output_tokens_details.thinking_tokens (Responses stream) ──
 
-    /// PR-6b (Responses stream): the final MessageDelta's usage must
+    /// The final MessageDelta's usage must
     /// carry `output_tokens_details.thinking_tokens` when the upstream
     /// returned `output_tokens_details.reasoning_tokens`, and must
     /// omit the field entirely when absent or zero.

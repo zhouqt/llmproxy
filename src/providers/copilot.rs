@@ -251,8 +251,8 @@ impl std::fmt::Display for CopilotFetchError {
 
 impl std::error::Error for CopilotFetchError {}
 
-/// Why [`CopilotProvider::headers`] could not build a legal header map
-/// (audit L2). The two variants are distinguished so callers only wipe
+/// Why [`CopilotProvider::headers`] could not build a legal header map.
+/// The two variants are distinguished so callers only wipe
 /// the token store when the *token* is the problem — a config typo in
 /// `vscode_version` would otherwise trigger a pointless re-bootstrap
 /// loop, because a freshly fetched token could not be put on the wire
@@ -289,8 +289,8 @@ impl std::fmt::Display for HeaderBuildError {
 /// The whitelist only takes effect when the cache is hot AND the entry
 /// advertises both endpoints. On a cold cache even these models go to
 /// `/responses` — the same as the historical `gpt-5` prefix heuristic, so
-/// this is not a regression. Kept until a real-device smoke test (Phase 4)
-/// proves the Responses path is safe, then narrowed.
+/// this is not a regression. Kept until a real-device smoke test proves
+/// the Responses path is safe.
 fn prefers_chat_via_enterworktree(model: &str) -> bool {
     model.starts_with("gpt-5")
 }
@@ -642,7 +642,7 @@ impl CopilotProvider {
     /// when a value is not a legal HTTP header value — the bearer token
     /// comes from the on-disk token store and `vscode_version` from the
     /// config, and a corrupt file or config typo must surface as a
-    /// rejected-credentials error, not a request-path panic (audit L2).
+    /// rejected-credentials error, not a request-path panic.
     /// The error never echoes the offending value: the token is a
     /// credential, `vscode_version` is operator input.
     fn headers(
@@ -694,8 +694,8 @@ impl CopilotProvider {
         Ok(h)
     }
 
-    /// [`Self::headers`] mapped to the request-path error contract
-    /// (audit L2): a value that cannot be put on the wire is rejected
+    /// [`Self::headers`] mapped to the request-path error contract:
+    /// a value that cannot be put on the wire is rejected
     /// credentials. A corrupt *token* wipes the store so the background
     /// loop re-bootstraps — the same contract as `refresh_token`'s
     /// `AuthRejected` arm. A corrupt `vscode_version` is a config error:
@@ -800,7 +800,7 @@ impl CopilotProvider {
                 // fast-fail with 401 so the fallback chain skips Copilot
                 // immediately. Bootstrap is owned by `start_bootstrap`
                 // (called from the background refresh loop and from
-                // POST /admin/copilot/auth). See fix-R2.
+                // POST /admin/copilot/auth).
                 return Err(ProxyError::Upstream {
                     status: 401,
                     body: "github_copilot not authenticated".to_string(),
@@ -875,7 +875,7 @@ impl CopilotProvider {
     /// user-facing device-code info immediately. Used by both the
     /// background refresh loop and the admin endpoint so concurrent
     /// triggers fail fast with "already in progress" instead of
-    /// duplicating the device flow. See fix-R2.
+    /// duplicating the device flow.
     pub async fn start_bootstrap(self: Arc<Self>) -> Result<DeviceCodeResponse> {
         // One bootstrap at a time. The flag is the ownership token: it
         // is set here, cleared by the spawned task when it finishes
@@ -1260,7 +1260,7 @@ impl CopilotProvider {
             }
             Err(CopilotFetchError::AuthRejected { status, body }) => {
                 // AuthRejected on this path can only come from a header
-                // value that cannot be put on the wire (audit L2) — the
+                // value that cannot be put on the wire — the
                 // stored token is corrupt. Same contract as
                 // `refresh_token`'s AuthRejected arm: wipe the store so
                 // the background loop re-bootstraps, and drop the memory
@@ -1322,7 +1322,7 @@ impl CopilotProvider {
         // A corrupt stored token (or a non-header-safe vscode_version)
         // cannot be put on the wire at all — classify it as rejected
         // credentials so the caller clears the store/cache instead of
-        // panicking or retrying forever (audit L2).
+        // panicking or retrying forever.
         let headers = match self.headers(token) {
             Ok(h) => h,
             Err(err) => {
@@ -1443,7 +1443,7 @@ impl CopilotProvider {
     ) -> Result<ProviderOutput> {
         let mut responses_req = crate::conversion::anthropic_to_responses_request(req, merged)?;
         responses_req.stream = false;
-        // PR-9: Copilot strips high-risk fields before serialization.
+        // Copilot strips high-risk fields before serialization.
         // Copilot's request-side tolerance is unverified (closed source,
         // strict validators, unknown models return 200 error envelopes);
         // sending these would risk 400 errors. service_tier is the most
@@ -1486,7 +1486,7 @@ impl CopilotProvider {
     ) -> Result<ProviderOutput> {
         let mut responses_req = crate::conversion::anthropic_to_responses_request(req, merged)?;
         responses_req.stream = true;
-        // PR-9: strip high-risk fields before serialization (see
+        // Strip high-risk fields before serialization (see
         // complete_via_responses_api for rationale).
         strip_high_risk_fields_responses(&mut responses_req);
         let body = serde_json::to_value(responses_req)?;
@@ -1518,7 +1518,7 @@ impl CopilotProvider {
         let mut openai_req = crate::conversion::anthropic_to_openai_request(req, merged, false)?;
         openai_req.stream = false;
         openai_req.stream_options = None;
-        // PR-9: strip high-risk fields before serialization (see
+        // Strip high-risk fields before serialization (see
         // complete_responses for rationale).
         strip_high_risk_fields_chat(&mut openai_req);
         let body = serde_json::to_value(openai_req)?;
@@ -1536,8 +1536,7 @@ impl CopilotProvider {
         // error envelope when the model name isn't recognized, instead of
         // a 4xx. Detect the envelope before deserializing as ChatResponse
         // so the client sees the real upstream message rather than a
-        // generic 500 "missing field `object`" — see fix-R8 in
-        // docs/TEST_ISSUES.md.
+        // generic 500 "missing field `object`".
         let parsed: Value = serde_json::from_str(&text)?;
         if crate::openai::looks_like_error_envelope(&parsed) {
             return Err(ProxyError::Upstream {
@@ -1562,11 +1561,11 @@ impl CopilotProvider {
         openai_req.stream = true;
         openai_req.stream_options = Some(crate::openai::StreamOptions {
             include_usage: true,
-            // PR-9: include_obfuscation has no Anthropic source; keep
+            // Include_obfuscation has no Anthropic source; keep
             // absent on the wire (upstream default false).
             include_obfuscation: None,
         });
-        // PR-9: strip high-risk fields before serialization (see
+        // Strip high-risk fields before serialization (see
         // complete_responses for rationale).
         strip_high_risk_fields_chat(&mut openai_req);
         let body = serde_json::to_value(openai_req)?;
@@ -1612,7 +1611,7 @@ impl CopilotProvider {
 
     /// Clone the client's raw Responses body and apply the two Copilot
     /// fixes the Messages path also applies: the model rewrite and the
-    /// PR-9 high-risk strip (raw form — the body is not re-serialized
+    /// high-risk field strip (raw form — the body is not re-serialized
     /// through the typed struct, so unmodelled client fields survive).
     fn responses_passthrough_body(
         &self,
@@ -1636,9 +1635,9 @@ impl CopilotProvider {
     }
 
     /// Clone the client's raw Chat Completions body and apply the
-    /// protocol-layer patches plus Copilot's own outbound fix (the PR-9
-    /// high-risk strip, raw form — the body is not re-serialized through
-    /// the typed request, so unmodelled client fields survive).
+    /// protocol-layer patches plus Copilot's own outbound fix (the
+    /// high-risk field strip, raw form — the body is not re-serialized
+    /// through the typed request, so unmodelled client fields survive).
     fn chat_passthrough_body(
         &self,
         raw: &Value,
@@ -1759,12 +1758,12 @@ fn chat_upstream_error(status: u16, body: String) -> ProxyError {
 /// Combine the configured provider-level rewrite table with the
 /// runtime per-call map. Runtime entries override configured ones
 /// when keys collide (mirrors `OpenAiCompatProvider`).
-/// PR-9: strip high-risk fields from a Chat request before sending to
+/// Strip high-risk fields from a Chat request before sending to
 /// Copilot. Copilot's request-side tolerance is unverified (closed
 /// source, strict validators, unknown models return 200 error
 /// envelopes); these fields have the highest 400 risk on Copilot.
 ///
-/// Stripped (all PR-9 P2 high-risk):
+/// Stripped (all high-risk):
 /// - `service_tier` — OpenAI tier hint; would 400 on Copilot
 /// - `prediction` — speculative content
 /// - `logit_bias` — token-bias map
@@ -1783,11 +1782,10 @@ fn strip_high_risk_fields_chat(req: &mut crate::openai::ChatRequest) {
     req.verbosity = None;
 }
 
-/// PR-9, raw form: the same strip as
-/// [`strip_high_risk_fields_chat`] on a `serde_json::Value`, for the Chat
-/// passthrough path where the client's body is never round-tripped through
-/// the typed request (D13 — the passthrough must still apply the
-/// provider's outbound fixes).
+/// Raw form of [`strip_high_risk_fields_chat`] on a `serde_json::Value`,
+/// for the Chat passthrough path where the client's body is never
+/// round-tripped through the typed request (the passthrough must still
+/// apply the provider's outbound fixes).
 fn strip_high_risk_fields_chat_raw(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -1806,15 +1804,10 @@ fn strip_high_risk_fields_chat_raw(body: &mut Value) {
     }
 }
 
-/// PR-9: strip high-risk fields from a Responses request before sending
-/// to Copilot. The Responses path puts some fields under `extra.text`
-/// (verbosity), so we have to clear both the typed field and the
-/// nested text object.
-/// PR-9, raw form: same strip as
-/// [`strip_high_risk_fields_responses`] but on a `serde_json::Value`, for
-/// the passthrough path where the client's body is never round-tripped
-/// through the typed struct (D13 — the passthrough must still apply the
-/// provider's outbound fixes).
+/// Raw form of [`strip_high_risk_fields_responses`] on a
+/// `serde_json::Value`, for the passthrough path where the client's
+/// body is never round-tripped through the typed struct (the
+/// passthrough must still apply the provider's outbound fixes).
 fn strip_high_risk_fields_responses_raw(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -1825,6 +1818,10 @@ fn strip_high_risk_fields_responses_raw(body: &mut Value) {
     }
 }
 
+/// Strip high-risk fields from a Responses request before sending to
+/// Copilot. The Responses path puts some fields under `extra.text`
+/// (verbosity), so we have to clear both the typed field and the nested
+/// text object.
 fn strip_high_risk_fields_responses(req: &mut crate::responses::ResponsesRequest) {
     req.service_tier = None;
     // verbosity lives under `extra.text.verbosity` on Responses; clear
@@ -1841,20 +1838,8 @@ impl Provider for CopilotProvider {
         &self.name
     }
 
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
-    }
-
-    fn can_serve_model(&self, model: &str) -> bool {
-        // Mirrors OpenAiCompatProvider: empty rewrite table accepts any
-        // model verbatim (Copilot exposes its own catalog); a non-empty
-        // table is an explicit allow-list — see fix-R11.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     async fn list_models(&self) -> Option<Vec<serde_json::Value>> {
@@ -1962,11 +1947,11 @@ impl Provider for CopilotProvider {
     /// speaks the Responses protocol, so the only correct upstream is
     /// `/responses`, whatever the model's chat-advertisement says.
     ///
-    /// The provider's outbound fixes are kept: PR-9's strip is applied to
-    /// the raw body (`service_tier` and `text.verbosity` removed,
-    /// `text.format` preserved). Passthrough means "the client's fields
-    /// survive conversion", not "skip the provider's outbound fixes"
-    /// (D13). The token / 401-refresh mechanism comes for free through
+    /// The provider's outbound fixes are kept: the high-risk field strip
+    /// is applied to the raw body (`service_tier` and `text.verbosity`
+    /// removed, `text.format` preserved). Passthrough means "the client's
+    /// fields survive conversion", not "skip the provider's outbound
+    /// fixes". The token / 401-refresh mechanism comes for free through
     /// [`Self::send_with_token`].
     async fn responses_complete(
         &self,
@@ -2032,8 +2017,8 @@ impl Provider for CopilotProvider {
     /// responses-only model surfaces its 400 and the client should use
     /// `/v1/responses`.
     ///
-    /// The provider's outbound fixes are kept: the PR-9 strip is applied
-    /// to the raw body, and the token / 401-refresh mechanism comes for
+    /// The provider's outbound fixes are kept: the high-risk field strip
+    /// is applied to the raw body, and the token / 401-refresh mechanism comes for
     /// free through [`Self::send_with_token`].
     async fn chat_complete(
         &self,
@@ -2058,16 +2043,7 @@ impl Provider for CopilotProvider {
                 return Err(ProxyError::Upstream { status: 502, body: text });
             }
         };
-        // A real completion wins over an informational error object beside
-        // it; only a body with no `choices` can be an error envelope /
-        // contract violation (Copilot answers unknown models this way).
-        if value.get("choices").and_then(Value::as_array).is_some() {
-            return Ok(crate::providers::ChatOutput::Json(value));
-        }
-        if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream { status: 400, body: text });
-        }
-        Err(ProxyError::Upstream { status: 502, body: text })
+        crate::providers::classify_chat_completion_response(value, text)
     }
 
     /// Streaming twin of the passthrough above.
@@ -2103,9 +2079,9 @@ mod tests {
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // ── PR-9 · high-risk field stripping ────────────────────────────────
+    // ── high-risk field stripping ────────────────────────────────
 
-    /// PR-9: `strip_high_risk_fields_chat` clears every P2 high-risk
+    /// `strip_high_risk_fields_chat` clears every high-risk
     /// field Copilot's strict validators are most likely to 400 on.
     /// The Anthropic→OpenAI translator may set some of these fields
     /// (service_tier, verbosity, safety_identifier); the Copilot path
@@ -2159,7 +2135,7 @@ mod tests {
         assert_eq!(req.seed, Some(12345));
     }
 
-    /// PR-9: `strip_high_risk_fields_responses` clears service_tier and
+    /// `strip_high_risk_fields_responses` clears service_tier and
     /// the nested `extra.text.verbosity`. `extra.text.format` is
     /// preserved (Copilot accepts json_schema shaping).
     #[test]
@@ -2208,31 +2184,31 @@ mod tests {
         );
     }
 
-    /// PR-9 (plan:437/427): the Copilot mock double-assertion — "accepts
-    /// without 400". A request carrying the low-risk P2 fields that
+    /// The Copilot mock double-assertion — "accepts
+    /// without 400". A request carrying the low-risk optional fields that
     /// survive stripping (n/presence_penalty/frequency_penalty/seed, plus
-    /// PR-8's parallel_tool_calls) must be accepted by Copilot with a
-    /// 200. This is the "wiremock 200 accepts" half: Copilot tolerates
-    /// these fields (they are NOT stripped because the plan's Opus
-    /// survey found Copilot accepts them), so the request succeeds.
+    /// parallel_tool_calls) must be accepted by Copilot with a 200. This
+    /// is the "wiremock 200 accepts" half: Copilot tolerates these fields
+    /// (they are NOT stripped because Copilot accepts them), so the
+    /// request succeeds.
     ///
-    /// The conversion layer never injects these fields today (plan M3c
-    /// "explicitly not write" -- Anthropic has no source for them), so we build the
-    /// ChatRequest by hand to simulate a future injection, strip the
-    /// high-risk subset exactly as `complete_chat` does, and send it.
-    /// The final provider request JSON is asserted via wiremock matchers
-    /// (plan:538): `body_partial_json` locks the low-risk fields present,
-    /// `JsonFieldAbsent` locks the stripped high-risk ones absent.
+    /// The conversion layer never injects these fields today (Anthropic
+    /// has no source for them), so we build the ChatRequest by hand to
+    /// simulate a future injection, strip the high-risk subset exactly as
+    /// `complete_chat` does, and send it. The final provider request JSON
+    /// is asserted via wiremock matchers: `body_partial_json` locks the
+    /// low-risk fields present, `JsonFieldAbsent` locks the stripped
+    /// high-risk ones absent.
     #[tokio::test]
     async fn copilot_accepts_p2_fields_without_400() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .and(header("authorization", "Bearer copilot-token"))
-            // plan:538 — assert the *final provider request JSON* via
-            // wiremock matchers, not just serde round-trip: body_partial_json
-            // locks the low-risk P2 fields present on the wire (n is a
-            // plan:433 "write" field, not stripped), JsonFieldAbsent locks the
+            // Assert the *final provider request JSON* via wiremock
+            // matchers, not just serde round-trip: body_partial_json locks
+            // the low-risk optional fields present on the wire (n is a
+            // write field, not stripped), JsonFieldAbsent locks the
             // stripped high-risk ones absent. A shape mismatch makes
             // wiremock return 404 (no matching mock) and fail the 200
             // assertion below.
@@ -2308,7 +2284,7 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
-    /// PR-9 (plan:437/427): the Copilot mock double-assertion — "rejects
+    /// The Copilot mock double-assertion — "rejects
     /// surfaces fallback". If Copilot 400s (e.g. a field it does NOT
     /// tolerate, or an unknown-model envelope), the provider must
     /// surface the upstream error unchanged (`ProxyError::Upstream`) so
@@ -2318,10 +2294,10 @@ mod tests {
     /// It goes through `complete()` (the production path) rather than
     /// `send_with_token` so the 400 → `ProxyError::Upstream` conversion
     /// is what's asserted (send_with_token returns a raw Response and
-    /// never produces that error). The request carries no P2 fields
-    /// because the conversion layer never injects them (plan M3c
-    /// "explicitly not write"), so a field-triggered 400 cannot be produced through
-    /// the production path — this test locks the error-surfacing
+    /// never produces that error). The request carries no optional fields
+    /// because the conversion layer never injects them, so a
+    /// field-triggered 400 cannot be produced through the production path
+    /// — this test locks the error-surfacing
     /// mechanism the router depends on for fallback.
     #[tokio::test]
     async fn copilot_rejects_p2_fields_surfaces_fallback() {
@@ -2492,7 +2468,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrupt_copilot_token_is_rejected_and_clears_store() {
-        // Audit L2: a token that cannot be a legal HTTP header value must
+        // A token that cannot be a legal HTTP header value must
         // surface as rejected credentials, not a request-path panic. The
         // failure happens in `request_headers`, before any network call,
         // so the dead URL is never contacted.
@@ -3891,9 +3867,9 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
     async fn complete_surfaces_error_envelope_on_http_200() {
         // GitHub Copilot returns HTTP 200 with an OpenAI error envelope
         // when the requested model isn't supported. Without the envelope
-        // check (mirroring OpenAiCompatProvider's fix-F), ChatResponse
-        // deserialization fails with "missing field `object`" and the
-        // client sees a generic 500. See fix-R8 in docs/TEST_ISSUES.md.
+        // check (mirroring the OpenAI-compatible provider's envelope
+        // normalization), ChatResponse deserialization fails with
+        // "missing field `object`" and the client sees a generic 500.
         let server = MockServer::start().await;
         let envelope = json!({
             "error": {
@@ -4255,7 +4231,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // device flow inline — that would block the request for up to 10
         // minutes. It must fast-fail with a clear 401 so the fallback
         // chain skips Copilot immediately. Bootstrap is owned by
-        // `start_bootstrap`. See fix-R2.
+        // `start_bootstrap`.
         let mut env = env_lock();
         let server = MockServer::start().await;
         // The device-code endpoint must NOT be hit — refresh_token
@@ -4328,7 +4304,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // failure as "no token" and proceed to device flow — it must log
         // the warn and fast-fail with 401 so the operator can see why
         // credentials didn't load and the fallback chain skips Copilot.
-        // Device flow is owned by `start_bootstrap` now. See fix-R2.
+        // Device flow is owned by `start_bootstrap`.
         let mut env = env_lock();
         let server = MockServer::start().await;
         // The device-code endpoint must NOT be hit.
@@ -4398,7 +4374,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // endpoint (401), refresh_token must clear the store so the
         // background loop / admin endpoint can re-bootstrap, but it
         // must NOT inline a device flow — that would block the request
-        // for up to 10 minutes. Return Err 401 instead. See fix-R2.
+        // for up to 10 minutes. Return Err 401 instead.
         let mut env = env_lock();
         let server = MockServer::start().await;
         // Copilot token endpoint rejects the stored token.
@@ -4490,7 +4466,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // code, return DeviceCodeResponse immediately, then complete
         // the device flow + Copilot token exchange in the background
         // and persist the result. After the loop completes, the store
-        // and in-memory cache must both hold the new tokens. See fix-R2.
+        // and in-memory cache must both hold the new tokens.
         // Uses real (non-paused) tokio time because the spawned task's
         // poll loop sleeps on tokio::time::sleep — pausing time would
         // require manually advancing the clock from the test body, but
@@ -4624,7 +4600,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // When start_bootstrap is called while another bootstrap is
         // already running, the second call must fail fast with a clear
         // "already in progress" error instead of kicking off a second
-        // device flow. See fix-R2.
+        // device flow.
         let mut env = env_lock();
         let server = MockServer::start().await;
         // The device-code endpoint must NOT be hit: the second call's
@@ -5130,7 +5106,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         assert_eq!(cached[0].id, "grok-4.5");
         assert_eq!(cached[0].supported_endpoints, vec!["/responses"]);
 
-        // Intentional behavior change (Opus P1-A): /v1/models is served
+        // Intentional behavior: /v1/models is served
         // from the disk cache on cold start instead of returning None.
         let listed = provider
             .list_models()
@@ -5222,7 +5198,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         );
         assert!(
             path.exists(),
-            "disk cache is endpoint-routing metadata, independent of auth state; kept on 401 (Opus P2-B)"
+            "disk cache is endpoint-routing metadata, independent of auth state; kept on 401"
         );
     }
 
@@ -5230,7 +5206,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
     async fn complete_bootstrap_removes_stale_account_disk_cache() {
         // A fresh OAuth cycle may belong to a different account whose model
         // set differs. The previous account's persisted snapshot must not
-        // survive to be loaded by a cold restart (Opus P1-C). A transient
+        // survive to be loaded by a cold restart. A transient
         // /models failure (5xx) keeps the fetch from re-persisting, so a
         // missing file here proves the removal inside complete_bootstrap.
         // Real tokio time: the device-flow poll sleeps on tokio::time::sleep.
@@ -5627,7 +5603,7 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         // Start a bootstrap while a token is already in memory.
         // complete_bootstrap calls cache_models_with_token, which must
         // fetch /models. Mock /models with .expect(1) so we know it was
-        // called. Also serves as the round-3 deadlock regression test:
+        // called. Also serves as a deadlock regression test:
         // if complete_bootstrap ever goes back through ensure_token
         // while holding refresh_lock, this hangs until the timeout fires.
         let mut env = env_lock();
@@ -6708,11 +6684,11 @@ Please, don't. https://github.com/styleguide/templates/2.0\n-->\n\
         assert_eq!(sent["model"], "m");
         assert!(
             sent.get("service_tier").is_none(),
-            "PR-9 must still strip service_tier on the passthrough path: {sent}"
+            "service_tier must be stripped on the passthrough path: {sent}"
         );
         assert!(
             sent["text"].get("verbosity").is_none(),
-            "PR-9 must still strip text.verbosity on the passthrough path: {sent}"
+            "text.verbosity must be stripped on the passthrough path: {sent}"
         );
         assert_eq!(
             sent["text"]["format"]["type"], "json_schema",
@@ -6821,7 +6797,7 @@ data: [DONE]\n\n";
         assert_eq!(sent["model"], "upstream-model");
         assert_eq!(sent["stream"], false);
         for key in ["service_tier", "logprobs", "metadata"] {
-            assert!(sent.get(key).is_none(), "PR-9 strip must remove {key}: {sent}");
+            assert!(sent.get(key).is_none(), "high-risk field must be stripped: {key}: {sent}");
         }
         assert_eq!(
             sent["vendor_extension"]["keep"],

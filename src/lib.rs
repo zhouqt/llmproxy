@@ -49,8 +49,7 @@ macro_rules! expect_variant {
 /// callsite `Interest` cache doesn't poison the first event with a
 /// "max level = off" decision.
 ///
-/// Why this ctor is necessary (Phase 2 of
-/// `plans/feat-fallback-logging-rework.md`): without it, the very
+/// Why this ctor is necessary: without it, the very
 /// first `tracing::event!` macro expanded in the lib-test binary
 /// would see "no subscriber" and permanently cache
 /// `Interest::never()` for that callsite's `TypeId`. Subsequent

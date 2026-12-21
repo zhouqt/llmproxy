@@ -32,7 +32,7 @@ Responses request:
 - `openai_responses` and `github_copilot` **pass it through raw** (the client
   body is a `serde_json::Value`; only `model` — and `stream` on the streaming
   call — is patched, plus the provider's existing outbound fixes: identity
-  headers, copilot's PR-9 field strip and token refresh)
+  headers, copilot's high-risk field strip and token refresh)
 - `openai_compat` **converts** (Responses→Chat request, Chat→Responses response
   / SSE)
 - `anthropic` inherits the trait default and is **skipped**
@@ -55,7 +55,7 @@ an upstream fault), and a chain that is entirely skips terminates in
 
 The handler extracts a raw `serde_json::Value` and parses a typed
 `ResponsesRequest` from the same value. The raw view is what passthrough
-providers forward (byte-level field fidelity, `D2`); the typed view is what the
+providers forward (byte-level field fidelity); the typed view is what the
 converter and the router read. The non-streaming response returned to the client
 is likewise the **upstream's own JSON with `model` patched** — the typed
 `ResponsesResponse` parse exists only as a contract check (a mismatch is a 500

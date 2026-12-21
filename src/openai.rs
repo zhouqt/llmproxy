@@ -66,66 +66,66 @@ pub struct ChatRequest {
     /// `cache_control` markers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_retention: Option<String>,
-    /// PR-7: OpenAI `service_tier`. Forwarded from Anthropic
-    /// `service_tier` per plan v0.7 mapping (auto→auto same-value
-    /// passthrough; standard_only is dropped — no OpenAI equivalent).
+    /// OpenAI `service_tier`. Forwarded from Anthropic
+    /// `service_tier` (auto→auto same-value passthrough; standard_only
+    /// is dropped — no OpenAI equivalent).
     /// Valid OpenAI values: auto/default/flex/scale/priority/fast.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// PR-8: OpenAI `parallel_tool_calls`. Maps from Anthropic
+    /// OpenAI `parallel_tool_calls`. Maps from Anthropic
     /// `tool_choice.disable_parallel_tool_use` (true → false, default
     /// → None; OpenAI's wire default is true so leaving this absent
     /// when disable_parallel_tool_use is unset/false is correct).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
-    /// PR-8: OpenAI `safety_identifier` (maxLength 64 per spec).
+    /// OpenAI `safety_identifier` (maxLength 64 per spec).
     /// String passthrough from Anthropic's user identity, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
-    /// PR-8: OpenAI `verbosity` (low/medium/high, default medium).
+    /// OpenAI `verbosity` (low/medium/high, default medium).
     /// Spec enum `Verbosity`. Same enum on the Responses path
-    /// (text.verbosity) per plan v0.7 P1-3.
+    /// (text.verbosity).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verbosity: Option<String>,
-    /// PR-9: OpenAI `n` — number of chat completion choices to
+    /// OpenAI `n` — number of chat completion choices to
     /// generate. Anthropic has no equivalent (single-choice API);
     /// clients that need `n>1` would have to use OpenAI directly.
     /// Default = 1 upstream; not surfaced to clients, hence None
     /// unless explicitly set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,
-    /// PR-9: OpenAI `logit_bias` — token-id → bias map (-100..100).
+    /// OpenAI `logit_bias` — token-id → bias map (-100..100).
     /// Map<String, i32> per spec. Anthropic has no equivalent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logit_bias: Option<std::collections::HashMap<String, i32>>,
-    /// PR-9: OpenAI `logprobs` — whether to return log probabilities.
+    /// OpenAI `logprobs` — whether to return log probabilities.
     /// Anthropic has no equivalent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,
-    /// PR-9: OpenAI `top_logprobs` — number of most-likely tokens to
+    /// OpenAI `top_logprobs` — number of most-likely tokens to
     /// return at each position (0..=20). Requires `logprobs=true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<u32>,
-    /// PR-9: OpenAI `prediction` — speculative content for faster
+    /// OpenAI `prediction` — speculative content for faster
     /// responses (`content`/`type`). Anthropic has no equivalent.
     /// `Value` here to keep the wire shape tolerant of all spec
     /// sub-fields without a full enum model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prediction: Option<Value>,
-    /// PR-9: OpenAI `metadata` — arbitrary key-value tags attached to
+    /// OpenAI `metadata` — arbitrary key-value tags attached to
     /// the request for billing/analytics. Anthropic has no equivalent.
     /// `Value` keeps the field shape-tolerant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
-    /// PR-9: OpenAI `presence_penalty` (-2.0..=2.0). Distinct from
+    /// OpenAI `presence_penalty` (-2.0..=2.0). Distinct from
     /// `frequency_penalty`. Anthropic has no equivalent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f32>,
-    /// PR-9: OpenAI `frequency_penalty` (-2.0..=2.0). Distinct from
+    /// OpenAI `frequency_penalty` (-2.0..=2.0). Distinct from
     /// `presence_penalty`. Anthropic has no equivalent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f32>,
-    /// PR-9: OpenAI `seed` — best-effort deterministic sampling seed.
+    /// OpenAI `seed` — best-effort deterministic sampling seed.
     /// Anthropic has no equivalent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
@@ -136,7 +136,7 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamOptions {
     pub include_usage: bool,
-    /// PR-9: OpenAI `stream_options.include_obfuscation` — whether the
+    /// OpenAI `stream_options.include_obfuscation` — whether the
     /// provider should obfuscate certain streamed data. Anthropic has
     /// no equivalent, so this is only ever set when a future PR wires a
     /// Claude Code extension surface to it; absent on the wire by
@@ -286,9 +286,9 @@ pub struct AssistantMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default)]
     pub reasoning_content: Option<String>,
-    /// PR-6a: spec `AssistantMessage.refusal` — surfaces when the model
-    /// refuses to comply. Plan v0.11: this proxy never emits audio, so
-    /// `audio` is deliberately not modeled (PR-6a scope, v0.11 P0-5).
+    /// Spec `AssistantMessage.refusal` — surfaces when the model
+    /// refuses to comply. `audio` is deliberately not modeled because
+    /// this proxy never emits audio.
     #[serde(default)]
     pub refusal: Option<String>,
 }
@@ -305,14 +305,14 @@ pub struct ChatUsage {
     /// reasoning models. Not surfaced to the Anthropic client today
     /// (Anthropic's `Usage` schema has no equivalent field) — kept
     /// here so the proxy can warn operators when output is dominated
-    /// by reasoning. See fix-R6 in docs/TEST_ISSUES.md.
+    /// by reasoning.
     #[serde(default)]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
-    /// PR-7: upstream OpenAI `service_tier` (auto/default/flex/scale/
+    /// Upstream OpenAI `service_tier` (auto/default/flex/scale/
     /// priority/fast) echoed back as an Anthropic `Usage.service_tier`
     /// string for the client to interpret. Anthropic's own response
     /// enum is standard/priority/batch; only `priority` overlaps — the
-    /// rest pass through unvalidated (plan v0.12 P1-B).
+    /// rest pass through unvalidated.
     #[serde(default)]
     pub service_tier: Option<String>,
 }
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(chunk.extra["x-opencode-type"], "inference-cost");
     }
 
-    /// PR-9: `StreamOptions.include_obfuscation` is absent on the wire
+    /// `StreamOptions.include_obfuscation` is absent on the wire
     /// when `None` (the only value the conversion layer produces today —
     /// Anthropic has no source for it). Presence is gated by
     /// `skip_serializing_if`, so the field must not leak a bare `null`.
@@ -488,7 +488,7 @@ mod tests {
         );
     }
 
-    /// PR-9: `StreamOptions.include_obfuscation: Some(true)` must
+    /// `StreamOptions.include_obfuscation: Some(true)` must
     /// serialize to `true` — a future PR that wires a Claude Code
     /// extension surface to it needs the round-trip to hold.
     #[test]
@@ -501,14 +501,14 @@ mod tests {
         assert_eq!(v["include_obfuscation"], true);
     }
 
-    // ── PR-9 · P2 field wire round-trips ────────────────────────────────
+    // ── optional field wire round-trips ──────────────────────────
 
-    /// PR-9: every P2 field added in PR-9 must serialize onto the wire
-    /// when set. Anthropic has no source for any of them today, so the
-    /// conversion layer keeps them None — but the wire types must be
-    /// able to carry them (that's the "write" half of plan M3c).
+    /// Every optional field must serialize onto the wire when set.
+    /// Anthropic has no source for any of them today, so the
+    /// conversion layer keeps them None, but the wire types must be
+    /// able to carry them.
     #[test]
-    fn chat_request_serializes_all_pr9_p2_fields() {
+    fn chat_request_serializes_all_optional_fields() {
         use std::collections::HashMap;
         let req = ChatRequest {
             model: "m".into(),
@@ -557,11 +557,11 @@ mod tests {
         assert_eq!(v["stream_options"]["include_obfuscation"], true);
     }
 
-    /// PR-9: the same P2 fields must be absent from the wire when unset
-    /// (the "explicitly not write" half of plan M3c -- every field is Option with
-    /// skip_serializing_if, so a bare null must never leak).
+    /// The same optional fields must be absent from the wire when
+    /// unset (every field is Option with skip_serializing_if, so a bare
+    /// null must never leak).
     #[test]
-    fn chat_request_default_omits_pr9_p2_fields() {
+    fn chat_request_default_omits_optional_fields() {
         let req = ChatRequest {
             model: "m".into(),
             messages: vec![],
@@ -675,10 +675,9 @@ pub struct ChunkDelta {
     pub tool_calls: Option<Vec<ChunkToolCall>>,
     #[serde(default)]
     pub reasoning_content: Option<String>,
-    /// PR-6a: spec `ChatCompletionStreamResponseDelta.refusal`. Plan
-    /// v0.7 + v0.11 confirm `audio`/`annotations` are NOT in spec for
-    /// the delta — only `content/function_call/tool_calls/role/refusal`.
-    /// `audio`/`annotations` deliberately not modeled.
+    /// Spec `ChatCompletionStreamResponseDelta.refusal`. The spec delta
+    /// has only `content/function_call/tool_calls/role/refusal`;
+    /// `audio`/`annotations` are deliberately not modeled.
     #[serde(default)]
     pub refusal: Option<String>,
 }
@@ -751,9 +750,9 @@ mod looks_like_error_envelope_tests {
         assert!(looks_like_error_envelope(&body));
     }
 
-    // ── PR-6a · Chat refusal wire field ───────────────────────────────
+    // ── Chat refusal wire field ───────────────────────────────
 
-    /// PR-6a: spec `ChatCompletionStreamResponseDelta.refusal` decodes
+    /// Spec `ChatCompletionStreamResponseDelta.refusal` decodes
     /// to `ChunkDelta.refusal: Option<String>`. Other delta fields
     /// (`role`/`content`/`tool_calls`) absent in this fixture must default
     /// to `None`.
@@ -771,7 +770,7 @@ mod looks_like_error_envelope_tests {
         assert!(delta.reasoning_content.is_none());
     }
 
-    /// PR-6a: a delta with no `refusal` field decodes with `refusal: None`
+    /// A delta with no `refusal` field decodes with `refusal: None`
     /// — confirms `#[serde(default)]` is in place so tolerant upstreams
     /// (Copilot) that omit the field don't 400.
     #[test]
@@ -781,7 +780,7 @@ mod looks_like_error_envelope_tests {
         assert!(delta.refusal.is_none());
     }
 
-    /// PR-6a: spec `AssistantMessage.refusal` decodes alongside the
+    /// Spec `AssistantMessage.refusal` decodes alongside the
     /// existing `content`/`tool_calls`/`reasoning_content` fields.
     #[test]
     fn assistant_message_decodes_refusal_field() {

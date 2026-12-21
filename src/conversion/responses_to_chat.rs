@@ -8,8 +8,7 @@
 //! which the router turns into a protocol skip (no cooldown, next
 //! provider in the chain) rather than a client-facing failure.
 //!
-//! Mapping decisions: `plans/feat-openai-responses-inbound.md` (D9 and
-//! the conversion table).
+//! Mapping decisions are documented inline.
 
 use std::collections::HashMap;
 
@@ -175,7 +174,7 @@ pub fn responses_to_chat_request(
         }
     });
 
-    // D9: `previous_response_id` points at server-side stored state the
+    // `previous_response_id` points at server-side stored state the
     // Chat upstream does not have. Dropping it silently would change the
     // conversation, so the whole request is not convertible.
     // The spec types the field `string | null`, and clients that

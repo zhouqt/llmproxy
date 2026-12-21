@@ -29,7 +29,7 @@ jobs:
       checks: write   # push/PR: create the failing status check
       issues: write   # schedule: one issue per newly-found advisory
     steps:
-      # Actions are SHA-pinned (audit L10): a mutable tag can be moved to
+      # Actions are SHA-pinned: a mutable tag can be moved to
       # an arbitrary commit, so the pin is the full commit SHA with the
       # `# vX` comment naming the tag it was resolved from. To upgrade an
       # action, resolve the new tag's SHA and replace both.
@@ -47,16 +47,13 @@ jobs:
       #
       # Failure semantics: on push/PR it fails the status check when
       # *vulnerabilities* are found. Informational advisories (unmaintained /
-      # unsound) do NOT affect the status. Both warnings accepted in
-      # plans/security-audit-2026-10-25.md are now gone: L1 (unsafe-libyaml,
-      # RUSTSEC-2024-0449) was removed by the serde-saphyr migration, and L9
-      # (tokio, RUSTSEC-2026-0386) was fixed by the tokio 1.54.1 bump. If a
-      # future informational advisory ever needs accepting, name its ID:
+      # unsound) do NOT affect the status. No informational advisories are
+      # currently ignored; if a future one ever needs accepting, name its ID:
       #
       #   ignore: RUSTSEC-XXXX-YYYY
       #
-      # Never add a *vulnerability*-class ID to `ignore` without the same
-      # written rationale in the audit plan.
+      # Never add a *vulnerability*-class ID to `ignore` without a written
+      # rationale in the repository docs.
       #
       # On scheduled runs the action files issues instead of failing, so a
       # cron run cannot go red. That is why the job needs `issues: write`;
@@ -69,8 +66,7 @@ jobs:
       #
       # `Cargo.lock` is scanned as-is, including optional dependencies that
       # are not compiled in (quinn-proto today). Policy: update them anyway
-      # (Phase 1 did) rather than maintaining an ignore list for unreachable
-      # code.
+      # rather than maintaining an ignore list for unreachable code.
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
 
 use crate::anthropic::MessagesRequest;
 use crate::chat::ChatInbound;
@@ -21,7 +23,7 @@ use serde::Serialize;
 /// Detect "this upstream cannot serve the requested model" responses
 /// that arrive at runtime as a 400/404 `Upstream` error. Used by the
 /// router to skip such providers instead of returning the error to the
-/// client — see fix-R11 in docs/TEST_ISSUES.md.
+/// client.
 ///
 /// Heuristic: a 400 or 404 whose body *names the model in the same
 /// breath as the failure* — `model_not_*` codes, "model not found",
@@ -75,10 +77,17 @@ fn is_model_unsupported(err: &ProxyError) -> bool {
 /// 413/415/422 are deterministic client faults: the same request would
 /// be rejected by every provider in the chain the same way. They must
 /// surface to the client without a cooldown and without failing over;
-/// a FastAPI-style 422 whose `loc` names "model" used to be mistaken
-/// for a model-catalog mismatch and bench the provider (plan D9a).
+/// a FastAPI-style 422 whose `loc` names "model" must not be mistaken
+/// for a model-catalog mismatch and bench the provider.
 fn is_deterministic_client_fault(err: &ProxyError) -> bool {
     matches!(err, ProxyError::Upstream { status: 413 | 415 | 422, .. })
+}
+
+/// Outcome of one route's rate-limit gate at dispatch.
+enum TicketAdmission {
+    NoLimiter,
+    Admitted(RateTicket),
+    Throttled(Throttled),
 }
 
 pub struct Router {
@@ -98,10 +107,11 @@ pub struct Router {
 /// - `Failed`: an upstream call actually fired and returned a
 ///   cooldownable error (or a runtime model-unsupported 400). `body`
 ///   is the truncated, sanitized upstream body.
-/// - `LocalSkip::Cooldown`: the provider was skipped before any HTTP
-///   call because it was already on cooldown.
-/// - `LocalSkip::ModelUnmapped`: the provider was skipped because its
-///   `model_rewrite` table doesn't include the requested model.
+/// - `LocalSkip` with `LocalSkipReason::Cooldown`: the provider was
+///   skipped before any HTTP call because it was already on cooldown.
+/// - `LocalSkip` with `LocalSkipReason::ModelUnmapped`: the provider
+///   was skipped because its `model_rewrite` table doesn't include
+///   the requested model.
 ///
 /// `body` is captured at the push site (see `truncate_for_log` in
 /// `crate::util`); the cap exists so a 100 KiB Cloudflare page in the
@@ -176,12 +186,14 @@ pub enum FailReason {
     /// At least one `RouteStep::Failed` was recorded — a real upstream
     /// call returned an error.
     Upstream,
-    /// Every step was `LocalSkip::Cooldown` — no upstream call fired.
+    /// Every step was `LocalSkip` with `LocalSkipReason::Cooldown` — no
+    /// upstream call fired.
     Cooldown,
-    /// Every step was `LocalSkip::ModelUnmapped` — no upstream call
-    /// fired (configuration gap).
+    /// Every step was `LocalSkip` with `LocalSkipReason::ModelUnmapped` —
+    /// no upstream call fired (configuration gap).
     ModelSkip,
-    /// Every step was `LocalSkip::Throttled` — the chain's client-side
+    /// Every step was `LocalSkip` with `LocalSkipReason::Throttled` — the
+    /// chain's client-side
     /// rate limiters could not admit the request within `max_wait`.
     /// No upstream call fired and no cooldown was recorded.
     Throttled,
@@ -253,8 +265,44 @@ impl RouteStep {
 /// `crate::util::truncate_for_log` at the push site so a 100 KiB
 /// Cloudflare HTML page never reaches the WARN line. 4 KiB is the
 /// empirical "human-scannable upper bound" — anything longer was
-/// unreadable on the operator side anyway (plan §Phase 1 commit 7).
+/// unreadable on the operator side anyway.
 const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
+
+/// Short bench for transient upstream/transport failures.
+const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Longer bench for a model the upstream says this provider cannot serve.
+const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Cooldown class for an upstream HTTP failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureCooldown {
+    Transient,
+    Sticky,
+    ModelUnsupported,
+}
+
+impl FailureCooldown {
+    fn for_status(status: u16, extra_cooldownable: &[u16]) -> Self {
+        if matches!(status, 402 | 429) || extra_cooldownable.contains(&status) {
+            Self::Sticky
+        } else {
+            Self::Transient
+        }
+    }
+
+    fn for_model_unsupported() -> Self {
+        Self::ModelUnsupported
+    }
+
+    fn ttl(self, configured_cooldown: Duration) -> Duration {
+        match self {
+            Self::Transient => TRANSIENT_COOLDOWN,
+            Self::Sticky => configured_cooldown,
+            Self::ModelUnsupported => MODEL_UNSUPPORTED_COOLDOWN,
+        }
+    }
+}
 
 /// A chain entry after the pre-dispatch checks.
 ///
@@ -263,15 +311,15 @@ const FAILED_BODY_LOG_CAP_BYTES: usize = 4096;
 /// place: the cooldown check, the configured-name check and the
 /// model-mapping check are the same for all four paths.
 enum ChainEntry {
-    /// The provider is on cooldown. A `LocalSkip::Cooldown` step was
-    /// recorded.
+    /// The provider is on cooldown. A `LocalSkip` step with
+    /// `LocalSkipReason::Cooldown` was recorded.
     Cooling,
     /// The chain names a provider that is not configured. No step is
     /// recorded: an unknown name is a configuration bug, not a routing
     /// event (the pre-existing behaviour).
     Unknown,
     /// The provider's `model_rewrite` excludes the requested model. A
-    /// `LocalSkip::ModelUnmapped` step was recorded.
+    /// `LocalSkip` step with `LocalSkipReason::ModelUnmapped` was recorded.
     Unmappable,
     /// Ready to dispatch.
     Ready(SharedProvider),
@@ -329,35 +377,34 @@ fn merge_pending_cooldown(
 /// provider did nothing wrong — it either speaks another protocol or
 /// cannot express this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SkipReason {
+enum ProtocolSkipReason {
     /// The provider does not implement the inbound protocol.
     InboundProtocol,
     /// The request cannot be expressed in the provider's protocol.
     NotConvertible,
 }
-impl SkipReason {
+impl ProtocolSkipReason {
     fn as_local_skip(&self) -> LocalSkipReason {
         match self {
-            SkipReason::InboundProtocol => LocalSkipReason::InboundProtocol,
-            SkipReason::NotConvertible => LocalSkipReason::NotConvertible,
+            ProtocolSkipReason::InboundProtocol => LocalSkipReason::InboundProtocol,
+            ProtocolSkipReason::NotConvertible => LocalSkipReason::NotConvertible,
         }
     }
 }
 
 /// Classify a provider error: a skip (move on, don't punish the
 /// provider) or a real failure.
-fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
+fn classify_provider_error(err: &ProxyError) -> Option<ProtocolSkipReason> {
     match err {
         ProxyError::ResponsesProtocolUnsupported
         | ProxyError::ChatProtocolUnsupported
-        | ProxyError::SystemOneProtocolUnsupported => Some(SkipReason::InboundProtocol),
-        ProxyError::RequestNotConvertible { .. } => Some(SkipReason::NotConvertible),
+        | ProxyError::SystemOneProtocolUnsupported => Some(ProtocolSkipReason::InboundProtocol),
+        ProxyError::RequestNotConvertible { .. } => Some(ProtocolSkipReason::NotConvertible),
         // `Schema` is produced by the Responses→Chat conversion (a
         // schema that cannot be strictified). It is provider-specific:
         // a passthrough provider in the same chain can still serve the
-        // request verbatim, so this is a local skip, not a chain abort
-        // (plan D4).
-        ProxyError::Schema(_) => Some(SkipReason::NotConvertible),
+        // request verbatim, so this is a local skip, not a chain abort.
+        ProxyError::Schema(_) => Some(ProtocolSkipReason::NotConvertible),
         _ => None,
     }
 }
@@ -377,64 +424,29 @@ fn classify_provider_error(err: &ProxyError) -> Option<SkipReason> {
 ///   `ProtocolSkip`
 /// - more than one skip class, no `Failed` → `Mixed`
 pub fn derive_fail_reason(steps: &[RouteStep]) -> Option<FailReason> {
-    if steps.is_empty() {
-        return None;
-    }
-    // Single pass collecting the skip flags — code review #8. The
-    // upstream check short-circuits so a chain with any `Failed` skips
-    // the LocalSkip scan entirely.
-    let mut has_cooldown = false;
-    let mut has_unmapped = false;
-    let mut has_throttled = false;
-    let mut has_protocol = false;
-    for s in steps {
-        if s.is_upstream_failure() {
+    let mut skip_class: Option<FailReason> = None;
+    for step in steps {
+        if step.is_upstream_failure() {
             return Some(FailReason::Upstream);
         }
-        match s {
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::Cooldown,
-                ..
-            } => has_cooldown = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::ModelUnmapped,
-                ..
-            } => has_unmapped = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::Throttled,
-                ..
-            } => has_throttled = true,
-            RouteStep::LocalSkip {
-                reason: LocalSkipReason::InboundProtocol,
-                ..
-            }
-            | RouteStep::LocalSkip {
-                reason: LocalSkipReason::NotConvertible,
-                ..
-            } => has_protocol = true,
+        let class = match step {
+            RouteStep::LocalSkip { reason, .. } => match reason {
+                LocalSkipReason::Cooldown => FailReason::Cooldown,
+                LocalSkipReason::ModelUnmapped => FailReason::ModelSkip,
+                LocalSkipReason::Throttled => FailReason::Throttled,
+                LocalSkipReason::InboundProtocol | LocalSkipReason::NotConvertible => {
+                    FailReason::ProtocolSkip
+                }
+            },
             RouteStep::Failed { .. } => unreachable!("filtered above"),
-        }
-        // Early exit: once two skip classes are seen we know the answer
-        // is `Mixed` without scanning the rest.
-        let classes =
-            has_cooldown as u8 + has_unmapped as u8 + has_throttled as u8 + has_protocol as u8;
-        if classes >= 2 {
-            return Some(FailReason::Mixed);
+        };
+        match skip_class {
+            None => skip_class = Some(class),
+            Some(existing) if existing == class => {}
+            Some(_) => return Some(FailReason::Mixed),
         }
     }
-    match (has_cooldown, has_unmapped, has_throttled, has_protocol) {
-        (true, false, false, false) => Some(FailReason::Cooldown),
-        (false, true, false, false) => Some(FailReason::ModelSkip),
-        (false, false, true, false) => Some(FailReason::Throttled),
-        (false, false, false, true) => Some(FailReason::ProtocolSkip),
-        // The multi-class cases are unreachable: the early-exit above
-        // returns `Some(Mixed)` as soon as two flags are set. The
-        // all-false case is unreachable too: a non-empty slice with no
-        // `Failed` implies at least one `LocalSkip`.
-        _ => unreachable!(
-            "derive_fail_reason: a non-empty slice without an upstream failure has exactly one skip class"
-        ),
-    }
+    skip_class
 }
 
 /// The most recent `RouteStep::Failed`'s provider, scanning the slice
@@ -520,8 +532,7 @@ pub fn format_attempts_header(steps: &[RouteStep], served_by: Option<&str>) -> O
 }
 
 /// Serialized health state of a single provider for the `/admin/status`
-/// endpoint. Deliberately only two values — see
-/// `plans/provider-status-endpoint.md`. The proxy does not actively
+/// endpoint. Deliberately only two values. The proxy does not actively
 /// probe upstreams, so `CoolingDown` means "a cooldownable failure is
 /// still inside its TTL window (the router will skip this provider)",
 /// NOT a broader "unavailable" claim; consumers render it as 🔴.
@@ -551,6 +562,1223 @@ pub struct ProviderStatus {
     /// Remaining cooldown in whole seconds (aligns with `Retry-After`),
     /// when cooling.
     pub cooling_down_remaining_secs: Option<u64>,
+}
+
+fn remember_soonest_cooldown(
+    best: &mut Option<(String, SharedProvider, Duration)>,
+    name: &str,
+    provider: &SharedProvider,
+    remaining: Duration,
+) {
+    if best
+        .as_ref()
+        .map(|(_, _, d)| remaining < *d)
+        .unwrap_or(true)
+    {
+        *best = Some((name.to_string(), provider.clone(), remaining));
+    }
+}
+
+
+const SYSTEMONE_EXTRA_COOLDOWNABLE: &[u16] = &[403, 451];
+
+#[derive(Clone, Copy)]
+struct WalkPolicy {
+    attempts_per_provider: u32,
+    failure_budget: Option<usize>,
+    classify_protocol_errors: bool,
+    cooldown_placement: CooldownPlacement,
+    extra_cooldownable_statuses: &'static [u16],
+    throttled: ThrottleReporting,
+    abort_outcome: AbortAction,
+    deadline: Option<Instant>,
+    terminal: TerminalPolicy,
+    report_fallbacks: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CooldownPlacement {
+    DeferredUntilProviderExit,
+    ApplyBeforeNextAttempt,
+}
+
+#[derive(Clone, Copy)]
+enum ThrottleReporting {
+    PushLocalSkipStep,
+    Silent,
+}
+
+#[derive(Clone, Copy)]
+enum AbortAction {
+    ReturnError,
+    AdvanceProvider,
+}
+
+#[derive(Clone, Copy)]
+enum TerminalPolicy {
+    ClientErrors { protocol_api_name: Option<&'static str> },
+    NoVerdict,
+}
+
+fn retry_budget(model: &ModelConfig) -> usize {
+    (model.max_retries_total as usize) * model.chain().count().max(1)
+}
+
+impl WalkPolicy {
+    fn messages_complete(model: &ModelConfig) -> Self {
+        Self {
+            attempts_per_provider: model.max_retries_per_provider,
+            failure_budget: Some(retry_budget(model)),
+            classify_protocol_errors: false,
+            cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
+            extra_cooldownable_statuses: &[],
+            throttled: ThrottleReporting::PushLocalSkipStep,
+            abort_outcome: AbortAction::ReturnError,
+            deadline: None,
+            terminal: TerminalPolicy::ClientErrors {
+                protocol_api_name: None,
+            },
+            report_fallbacks: true,
+        }
+    }
+
+    fn messages_stream() -> Self {
+        Self {
+            attempts_per_provider: 1,
+            failure_budget: None,
+            classify_protocol_errors: false,
+            cooldown_placement: CooldownPlacement::ApplyBeforeNextAttempt,
+            extra_cooldownable_statuses: &[],
+            throttled: ThrottleReporting::PushLocalSkipStep,
+            abort_outcome: AbortAction::ReturnError,
+            deadline: None,
+            terminal: TerminalPolicy::ClientErrors {
+                protocol_api_name: None,
+            },
+            report_fallbacks: true,
+        }
+    }
+
+    fn responses(model: &ModelConfig, streaming: bool) -> Self {
+        Self {
+            attempts_per_provider: if streaming {
+                1
+            } else {
+                model.max_retries_per_provider
+            },
+            failure_budget: Some(retry_budget(model)),
+            classify_protocol_errors: true,
+            cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
+            extra_cooldownable_statuses: &[],
+            throttled: ThrottleReporting::PushLocalSkipStep,
+            abort_outcome: AbortAction::ReturnError,
+            deadline: None,
+            terminal: TerminalPolicy::ClientErrors {
+                protocol_api_name: Some("OpenAI Responses API"),
+            },
+            report_fallbacks: true,
+        }
+    }
+
+    fn chat(model: &ModelConfig, streaming: bool) -> Self {
+        Self {
+            attempts_per_provider: if streaming {
+                1
+            } else {
+                model.max_retries_per_provider
+            },
+            failure_budget: Some(retry_budget(model)),
+            classify_protocol_errors: true,
+            cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
+            extra_cooldownable_statuses: &[],
+            throttled: ThrottleReporting::PushLocalSkipStep,
+            abort_outcome: AbortAction::ReturnError,
+            deadline: None,
+            terminal: TerminalPolicy::ClientErrors {
+                protocol_api_name: Some("OpenAI Chat Completions API"),
+            },
+            report_fallbacks: true,
+        }
+    }
+
+    fn systemone(model: &ModelConfig) -> Self {
+        Self {
+            attempts_per_provider: model.max_retries_per_provider,
+            failure_budget: Some(retry_budget(model)),
+            classify_protocol_errors: true,
+            cooldown_placement: CooldownPlacement::ApplyBeforeNextAttempt,
+            extra_cooldownable_statuses: SYSTEMONE_EXTRA_COOLDOWNABLE,
+            throttled: ThrottleReporting::PushLocalSkipStep,
+            abort_outcome: AbortAction::ReturnError,
+            deadline: None,
+            terminal: TerminalPolicy::ClientErrors {
+                protocol_api_name: Some("Jev System One API"),
+            },
+            report_fallbacks: true,
+        }
+    }
+
+    fn auto_mode(model: &ModelConfig, deadline: Instant) -> Self {
+        Self {
+            attempts_per_provider: model.max_retries_per_provider,
+            failure_budget: Some(retry_budget(model)),
+            classify_protocol_errors: false,
+            cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
+            extra_cooldownable_statuses: &[],
+            throttled: ThrottleReporting::Silent,
+            abort_outcome: AbortAction::AdvanceProvider,
+            deadline: Some(deadline),
+            terminal: TerminalPolicy::NoVerdict,
+            report_fallbacks: false,
+        }
+    }
+}
+
+enum CandidateAdmission<Prepared> {
+    Ready {
+        provider: SharedProvider,
+        prepared: Prepared,
+    },
+    Unmappable,
+    Skipped(&'static str),
+}
+
+enum TicketAcquisition {
+    Acquired(Option<RateTicket>),
+    Throttled(Throttled),
+}
+
+enum ConsumedResponse<Output> {
+    Accepted {
+        output: Output,
+        retained_ticket: Option<RateTicket>,
+    },
+    Unusable(&'static str),
+}
+
+enum WalkOutcome<Output> {
+    Success(WalkSuccess<Output>),
+    Error(ProxyError),
+    NoVerdict {
+        attempts: Vec<RouteStep>,
+        // Per-provider reasons that produced no verdict. Unlike
+        // `attempts` (upstream HTTP failures only), this records local
+        // skips and outcomes that leave no `RouteStep`, so the WARN
+        // below explains why a chain ended empty instead of implying
+        // nothing was tried.
+        skipped: Vec<String>,
+        deadline_expired: bool,
+        // Sanitized display of the last failed attempt's error, kept
+        // alongside the status-only `attempts` so the terminal WARN
+        // explains deterministic aborts (413/415/422) whose body never
+        // enters `attempts`.
+        last_error: Option<String>,
+    },
+}
+
+struct WalkSuccess<Output> {
+    provider: SharedProvider,
+    provider_name: String,
+    output: Output,
+    attempts: Vec<RouteStep>,
+    retained_ticket: Option<RateTicket>,
+}
+
+#[async_trait]
+trait RouteDriver {
+    type Prepared: Send + Sync;
+    type Response: Send;
+    type Output;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64>;
+    fn request_model(&self) -> &str;
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<Self::Prepared>;
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        prepared: &Self::Prepared,
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition;
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        provider_name: &str,
+        prepared: &Self::Prepared,
+    ) -> Result<Self::Response>;
+
+    fn consume_response(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        prepared: &Self::Prepared,
+        response: Self::Response,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<Self::Output>;
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled);
+
+    fn on_protocol_skip(&self, _provider_name: &str, _reason: LocalSkipReason) {}
+
+    fn on_ticket_acquire_timeout(&self, _provider_name: &str) {}
+}
+
+async fn admit_client_route(
+    router: &Router,
+    provider_name: &str,
+    model: &str,
+    attempts: &mut Vec<RouteStep>,
+) -> CandidateAdmission<()> {
+    match router
+        .classify_chain_entry(provider_name, model, attempts)
+        .await
+    {
+        ChainEntry::Ready(provider) => CandidateAdmission::Ready {
+            provider,
+            prepared: (),
+        },
+        ChainEntry::Unmappable => CandidateAdmission::Unmappable,
+        ChainEntry::Cooling => CandidateAdmission::Skipped("cooldown"),
+        ChainEntry::Unknown => CandidateAdmission::Skipped("unconfigured"),
+    }
+}
+
+async fn acquire_route_ticket<F>(
+    router: &Router,
+    provider_name: &str,
+    token_estimate: Option<u64>,
+    estimate: F,
+) -> TicketAcquisition
+where
+    F: FnOnce() -> u64 + Send,
+{
+    match router
+        .acquire_rate_ticket(provider_name, token_estimate, estimate)
+        .await
+    {
+        TicketAdmission::Admitted(ticket) => TicketAcquisition::Acquired(Some(ticket)),
+        TicketAdmission::NoLimiter => TicketAcquisition::Acquired(None),
+        TicketAdmission::Throttled(throttled) => TicketAcquisition::Throttled(throttled),
+    }
+}
+
+fn settle_ticket(ticket: Option<RateTicket>, total_tokens: u64) {
+    if let Some(ticket) = ticket {
+        ticket.settle(total_tokens);
+    }
+}
+
+fn log_client_throttle(provider_name: &str, throttled: &Throttled) {
+    tracing::warn!(
+        provider = provider_name,
+        eta_ms = throttled.eta.as_millis() as u64,
+        "provider throttled by local rate limit; moving to the next chain entry"
+    );
+}
+
+struct MessagesCompleteDriver<'a> {
+    req: &'a MessagesRequest,
+}
+
+#[async_trait]
+impl RouteDriver for MessagesCompleteDriver<'_> {
+    type Prepared = ();
+    type Response = ProviderOutput;
+    type Output = ProviderOutput;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || crate::tokenize::estimate_typed_tokens(self.req))
+    }
+
+    fn request_model(&self) -> &str {
+        self.req.model.as_str()
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<()> {
+        admit_client_route(router, provider_name, &self.req.model, attempts).await
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _prepared: &(),
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            crate::tokenize::estimate_typed_tokens(self.req)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        _prepared: &(),
+    ) -> Result<ProviderOutput> {
+        provider.complete(self.req, &HashMap::new()).await
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        _provider_name: &str,
+        _prepared: &(),
+        response: ProviderOutput,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<ProviderOutput> {
+        settle_ticket(ticket, Router::extract_output_usage_total(&response));
+        ConsumedResponse::Accepted {
+            output: response,
+            retained_ticket: None,
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        log_client_throttle(provider_name, throttled);
+    }
+}
+
+struct MessagesStreamDriver<'a> {
+    req: &'a MessagesRequest,
+}
+
+#[async_trait]
+impl RouteDriver for MessagesStreamDriver<'_> {
+    type Prepared = ();
+    type Response = ProviderOutput;
+    type Output = ProviderOutput;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || crate::tokenize::estimate_typed_tokens(self.req))
+    }
+
+    fn request_model(&self) -> &str {
+        self.req.model.as_str()
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<()> {
+        admit_client_route(router, provider_name, &self.req.model, attempts).await
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _prepared: &(),
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            crate::tokenize::estimate_typed_tokens(self.req)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        _prepared: &(),
+    ) -> Result<ProviderOutput> {
+        provider.stream(self.req, &HashMap::new()).await
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        _provider_name: &str,
+        _prepared: &(),
+        response: ProviderOutput,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<ProviderOutput> {
+        ConsumedResponse::Accepted {
+            output: response,
+            retained_ticket: ticket,
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        log_client_throttle(provider_name, throttled);
+    }
+}
+
+struct ResponsesDriver<'a, 'b> {
+    req: &'a ResponsesRequest,
+    raw: &'b serde_json::Value,
+    streaming: bool,
+}
+
+#[async_trait]
+impl RouteDriver for ResponsesDriver<'_, '_> {
+    type Prepared = ();
+    type Response = ResponsesOutput;
+    type Output = ResponsesOutput;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || Router::responses_text_estimate(self.raw))
+    }
+
+    fn request_model(&self) -> &str {
+        self.req.model.as_str()
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<()> {
+        admit_client_route(router, provider_name, &self.req.model, attempts).await
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _prepared: &(),
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            Router::responses_text_estimate(self.raw)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        _prepared: &(),
+    ) -> Result<ResponsesOutput> {
+        if self.streaming {
+            provider
+                .responses_stream(self.req, self.raw, &HashMap::new())
+                .await
+        } else {
+            provider
+                .responses_complete(self.req, self.raw, &HashMap::new())
+                .await
+        }
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        _provider_name: &str,
+        _prepared: &(),
+        response: ResponsesOutput,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<ResponsesOutput> {
+        let retained_ticket = if self.streaming {
+            ticket
+        } else {
+            settle_ticket(ticket, Router::extract_responses_usage_total(&response));
+            None
+        };
+        ConsumedResponse::Accepted {
+            output: response,
+            retained_ticket,
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        log_client_throttle(provider_name, throttled);
+    }
+
+    fn on_protocol_skip(&self, provider_name: &str, reason: LocalSkipReason) {
+        tracing::debug!(
+            provider = provider_name,
+            model = self.request_model(),
+            failure = %reason_label(reason),
+            "provider skipped for the Responses protocol; advancing the chain"
+        );
+    }
+}
+
+struct ChatDriver<'a, 'b> {
+    req: &'a ChatInbound<'b>,
+    streaming: bool,
+}
+
+#[async_trait]
+impl RouteDriver for ChatDriver<'_, '_> {
+    type Prepared = ();
+    type Response = ChatOutput;
+    type Output = ChatOutput;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || Router::chat_text_estimate(self.req.raw))
+    }
+
+    fn request_model(&self) -> &str {
+        self.req.model
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<()> {
+        admit_client_route(router, provider_name, self.req.model, attempts).await
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _prepared: &(),
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            Router::chat_text_estimate(self.req.raw)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        _prepared: &(),
+    ) -> Result<ChatOutput> {
+        if self.streaming {
+            provider.chat_stream(self.req, &HashMap::new()).await
+        } else {
+            provider.chat_complete(self.req, &HashMap::new()).await
+        }
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        _provider_name: &str,
+        _prepared: &(),
+        response: ChatOutput,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<ChatOutput> {
+        let retained_ticket = if self.streaming {
+            ticket
+        } else {
+            settle_ticket(ticket, Router::extract_chat_usage_total(&response));
+            None
+        };
+        ConsumedResponse::Accepted {
+            output: response,
+            retained_ticket,
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        log_client_throttle(provider_name, throttled);
+    }
+
+    fn on_protocol_skip(&self, provider_name: &str, reason: LocalSkipReason) {
+        tracing::debug!(
+            provider = provider_name,
+            model = self.request_model(),
+            failure = %reason_label(reason),
+            "provider skipped for the Chat Completions protocol; advancing the chain"
+        );
+    }
+}
+
+struct SystemOneDriver<'a, 'b> {
+    req: &'a SystemOneInbound<'b>,
+}
+
+#[async_trait]
+impl RouteDriver for SystemOneDriver<'_, '_> {
+    type Prepared = ();
+    type Response = serde_json::Value;
+    type Output = serde_json::Value;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || Router::systemone_text_estimate(self.req.raw))
+    }
+
+    fn request_model(&self) -> &str {
+        self.req.model
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<()> {
+        admit_client_route(router, provider_name, self.req.model, attempts).await
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _prepared: &(),
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            Router::systemone_text_estimate(self.req.raw)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        _prepared: &(),
+    ) -> Result<serde_json::Value> {
+        provider.systemone_complete(self.req, &HashMap::new()).await
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        _provider_name: &str,
+        _prepared: &(),
+        response: serde_json::Value,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<serde_json::Value> {
+        settle_ticket(ticket, Router::extract_systemone_usage_total(&response));
+        ConsumedResponse::Accepted {
+            output: response,
+            retained_ticket: None,
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        log_client_throttle(provider_name, throttled);
+    }
+
+    fn on_protocol_skip(&self, provider_name: &str, reason: LocalSkipReason) {
+        tracing::debug!(
+            provider = provider_name,
+            model = self.request_model(),
+            failure = %reason_label(reason),
+            "provider skipped for the System One protocol; advancing the chain"
+        );
+    }
+}
+
+struct AutoClassifierCall {
+    classifier_model: String,
+    outbound: MessagesRequest,
+    rewrite: HashMap<String, String>,
+    /// Whether the proxy pinned the reasoning effort on this outbound
+    /// body. Only then may a matching 400 strip it again.
+    pinned_reasoning: bool,
+}
+
+struct AutoModeDriver<'a> {
+    template: &'a MessagesRequest,
+}
+
+struct AutoModeResponse {
+    output: ProviderOutput,
+    started_at: crate::timestamp::Timestamp,
+    elapsed_ms: u64,
+}
+
+#[async_trait]
+impl RouteDriver for AutoModeDriver<'_> {
+    type Prepared = AutoClassifierCall;
+    type Response = AutoModeResponse;
+    type Output = crate::auto_mode::ClassifiedCall;
+
+    fn token_estimate(&self, router: &Router, chain: &[String]) -> Option<u64> {
+        router.token_estimate_if_needed(chain, || {
+            crate::tokenize::estimate_typed_tokens(self.template)
+        })
+    }
+
+    fn request_model(&self) -> &str {
+        self.template.model.as_str()
+    }
+
+    async fn admit(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        _attempts: &mut Vec<RouteStep>,
+    ) -> CandidateAdmission<AutoClassifierCall> {
+        if router.cooldown.is_cooling_down(provider_name).await {
+            tracing::debug!(
+                provider = provider_name,
+                "auto mode classifier: provider cooling down; skipping"
+            );
+            return CandidateAdmission::Skipped("cooldown");
+        }
+        let Some(provider) = router.providers.get(provider_name).cloned() else {
+            return CandidateAdmission::Skipped("unconfigured");
+        };
+        let Some(classifier_model) = router
+            .cfg
+            .find_provider(provider_name)
+            .and_then(|provider| provider.auto_mode_model())
+            .map(String::from)
+        else {
+            tracing::debug!(
+                provider = provider_name,
+                "auto mode classifier: provider has no auto_mode_model; skipping"
+            );
+            return CandidateAdmission::Skipped("no_auto_mode_model");
+        };
+        let rewrite =
+            HashMap::from([(classifier_model.clone(), classifier_model.clone())]);
+        let mut outbound = self.template.clone();
+        outbound.model = classifier_model.clone();
+        // The classifier request is proxy-authored, so it must not
+        // inherit a reasoning posture: the Anthropic dialect's provider
+        // policy owns it, the OpenAI dialect has no such policy, so the
+        // cheapest portable effort is pinned there instead.
+        let policy = router
+            .cfg
+            .find_provider(provider_name)
+            .and_then(|provider| provider.thinking_policy());
+        let pinned_reasoning =
+            crate::auto_mode::apply_classifier_reasoning(&mut outbound, policy);
+        CandidateAdmission::Ready {
+            provider,
+            prepared: AutoClassifierCall {
+                classifier_model,
+                outbound,
+                rewrite,
+                pinned_reasoning,
+            },
+        }
+    }
+
+    async fn acquire_ticket(
+        &self,
+        router: &Router,
+        provider_name: &str,
+        prepared: &AutoClassifierCall,
+        token_estimate: Option<u64>,
+    ) -> TicketAcquisition {
+        acquire_route_ticket(router, provider_name, token_estimate, || {
+            crate::tokenize::estimate_typed_tokens(&prepared.outbound)
+        })
+        .await
+    }
+
+    async fn call(
+        &self,
+        provider: &SharedProvider,
+        _provider_name: &str,
+        prepared: &AutoClassifierCall,
+    ) -> Result<AutoModeResponse> {
+        let started_at = crate::timestamp::Timestamp::now();
+        let wall = Instant::now();
+        let result = provider
+            .complete(&prepared.outbound, &prepared.rewrite)
+            .await;
+        let result = match result {
+            // The upstream rejects the effort knob this proxy pinned:
+            // strip it and retry once, the same fail-safe the provider
+            // applies to its own injected parameters. Only the field
+            // this proxy added is ever removed.
+            Err(error) if prepared.pinned_reasoning && rejects_effort_param(&error) => {
+                let mut stripped = prepared.outbound.clone();
+                stripped.output_config = None;
+                tracing::debug!(
+                    "auto mode classifier: upstream rejected the pinned effort; retrying without it"
+                );
+                provider.complete(&stripped, &prepared.rewrite).await
+            }
+            other => other,
+        };
+        result.map(|output| AutoModeResponse {
+            output,
+            started_at,
+            elapsed_ms: wall.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn consume_response(
+        &self,
+        _router: &Router,
+        provider_name: &str,
+        prepared: &AutoClassifierCall,
+        response: AutoModeResponse,
+        ticket: Option<RateTicket>,
+    ) -> ConsumedResponse<crate::auto_mode::ClassifiedCall> {
+        match response.output {
+            ProviderOutput::Json(value) => {
+                let usage = crate::auto_mode::stream_usage_from_value(&value);
+                settle_ticket(
+                    ticket,
+                    crate::usage::UsageRecord::compute_total_tokens(usage.as_ref()),
+                );
+                let Some(text) = crate::auto_mode::completion_text(&value) else {
+                    tracing::warn!(
+                        provider = provider_name,
+                        classifier_model = %prepared.classifier_model,
+                        elapsed_ms = response.elapsed_ms,
+                        "auto mode classifier: upstream returned no text content; trying the next provider"
+                    );
+                    return ConsumedResponse::Unusable("no_text");
+                };
+                ConsumedResponse::Accepted {
+                    output: crate::auto_mode::ClassifiedCall {
+                        provider: provider_name.to_string(),
+                        model: prepared.classifier_model.clone(),
+                        text,
+                        usage,
+                        started_at: response.started_at,
+                        elapsed_ms: response.elapsed_ms,
+                    },
+                    retained_ticket: None,
+                }
+            }
+            ProviderOutput::Stream(_) => {
+                tracing::warn!(
+                    provider = provider_name,
+                    "auto mode classifier: provider returned a stream for a non-streaming call; skipping"
+                );
+                ConsumedResponse::Unusable("unexpected_stream")
+            }
+        }
+    }
+
+    fn on_throttled(&self, provider_name: &str, throttled: &Throttled) {
+        tracing::debug!(
+            provider = provider_name,
+            eta_ms = throttled.eta.as_millis() as u64,
+            "auto mode classifier: provider locally throttled; skipping"
+        );
+    }
+
+    fn on_ticket_acquire_timeout(&self, provider_name: &str) {
+        tracing::debug!(
+            provider = provider_name,
+            "auto mode classifier: review budget expired while waiting for the rate limiter"
+        );
+    }
+}
+
+/// Whether an upstream error is a 400 that blames the effort knob the
+/// auto mode classifier pinned on its own outbound body.
+///
+/// Same matcher the provider uses for its own injected `output_config`
+/// (a name reference plus a rejection verb, and nothing looser) — a
+/// 400 that merely mentions the word is not enough.
+fn rejects_effort_param(error: &ProxyError) -> bool {
+    match error {
+        ProxyError::Upstream { status: 400, body } => {
+            crate::providers::anthropic::has_effort_param_error(body)
+        }
+        _ => false,
+    }
+}
+
+impl Router {
+    async fn walk<D: RouteDriver>(
+        &self,
+        model: &ModelConfig,
+        policy: &WalkPolicy,
+        driver: &D,
+    ) -> WalkOutcome<D::Output> {
+        let mut attempts: Vec<RouteStep> = Vec::new();
+        let mut last_error: Option<ProxyError> = None;
+        let mut tried: Vec<String> = Vec::new();
+        let mut unmappable: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut deadline_expired = false;
+        let chain: Vec<String> = model.chain().map(String::from).collect();
+        let token_estimate = driver.token_estimate(self, &chain);
+
+        'chain: for name in &chain {
+            if tried.contains(name) {
+                continue;
+            }
+            tried.push(name.clone());
+            let (provider, prepared) = match driver.admit(self, name, &mut attempts).await {
+                CandidateAdmission::Ready {
+                    provider,
+                    prepared,
+                } => (provider, prepared),
+                CandidateAdmission::Unmappable => {
+                    unmappable.push(name.clone());
+                    continue;
+                }
+                CandidateAdmission::Skipped(reason) => {
+                    skipped.push(format!("{name}:{reason}"));
+                    continue;
+                }
+            };
+            if policy.report_fallbacks && !attempts.is_empty() {
+                let last = attempts.last().expect("non-empty checked above");
+                tracing::info!(
+                    model = driver.request_model(),
+                    provider = %last.provider(),
+                    failure = %last.failure(),
+                    "fallback triggered"
+                );
+            }
+
+            let mut pending_cooldown: Option<PendingCooldown> = None;
+            for _ in 0..policy.attempts_per_provider {
+                if let Some(deadline) = policy.deadline {
+                    if Instant::now() >= deadline {
+                        // The budget was already spent when this provider
+                        // was reached: nothing was dispatched.
+                        skipped.push(format!("{name}:deadline"));
+                        deadline_expired = true;
+                        break;
+                    }
+                }
+                let acquisition_future =
+                    driver.acquire_ticket(self, name, &prepared, token_estimate);
+                let acquisition = match policy.deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            acquisition_future,
+                        )
+                        .await
+                        {
+                            Ok(acquisition) => acquisition,
+                            Err(_) => {
+                                driver.on_ticket_acquire_timeout(name);
+                                // The budget ran out while the request
+                                // queued for a rate-limit slot: the
+                                // upstream was never called.
+                                skipped.push(format!("{name}:deadline_wait"));
+                                deadline_expired = true;
+                                break;
+                            }
+                        }
+                    }
+                    None => acquisition_future.await,
+                };
+                let ticket = match acquisition {
+                    TicketAcquisition::Acquired(ticket) => ticket,
+                    TicketAcquisition::Throttled(throttled) => {
+                        driver.on_throttled(name, &throttled);
+                        skipped.push(format!("{name}:throttled"));
+                        if matches!(policy.throttled, ThrottleReporting::PushLocalSkipStep) {
+                            attempts.push(RouteStep::LocalSkip {
+                                provider: name.clone(),
+                                reason: LocalSkipReason::Throttled,
+                            });
+                        }
+                        break;
+                    }
+                };
+                let call_future = driver.call(&provider, name, &prepared);
+                let call_result = match policy.deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            call_future,
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => {
+                                // The upstream call was in flight when the
+                                // budget expired: it was dispatched and
+                                // cut off.
+                                skipped.push(format!("{name}:deadline_call"));
+                                deadline_expired = true;
+                                break;
+                            }
+                        }
+                    }
+                    None => call_future.await,
+                };
+                match call_result {
+                    Ok(response) => {
+                        match driver.consume_response(self, name, &prepared, response, ticket) {
+                            ConsumedResponse::Accepted {
+                                output,
+                                retained_ticket,
+                            } => {
+                                return WalkOutcome::Success(WalkSuccess {
+                                    provider,
+                                    provider_name: name.clone(),
+                                    output,
+                                    attempts,
+                                    retained_ticket,
+                                });
+                            }
+                            ConsumedResponse::Unusable(reason) => {
+                                skipped.push(format!("{name}:{reason}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if policy.classify_protocol_errors {
+                            if let Some(skip) = classify_provider_error(&error) {
+                                let reason = skip.as_local_skip();
+                                driver.on_protocol_skip(name, reason);
+                                attempts.push(RouteStep::LocalSkip {
+                                    provider: name.clone(),
+                                    reason,
+                                });
+                                if let Some(ticket) = ticket {
+                                    ticket.refund();
+                                }
+                                break;
+                            }
+                        }
+                        match self
+                            .record_attempt_error_with(
+                                name,
+                                model,
+                                &error,
+                                &mut attempts,
+                                policy.extra_cooldownable_statuses,
+                            )
+                            .await
+                        {
+                            AttemptOutcome::Recorded { cooldown } => {
+                                match policy.cooldown_placement {
+                                    CooldownPlacement::DeferredUntilProviderExit => {
+                                        pending_cooldown =
+                                            merge_pending_cooldown(pending_cooldown, cooldown);
+                                    }
+                                    CooldownPlacement::ApplyBeforeNextAttempt => {
+                                        self.apply_pending_cooldown(name, cooldown).await;
+                                    }
+                                }
+                                last_error = Some(error);
+                            }
+                            AttemptOutcome::Advance => {
+                                last_error = Some(error);
+                                break;
+                            }
+                            AttemptOutcome::Abort => match policy.abort_outcome {
+                                AbortAction::ReturnError => {
+                                    self.apply_pending_cooldown(name, pending_cooldown.take())
+                                        .await;
+                                    return WalkOutcome::Error(error);
+                                }
+                                AbortAction::AdvanceProvider => {
+                                    // Not recorded in `attempts`; surface
+                                    // the provider in the terminal WARN so
+                                    // the chain does not look untried.
+                                    let detail = crate::util::summarize_for_log(
+                                        &error.to_string(),
+                                        "<empty error message>",
+                                    );
+                                    skipped.push(format!("{name}:rejected({detail})"));
+                                    last_error = Some(error);
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            self.apply_pending_cooldown(name, pending_cooldown.take())
+                .await;
+            if deadline_expired {
+                break 'chain;
+            }
+            if let Some(failure_budget) = policy.failure_budget {
+                let failed_count = attempts
+                    .iter()
+                    .filter(|step| step.is_upstream_failure())
+                    .count();
+                if failed_count >= failure_budget {
+                    skipped.push("retry_budget_exhausted".to_string());
+                    break 'chain;
+                }
+            }
+        }
+
+        match policy.terminal {
+            TerminalPolicy::NoVerdict => {
+                let last_error = last_error.map(|error| {
+                    crate::util::summarize_for_log(&error.to_string(), "<empty error message>")
+                });
+                WalkOutcome::NoVerdict {
+                    attempts,
+                    skipped,
+                    deadline_expired,
+                    last_error,
+                }
+            }
+            TerminalPolicy::ClientErrors { protocol_api_name } => {
+                if let Some(error) = last_error {
+                    return WalkOutcome::Error(ProxyError::AllProvidersFailed {
+                        model: model.name.clone(),
+                        attempts,
+                        last: Box::new(error),
+                    });
+                }
+                if !unmappable.is_empty() && unmappable.len() == chain.len() {
+                    return WalkOutcome::Error(ProxyError::RouterBadRequest {
+                        message: format!(
+                            "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
+                            model.name,
+                            driver.request_model(),
+                            unmappable.len()
+                        ),
+                        attempts: std::mem::take(&mut attempts),
+                    });
+                }
+                let all_protocol_skips = policy.classify_protocol_errors
+                    && !attempts.is_empty()
+                    && attempts.iter().all(|step| {
+                        matches!(
+                            step,
+                            RouteStep::LocalSkip {
+                                reason: LocalSkipReason::InboundProtocol
+                                    | LocalSkipReason::NotConvertible,
+                                ..
+                            }
+                        )
+                    });
+                if all_protocol_skips {
+                    if let Some(protocol_api_name) = protocol_api_name {
+                        let detail = attempts
+                            .iter()
+                            .map(RouteStep::render)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return WalkOutcome::Error(ProxyError::RouterBadRequest {
+                            message: format!(
+                                "no provider in chain '{}' can serve model '{}' through the {} ({})",
+                                model.name,
+                                driver.request_model(),
+                                protocol_api_name,
+                                detail
+                            ),
+                            attempts: std::mem::take(&mut attempts),
+                        });
+                    }
+                }
+                WalkOutcome::Error(ProxyError::AllProvidersCoolingDown {
+                    model: model.name.clone(),
+                    attempts: std::mem::take(&mut attempts),
+                    retry_after_secs: None,
+                })
+            }
+        }
+    }
 }
 
 impl Router {
@@ -630,34 +1858,27 @@ impl Router {
         let mut best: Option<(String, SharedProvider, Duration)> = None;
 
         for name in model.chain() {
-            if let Some(p) = self.providers.get(name) {
-                if !self.cooldown.is_cooling_down(name).await {
-                    return Ok((name.to_string(), p.clone()));
-                }
-                // Track the soonest-expiring one as fallback.
-                let active = self.cooldown.active().await;
-                if let Some((_, _, remaining)) = active.iter().find(|(n, _, _)| n == name) {
-                    if best
-                        .as_ref()
-                        .map(|(_, _, d)| *remaining < *d)
-                        .unwrap_or(true)
-                    {
-                        best = Some((name.to_string(), p.clone(), *remaining));
-                    }
-                }
-            } else {
+            let Some(provider) = self.providers.get(name) else {
                 tracing::warn!(
                     "model '{}' references unknown provider '{}'",
                     model.name,
                     name
                 );
+                continue;
+            };
+            if !self.cooldown.is_cooling_down(name).await {
+                return Ok((name.to_string(), provider.clone()));
+            }
+            let active = self.cooldown.active().await;
+            if let Some((_, _, remaining)) = active.iter().find(|(n, _, _)| n == name) {
+                remember_soonest_cooldown(&mut best, name, provider, *remaining);
             }
         }
 
         // Every candidate is on cooldown. Returning the soonest-expiring
         // would just trigger another cooldown mark and hand the caller
         // a generic 5xx. Fail fast with 503 + `Retry-After` instead so
-        // clients back off — see fix-R7 in docs/TEST_ISSUES.md.
+        // clients back off.
         if let Some((_, _, remaining)) = best {
             return Err(ProxyError::AllProvidersCoolingDown {
                 model: model.name.clone(),
@@ -726,7 +1947,7 @@ impl Router {
         // Providers with a non-empty model_rewrite only accept names
         // that are keys in their table. Skip them here so we don't
         // forward an unmapped name upstream (which would surface as
-        // a misleading 400 and break the fallback chain) — see fix-R11.
+        // a misleading 400 and break the fallback chain).
         if !provider.can_serve_model(model) {
             tracing::debug!(
                 provider = name,
@@ -742,30 +1963,17 @@ impl Router {
         ChainEntry::Ready(provider)
     }
 
-    /// Record a failed provider attempt and apply the cooldown policy.
+    /// Record a failed provider attempt and classify the failure.
     ///
-    /// `Err` is returned only for errors that are neither cooldownable
-    /// nor model-unsupported: those abort the whole request (a bad
-    /// request shape is the client's problem, not a routing event).
-    async fn record_attempt_error(
-        &self,
-        name: &str,
-        model: &ModelConfig,
-        err: &ProxyError,
-        attempts: &mut Vec<RouteStep>,
-    ) -> AttemptOutcome {
-        self.record_attempt_error_with(name, model, err, attempts, &[])
-            .await
-    }
-
-    /// [`record_attempt_error`](Self::record_attempt_error) plus a
-    /// route-local list of statuses that behave like cooldownable errors.
+    /// `extra_cooldownable_statuses` is the route-local set of HTTP
+    /// statuses that behave like cooldownable errors on this route
+    /// (System One treats 403 and 451 as sticky per-backend
+    /// restrictions). All other routes pass `&[]` explicitly through
+    /// their policy.
     ///
-    /// Used by the System One route, where 403 (region/entitlement
-    /// restriction) and 451 (geo-block) are sticky per-backend conditions
-    /// that must advance the chain. Widening the global `is_cooldownable`
-    /// would change every route — the Messages route deliberately surfaces
-    /// 403 without cooling down (`stream_surfaces_403_without_cooldown`).
+    /// Deterministic 413/415/422 client faults abort; transport
+    /// failures are recorded as status 0 with the transient cooldown;
+    /// model-unsupported 400/404 use the short model-catalog cooldown.
     async fn record_attempt_error_with(
         &self,
         name: &str,
@@ -801,7 +2009,7 @@ impl Router {
             });
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl: Duration::from_secs(5),
+                    ttl: TRANSIENT_COOLDOWN,
                     status: 0,
                     reason: crate::error::transport_failure_message(http_err),
                 }),
@@ -823,13 +2031,8 @@ impl Router {
                 body: crate::util::truncate_for_log(body, FAILED_BODY_LOG_CAP_BYTES).to_string(),
             });
             self.warn_on_routing_503(name, *status, body);
-            // 403/451 are sticky account/egress conditions, not a
-            // momentary hiccup: they take the long TTL like 402/429.
-            let ttl = if matches!(*status, 402 | 429) || extra_cooldownable.contains(status) {
-                Duration::from_secs(model.cooldown_seconds)
-            } else {
-                Duration::from_secs(5)
-            };
+            let ttl = FailureCooldown::for_status(*status, extra_cooldownable)
+                .ttl(Duration::from_secs(model.cooldown_seconds));
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
                     ttl,
@@ -884,7 +2087,8 @@ impl Router {
             }) {
                 return AttemptOutcome::Recorded {
                     cooldown: Some(PendingCooldown {
-                        ttl: Duration::from_secs(60),
+                        ttl: FailureCooldown::for_model_unsupported()
+                        .ttl(Duration::from_secs(model.cooldown_seconds)),
                         status: *status,
                         reason: body.clone(),
                     }),
@@ -897,7 +2101,7 @@ impl Router {
             // the requested model (HTTP 400 + body that mentions the
             // model). Treat it like a cooldownable error so the router
             // advances to the next provider instead of failing the whole
-            // request — see fix-R11. Use a short cooldown because the
+            // request. Use a short cooldown because the
             // upstream's view of its model catalog could change, but
             // record the attempt so the operator can see *why* this
             // provider was skipped.
@@ -911,7 +2115,8 @@ impl Router {
             });
             return AttemptOutcome::Recorded {
                 cooldown: Some(PendingCooldown {
-                    ttl: Duration::from_secs(60),
+                    ttl: FailureCooldown::for_model_unsupported()
+                            .ttl(Duration::from_secs(model.cooldown_seconds)),
                     status: *status,
                     reason: body.clone(),
                 }),
@@ -946,170 +2151,19 @@ impl Router {
         model: &ModelConfig,
         req: &MessagesRequest,
     ) -> Result<(ProviderOutput, Vec<RouteStep>, Option<String>)> {
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut last_error: Option<ProxyError> = None;
-        let mut tried: Vec<String> = Vec::new();
-        let mut unmappable: Vec<String> = Vec::new();
-        let chain: Vec<String> = model.chain().map(String::from).collect();
-        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        // One estimate per request, shared by every chain entry and
-        // every retry (the figure depends on the request, not on the
-        // provider).
-        let token_estimate = self.chain_token_estimate(&chain, req);
-
-        for round in 0..chain.len() {
-            let name = &chain[round];
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            let provider = match self
-                .classify_chain_entry(name, &req.model, &mut attempts)
-                .await
-            {
-                ChainEntry::Ready(provider) => provider,
-                ChainEntry::Unmappable => {
-                    unmappable.push(name.clone());
-                    continue;
-                }
-                ChainEntry::Cooling | ChainEntry::Unknown => continue,
-            };
-
-            // Log "fallback triggered" only when this is a fallback attempt
-            // (not the first provider). The healthy path is covered by the
-            // server's "request completed" log, which already names the
-            // provider that served the request — adding a "trying provider"
-            // line here would just duplicate that.
-            if !attempts.is_empty() {
-                let last = attempts.last().expect("non-empty checked above");
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %last.provider(),
-                    failure = %last.failure(),
-                    "fallback triggered"
-                );
-            }
-
-            // Try the primary provider up to max_retries_per_provider times.
-            // Each attempt that returns a cooldownable error records the
-            // attempt; the bench it earns is applied only once this
-            // request gives up on the provider, so a successful in-place
-            // retry does not leave it cooling down. When the loop
-            // exhausts, control returns to the outer chain loop which
-            // moves to the next provider. We do NOT `break` on the first
-            // error — that's the whole point of this counter.
-            let mut pending_cooldown: Option<PendingCooldown> = None;
-            for _ in 0..model.max_retries_per_provider {
-                let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
-                    Ok(t) => t,
-                    Err(th) => {
-                        tracing::warn!(
-                            provider = name.as_str(),
-                            eta_ms = th.eta.as_millis() as u64,
-                            "provider throttled by local rate limit; moving to the next chain entry"
-                        );
-                        attempts.push(RouteStep::LocalSkip {
-                            provider: name.clone(),
-                            reason: LocalSkipReason::Throttled,
-                        });
-                        // Pacing exhaustion is transient and local: no
-                        // cooldown, no further retry against this
-                        // provider — let the chain's next entry take
-                        // the request.
-                        break;
-                    }
-                };
-                match provider.complete(req, &HashMap::new()).await {
-                    Ok(out) => {
-                        // Reconcile the token-window estimate with the
-                        // upstream-reported usage. On the error arms
-                        // below the ticket simply drops: the estimate
-                        // stays charged (conservative, self-heals in
-                        // one window) and the concurrency slot is
-                        // released by the same drop.
-                        if let Some(t) = ticket {
-                            t.settle(Self::extract_output_usage_total(&out));
-                        }
-                        return Ok((out, attempts, Some(name.clone())));
-                    }
-                    Err(e) => {
-                        match self
-                            .record_attempt_error(name, model, &e, &mut attempts)
-                            .await
-                        {
-                            AttemptOutcome::Recorded { cooldown } => {
-                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
-                                last_error = Some(e);
-                            }
-                            AttemptOutcome::Advance => {
-                                // Do not retry this provider in place.
-                                last_error = Some(e);
-                                break;
-                            }
-                            // Non-cooldownable error (e.g., bad request
-                            // shape) — return immediately: it is the
-                            // client's problem, not a routing event.
-                            AttemptOutcome::Abort => {
-                                self.apply_pending_cooldown(name, pending_cooldown.take())
-                                    .await;
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-            }
-            // Retries exhausted (or a local throttle ended them): the
-            // provider has earned its bench now.
-            self.apply_pending_cooldown(name, pending_cooldown.take())
-                .await;
-
-            // `max_total` only counts real upstream calls (RouteStep::Failed).
-            // Local skips (cooldown / model_rewrite miss) have no upstream
-            // cost and shouldn't trip the budget — plan §Phase 1.
-            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
-            if failed_count >= max_total {
-                break;
+        let policy = WalkPolicy::messages_complete(model);
+        let driver = MessagesCompleteDriver { req };
+        match self.walk(model, &policy, &driver).await {
+            WalkOutcome::Success(success) => Ok((
+                success.output,
+                success.attempts,
+                Some(success.provider_name),
+            )),
+            WalkOutcome::Error(error) => Err(error),
+            WalkOutcome::NoVerdict { .. } => {
+                unreachable!("Messages complete policy always returns a client error")
             }
         }
-
-        if let Some(err) = last_error {
-            // At least one upstream actually returned an error; surface
-            // the *last* one so the operator can see what really happened,
-            // instead of the generic "all cooling down" message that
-            // would imply we never even tried.
-            return Err(ProxyError::AllProvidersFailed {
-                model: model.name.clone(),
-                attempts,
-                last: Box::new(err),
-            });
-        }
-        // No provider could even attempt the request — distinguish
-        // "all were unmappable" (configuration gap) from "all were
-        // already on cooldown". An unmappable-model error is a 400 with
-        // a clear message; a generic cooldown is a 503.
-        if !unmappable.is_empty() && unmappable.len() == chain.len() {
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
-                    model.name,
-                    req.model,
-                    unmappable.len()
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        // Every candidate was skipped locally (cooldown, rate-limit
-        // throttle, model_rewrite miss, or unknown name) — we never even
-        // fired a request, so no `last_error` exists and the 503 names
-        // both possible causes ("cooling down or locally throttled").
-        // The skipped chain is carried so the terminal WARN / /admin/usage
-        // row can show which providers were skipped and why (plan
-        // empty-slice semantics).
-        Err(ProxyError::AllProvidersCoolingDown {
-            model: model.name.clone(),
-            attempts: std::mem::take(&mut attempts),
-            retry_after_secs: None,
-        })
     }
 
     /// Dispatch one auto-mode classifier stage across the model's chain.
@@ -1153,200 +2207,50 @@ impl Router {
         template: &MessagesRequest,
         deadline: std::time::Instant,
     ) -> Option<crate::auto_mode::ClassifiedCall> {
-        let chain: Vec<String> = model_cfg.chain().map(String::from).collect();
-        let token_estimate = self.chain_token_estimate(&chain, template);
-        let max_total = (model_cfg.max_retries_total as usize) * chain.len().max(1);
-        // Attempt log for `record_attempt_error`'s bookkeeping. The
-        // steps never reach a client response on this path; they only
-        // feed the WARN below.
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut tried: Vec<String> = Vec::new();
-
-        'outer: for name in &chain {
-            // Same dedupe as the client-facing walks: a provider
-            // listed twice must not be dispatched (and billed a rate
-            // ticket) twice in one review.
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            if self.cooldown.is_cooling_down(name).await {
-                tracing::debug!(
-                    provider = name.as_str(),
-                    "auto mode classifier: provider cooling down; skipping"
-                );
-                continue;
-            }
-            let Some(provider) = self.providers.get(name).cloned() else {
-                continue;
-            };
-            let Some(classifier_model) = self
-                .cfg
-                .find_provider(name)
-                .and_then(|p| p.auto_mode_model())
-                .map(String::from)
-            else {
-                tracing::debug!(
-                    provider = name.as_str(),
-                    "auto mode classifier: provider has no auto_mode_model; skipping"
-                );
-                continue;
-            };
-            // Pin the outbound id: the runtime map wins every provider's
-            // own table in `merged_rewrite` (table.extend(runtime)).
-            let rewrite = HashMap::from([(classifier_model.clone(), classifier_model.clone())]);
-            let mut outbound = template.clone();
-            outbound.model = classifier_model.clone();
-
-            let mut pending_cooldown: Option<PendingCooldown> = None;
-            let mut deadline_expired = false;
-            for _ in 0..model_cfg.max_retries_per_provider {
-                if std::time::Instant::now() >= deadline {
-                    deadline_expired = true;
-                    break;
-                }
-                // The rate-limit wait is part of the review's budget: a
-                // semaphore queue can outlast `timeout_ms` many times
-                // over (`max_wait_ms` ceiling is 600 s), and a parked
-                // stream must not hang past its deadline.
-                let acquired = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    self.acquire_rate_ticket(name, &outbound, token_estimate),
-                )
-                .await;
-                let ticket = match acquired {
-                    Ok(Ok(t)) => t,
-                    Ok(Err(_)) => {
-                        // Local pacing exhaustion: a transient skip,
-                        // never a cooldown (same policy as the
-                        // client-facing routes).
+        let policy = WalkPolicy::auto_mode(model_cfg, deadline);
+        let driver = AutoModeDriver { template };
+        match self.walk(model_cfg, &policy, &driver).await {
+            WalkOutcome::Success(success) => {
+                if success
+                    .attempts
+                    .iter()
+                    .any(|step| step.is_upstream_failure())
+                {
+                    for step in &success.attempts {
                         tracing::debug!(
-                            provider = name.as_str(),
-                            "auto mode classifier: provider locally throttled; skipping"
+                            step = %step.render(),
+                            "auto mode classifier: earlier chain attempt"
                         );
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::debug!(
-                            provider = name.as_str(),
-                            "auto mode classifier: review budget expired while waiting for the rate limiter"
-                        );
-                        deadline_expired = true;
-                        break;
-                    }
-                };
-                let started_at = crate::timestamp::Timestamp::now();
-                let wall = std::time::Instant::now();
-                let dispatch = provider.complete(&outbound, &rewrite);
-                let outcome = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    dispatch,
-                )
-                .await;
-                let elapsed_ms = wall.elapsed().as_millis() as u64;
-                match outcome {
-                    // The review's whole budget expired mid-call: stop
-                    // classifying everything (fail closed).
-                    Err(_elapsed) => {
-                        deadline_expired = true;
-                        break;
-                    }
-                    Ok(Err(e)) => {
-                        match self
-                            .record_attempt_error(name, model_cfg, &e, &mut attempts)
-                            .await
-                        {
-                            AttemptOutcome::Recorded { cooldown } => {
-                                pending_cooldown =
-                                    merge_pending_cooldown(pending_cooldown, cooldown);
-                                // Retry in place (the inner loop's next
-                                // iteration), bounded by the deadline.
-                                // The total-retry budget is derived from
-                                // the attempt log below, so Advance
-                                // failures count too.
-                            }
-                            // Advance and Abort both move to the next
-                            // chain entry here. Abort normally means "the
-                            // client's request shape is wrong", but on
-                            // this path the request is our own template:
-                            // a backend that 4xxs it may simply not
-                            // accept the template, so trying the next
-                            // provider is the fail-closed-safe move.
-                            AttemptOutcome::Advance | AttemptOutcome::Abort => break,
-                        }
-                    }
-                    Ok(Ok(ProviderOutput::Json(value))) => {
-                        let usage = crate::auto_mode::stream_usage_from_value(&value);
-                        if let Some(t) = ticket {
-                            t.settle(crate::usage::UsageRecord::compute_total_tokens(
-                                usage.as_ref(),
-                            ));
-                        }
-                        let Some(text) = crate::auto_mode::completion_text(&value) else {
-                            // A 200 without extractable text: unusable
-                            // as a verdict source; treat like an error
-                            // and advance (no cooldown — the provider
-                            // answered).
-                            tracing::warn!(
-                                provider = name.as_str(),
-                                classifier_model = %classifier_model,
-                                elapsed_ms = elapsed_ms,
-                                "auto mode classifier: upstream returned no text content; trying the next provider"
-                            );
-                            break;
-                        };
-                        if attempts.iter().any(|s| s.is_upstream_failure()) {
-                            // The steps carry upstream bodies: log them
-                            // so the operator sees what the earlier
-                            // entries failed with (server log only).
-                            for step in &attempts {
-                                tracing::debug!(step = %step.render(), "auto mode classifier: earlier chain attempt");
-                            }
-                        }
-                        return Some(crate::auto_mode::ClassifiedCall {
-                            provider: name.clone(),
-                            model: classifier_model,
-                            text,
-                            usage,
-                            started_at,
-                            elapsed_ms,
-                        });
-                    }
-                    Ok(Ok(ProviderOutput::Stream(_))) => {
-                        // Contract violation: the classifier always
-                        // requests a complete response (stream: false).
-                        // No cooldown — treat like an advance.
-                        tracing::warn!(
-                            provider = name.as_str(),
-                            "auto mode classifier: provider returned a stream for a non-streaming call; skipping"
-                        );
-                        break;
                     }
                 }
+                Some(success.output)
             }
-            // Retries exhausted, skipped, or the deadline expired:
-            // write this provider's bench, then stop the walk if the
-            // budget is gone.
-            self.apply_pending_cooldown(name, pending_cooldown.take())
-                .await;
-            if deadline_expired {
-                break 'outer;
+            WalkOutcome::NoVerdict {
+                attempts,
+                skipped,
+                deadline_expired,
+                last_error,
+            } => {
+                let failed_providers: Vec<String> = attempts
+                    .iter()
+                    .filter(|step| step.is_upstream_failure())
+                    .map(RouteStep::render)
+                    .collect();
+                tracing::warn!(
+                    model = %model_cfg.name,
+                    attempts = failed_providers.len(),
+                    failed_providers = %failed_providers.join(","),
+                    skipped = %skipped.join(","),
+                    deadline_expired,
+                    last_error = %last_error.as_deref().unwrap_or(""),
+                    "auto mode classifier: no eligible provider produced a verdict; actions awaiting this classifier call will be unavailable"
+                );
+                None
             }
-            // Count every upstream failure the log recorded (Recorded
-            // *and* Advance alike), matching the client-facing walks:
-            // an Advance-only chain must still stop at the total cap.
-            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
-            if failed_count >= max_total {
-                break;
+            WalkOutcome::Error(_) => {
+                unreachable!("NoVerdict policy never returns a client error")
             }
         }
-
-        tracing::warn!(
-            model = %model_cfg.name,
-            attempts = attempts.iter().filter(|s| s.is_upstream_failure()).count(),
-            "auto mode classifier: no eligible provider produced a verdict; all pending actions will be unavailable"
-        );
-        None
     }
 
     /// Execute a streaming request. Returns the first provider's stream; if
@@ -1357,170 +2261,54 @@ impl Router {
         model: &ModelConfig,
         req: &MessagesRequest,
     ) -> Result<(SharedProvider, ProviderOutput, Vec<RouteStep>, Option<RateTicket>)> {
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut last_error: Option<ProxyError> = None;
-        let mut tried: Vec<String> = Vec::new();
-        let mut unmappable: Vec<String> = Vec::new();
-        let chain: Vec<String> = model.chain().map(String::from).collect();
-        // One estimate per request (see `complete`).
-        let token_estimate = self.chain_token_estimate(&chain, req);
-
-        for round in 0..chain.len() {
-            let name = &chain[round];
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            let provider = match self
-                .classify_chain_entry(name, &req.model, &mut attempts)
-                .await
-            {
-                ChainEntry::Ready(provider) => provider,
-                ChainEntry::Unmappable => {
-                    unmappable.push(name.clone());
-                    continue;
-                }
-                ChainEntry::Cooling | ChainEntry::Unknown => continue,
-            };
-
-            // Log "fallback triggered" only when this is a fallback attempt
-            // (not the first provider). The healthy path is covered by the
-            // server's "request completed" log, which already names the
-            // provider that served the request — adding a "trying provider"
-            // line here would just duplicate that.
-            if !attempts.is_empty() {
-                let last = attempts.last().expect("non-empty checked above");
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %last.provider(),
-                    failure = %last.failure(),
-                    "fallback triggered"
-                );
-            }
-
-            // Streaming has no inner retry: a stream() call is a single HTTP
-            // request whose response begins streaming immediately on
-            // success. Retrying after the first byte has flowed is unsafe
-            // (we'd double-emit content to the client), so the per-provider
-            // attempt count for streaming is implicitly 1.
-            //
-            // The rate-limit gate still sits before dispatch: a wait
-            // here is pre-first-byte by construction. A throttle moves
-            // straight to the chain's next entry (the ticket, if any,
-            // would already have been refused). On success the ticket
-            // travels with the stream so `MappedStream` can settle the
-            // token estimate at the terminal frame and release the
-            // concurrency slot when the stream ends — including a
-            // client disconnect, where the ticket drops with the body.
-            let ticket = match self.acquire_rate_ticket(name, req, token_estimate).await {
-                Ok(t) => t,
-                Err(th) => {
-                    tracing::warn!(
-                        provider = name.as_str(),
-                        eta_ms = th.eta.as_millis() as u64,
-                        "provider throttled by local rate limit; moving to the next chain entry"
-                    );
-                    attempts.push(RouteStep::LocalSkip {
-                        provider: name.clone(),
-                        reason: LocalSkipReason::Throttled,
-                    });
-                    continue;
-                }
-            };
-            match provider.stream(req, &HashMap::new()).await {
-                Ok(out) => return Ok((provider, out, attempts, ticket)),
-                Err(e) => {
-                    match self
-                        .record_attempt_error(name, model, &e, &mut attempts)
-                        .await
-                    {
-                        AttemptOutcome::Recorded { cooldown } => {
-                            // No in-place retry on the stream path: this
-                            // request is done with the provider, so its
-                            // bench applies right away.
-                            self.apply_pending_cooldown(name, cooldown).await;
-                            last_error = Some(e);
-                            continue;
-                        }
-                        AttemptOutcome::Advance => {
-                            // No in-place retry on the streaming path; the
-                            // chain's next entry gets the request.
-                            last_error = Some(e);
-                            continue;
-                        }
-                        AttemptOutcome::Abort => return Err(e),
-                    }
-                }
+        let policy = WalkPolicy::messages_stream();
+        let driver = MessagesStreamDriver { req };
+        match self.walk(model, &policy, &driver).await {
+            WalkOutcome::Success(success) => Ok((
+                success.provider,
+                success.output,
+                success.attempts,
+                success.retained_ticket,
+            )),
+            WalkOutcome::Error(error) => Err(error),
+            WalkOutcome::NoVerdict { .. } => {
+                unreachable!("Messages stream policy always returns a client error")
             }
         }
-
-        if let Some(err) = last_error {
-            return Err(ProxyError::AllProvidersFailed {
-                model: model.name.clone(),
-                attempts,
-                last: Box::new(err),
-            });
-        }
-        if !unmappable.is_empty() && unmappable.len() == chain.len() {
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
-                    model.name,
-                    req.model,
-                    unmappable.len()
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        // Same terminal arm as `complete()`: every candidate was skipped
-        // locally (cooldown, throttle, model_rewrite miss) or the chain
-        // never fired — see the comment there for why the 503 wording
-        // covers both causes.
-        Err(ProxyError::AllProvidersCoolingDown {
-            model: model.name.clone(),
-            attempts: std::mem::take(&mut attempts),
-            retry_after_secs: None,
-        })
     }
 
     /// Gate one dispatch through the provider's client-side rate
-    /// limiter (`rate_limit:` block). `Ok(None)` — the provider has no
-    /// limiter, dispatch immediately. `Ok(Some(ticket))` — admitted,
-    /// possibly after a bounded wait; the ticket carries the
-    /// token-window charge to settle and the concurrency slot that
-    /// releases when it drops. `Err(throttled)` — the wait cap was
-    /// exceeded; the caller treats the provider as a local skip (no
-    /// cooldown — pacing exhaustion is transient local state, not an
-    /// upstream fault).
+    /// limiter (`rate_limit:` block).
     ///
-    /// Sits at the dispatch point inside the chain walk on purpose: a
-    /// wait here is still fully pre-first-byte for streaming, every
-    /// retry re-acquires (each upstream attempt consumes its own
-    /// budget), and a throttle skip composes with the existing
-    /// cooldown/fallback semantics.
+    /// `NoLimiter` — the provider has no limiter, dispatch immediately.
+    /// `Admitted(ticket)` — admitted, possibly after a bounded wait; the
+    /// ticket carries the token-window charge to settle and the
+    /// concurrency slot that releases when it drops. `Throttled(throttled)`
+    /// — the wait cap was exceeded; the caller treats the provider as a
+    /// local skip (no cooldown — pacing exhaustion is transient local
+    /// state, not an upstream fault).
     async fn acquire_rate_ticket(
         &self,
         name: &str,
-        req: &MessagesRequest,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
+        cached_estimate_tokens: Option<u64>,
+        estimate: impl FnOnce() -> u64,
+    ) -> TicketAdmission {
         let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
+            return TicketAdmission::NoLimiter;
         };
         // Pre-flight token estimate (input + max_tokens reserve) for
         // the TPM window; the ticket's settle replaces it with the
         // upstream-reported usage. rpm-only and concurrency-only
-        // limiters never look at it, and walking a long session's text
-        // per dispatch is real CPU — skip the walk for them (zero-config
-        // providers never reach this line at all). `est_cache` carries
-        // the value computed once per request (the estimate depends
-        // only on the request, never on the provider).
+        // limiters never look at it, so skip the walk for them.
         let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| crate::tokenize::estimate_typed_tokens(req))
+            cached_estimate_tokens.unwrap_or_else(estimate)
         } else {
             0
         };
-        limiter.acquire(est).await.map(Some)
+        match limiter.acquire(est).await {
+            Ok(ticket) => TicketAdmission::Admitted(ticket),
+            Err(throttled) => TicketAdmission::Throttled(throttled),
+        }
     }
 
     /// The token estimate for this request, computed **once** per
@@ -1528,60 +2316,17 @@ impl Router {
     /// the estimate depends only on the request. `None` when no
     /// provider in the chain has a token window — then nobody needs the
     /// figure and the walk is skipped entirely.
-    fn chain_token_estimate(&self, chain: &[String], req: &MessagesRequest) -> Option<u64> {
+    fn token_estimate_if_needed(
+        &self,
+        chain: &[String],
+        estimate: impl FnOnce() -> u64,
+    ) -> Option<u64> {
         let needed = chain.iter().any(|name| {
             self.rate_limits
                 .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
+                .is_some_and(|limiter| limiter.needs_token_estimate())
         });
-        if needed {
-            Some(crate::tokenize::estimate_typed_tokens(req))
-        } else {
-            None
-        }
-    }
-
-    /// The Responses twin of [`Router::acquire_rate_ticket`]: same
-    /// limiter, same throttle semantics, a different estimate source
-    /// (the raw Responses body, whose client-facing token count has no
-    /// `MessagesRequest` to derive from).
-    async fn acquire_responses_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::responses_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
-    }
-
-    /// The Chat Completions twin of
-    /// [`Router::acquire_responses_rate_ticket`]: same limiter, same
-    /// throttle semantics, a different estimate source (the raw Chat
-    /// body).
-    async fn acquire_chat_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::chat_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
+        needed.then(estimate)
     }
 
     /// Ceiling on the output-token reserve in the pre-dispatch estimate.
@@ -1591,71 +2336,28 @@ impl Router {
     /// estimate (and the window arithmetic) nonsense. No real model
     /// generates anywhere near this, and the figure only shapes the
     /// tpm pacing charge, so clamping it is safe.
-    const MAX_OUTPUT_RESERVE: u64 = 1_000_000;
-
-    /// [`Router::chain_token_estimate`] for the Responses route.
-    ///
-    /// Same shape as the Messages estimate: the request-text heuristic
-    /// plus the output reserve. The reserve is the client's
-    /// `max_output_tokens` — the Responses twin of `max_tokens` — so a
-    /// `tpm` sized as "typical input + max_tokens" stays binding the way
-    /// the documented invariant assumes.
-    fn responses_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::responses_text_estimate(raw))
-        } else {
-            None
-        }
-    }
+    const MAX_OUTPUT_RESERVE_TOKENS: u64 = 1_000_000;
 
     /// Input heuristic + the `max_output_tokens` reserve for one raw
-    /// Responses body.
+    /// Responses body. The reserve is the client's `max_output_tokens`
+    /// — the Responses twin of `max_tokens` — so a `tpm` sized as
+    /// "typical input + max_tokens" stays binding the way the documented
+    /// invariant assumes.
     fn responses_text_estimate(raw: &serde_json::Value) -> u64 {
         let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
         let reserve = raw
             .get("max_output_tokens")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
-            .min(Self::MAX_OUTPUT_RESERVE);
+            .min(Self::MAX_OUTPUT_RESERVE_TOKENS);
         input.saturating_add(reserve)
     }
 
-    /// [`Router::chain_token_estimate`] for the Chat Completions route.
-    ///
-    /// Same shape as the other two: request-text heuristic plus the output
-    /// reserve. The reserve is `max_completion_tokens` when present (the
-    /// GPT-5 family's field) and `max_tokens` otherwise, so a `tpm` sized
-    /// as "typical input + max_tokens" stays binding the way the
-    /// documented invariant assumes.
-    fn chat_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::chat_text_estimate(raw))
-        } else {
-            None
-        }
-    }
-
-    /// Input heuristic + the output reserve for one raw Chat body.
+    /// Input heuristic + the output reserve for one raw Chat body. The
+    /// reserve is `max_completion_tokens` when present (the GPT-5
+    /// family's field) and `max_tokens` otherwise, so a `tpm` sized as
+    /// "typical input + max_tokens" stays binding the way the documented
+    /// invariant assumes.
     fn chat_text_estimate(raw: &serde_json::Value) -> u64 {
         let input: u64 = crate::tokenize::estimate_request_tokens(raw).into();
         // Resolve each key independently: a present-but-null
@@ -1668,45 +2370,8 @@ impl Router {
                     .and_then(serde_json::Value::as_u64)
             })
             .unwrap_or(0)
-            .min(Self::MAX_OUTPUT_RESERVE);
+            .min(Self::MAX_OUTPUT_RESERVE_TOKENS);
         input.saturating_add(reserve)
-    }
-
-    /// The System One twin of [`Router::acquire_chat_rate_ticket`].
-    async fn acquire_systemone_rate_ticket(
-        &self,
-        name: &str,
-        raw: &serde_json::Value,
-        est_cache: Option<u64>,
-    ) -> std::result::Result<Option<RateTicket>, Throttled> {
-        let Some(limiter) = self.rate_limits.get(name) else {
-            return Ok(None);
-        };
-        let est = if limiter.needs_token_estimate() {
-            est_cache.unwrap_or_else(|| Self::systemone_text_estimate(raw))
-        } else {
-            0
-        };
-        limiter.acquire(est).await.map(Some)
-    }
-
-    /// [`Router::chain_token_estimate`] for the System One route.
-    fn systemone_token_estimate(
-        &self,
-        chain: &[String],
-        raw: &serde_json::Value,
-    ) -> Option<u64> {
-        let needed = chain.iter().any(|name| {
-            self.rate_limits
-                .get(name)
-                .map(|l| l.needs_token_estimate())
-                .unwrap_or(false)
-        });
-        if needed {
-            Some(Self::systemone_text_estimate(raw))
-        } else {
-            None
-        }
     }
 
     /// The request-text heuristic for a System One body, **excluding the
@@ -1872,229 +2537,24 @@ impl Router {
         raw: &serde_json::Value,
         streaming: bool,
     ) -> Result<(SharedProvider, ResponsesOutput, Vec<RouteStep>, Option<RateTicket>)> {
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut last_error: Option<ProxyError> = None;
-        let mut tried: Vec<String> = Vec::new();
-        let mut unmappable: Vec<String> = Vec::new();
-        let chain: Vec<String> = model.chain().map(String::from).collect();
-        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.responses_token_estimate(&chain, raw);
-
-        for name in &chain {
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            let provider = match self
-                .classify_chain_entry(name, &req.model, &mut attempts)
-                .await
-            {
-                ChainEntry::Ready(provider) => provider,
-                ChainEntry::Unmappable => {
-                    unmappable.push(name.clone());
-                    continue;
-                }
-                ChainEntry::Cooling | ChainEntry::Unknown => continue,
-            };
-
-            if !attempts.is_empty() {
-                let last = attempts.last().expect("non-empty checked above");
-                tracing::info!(
-                    model = req.model.as_str(),
-                    provider = %last.provider(),
-                    failure = %last.failure(),
-                    "fallback triggered"
-                );
-            }
-
-            // Streaming has no inner retry (a stream is one HTTP request
-            // whose bytes belong to the client); the non-streaming path
-            // retries the same provider up to `max_retries_per_provider`.
-            let attempts_allowed = if streaming {
-                1
-            } else {
-                model.max_retries_per_provider
-            };
-            // The bench a failure earns is applied only when this
-            // request gives up on the provider (see `AttemptOutcome`).
-            let mut pending_cooldown: Option<PendingCooldown> = None;
-            for _ in 0..attempts_allowed {
-                // Client-side pacing gate, at the same position as on
-                // the Messages path: pre-first-byte, re-acquired on
-                // every retry, and a throttle is a local skip — never a
-                // cooldown (pacing exhaustion is transient local state,
-                // not an upstream fault).
-                let ticket = match self
-                    .acquire_responses_rate_ticket(name, raw, token_estimate)
-                    .await
-                {
-                    Ok(t) => t,
-                    Err(th) => {
-                        tracing::warn!(
-                            provider = name.as_str(),
-                            eta_ms = th.eta.as_millis() as u64,
-                            "provider throttled by local rate limit; moving to the next chain entry"
-                        );
-                        attempts.push(RouteStep::LocalSkip {
-                            provider: name.clone(),
-                            reason: LocalSkipReason::Throttled,
-                        });
-                        break;
-                    }
-                };
-                let result = if streaming {
-                    provider
-                        .responses_stream(req, raw, &HashMap::new())
-                        .await
-                } else {
-                    provider
-                        .responses_complete(req, raw, &HashMap::new())
-                        .await
-                };
-                match result {
-                    Ok(out) => {
-                        // Non-streaming answers settle their window
-                        // estimate right here; a stream hands the
-                        // ticket to the server wrapper so the estimate
-                        // is replaced by the terminal event's usage and
-                        // the concurrency slot is held for as long as
-                        // the body is being written.
-                        // `settle` consumes the ticket (it carries the
-                        // concurrency permit), so a settled ticket is
-                        // spent — the caller has nothing left to release.
-                        let ticket = if streaming {
-                            ticket
-                        } else {
-                            if let Some(t) = ticket {
-                                t.settle(Self::extract_responses_usage_total(&out));
-                            }
-                            None
-                        };
-                        return Ok((provider, out, attempts, ticket));
-                    }
-                    Err(e) => {
-                        if let Some(skip) = classify_provider_error(&e) {
-                            // The provider cannot serve this request at
-                            // all. Move on without punishing it: no
-                            // cooldown, no retry budget, and the attempt
-                            // log names the reason.
-                            let reason = skip.as_local_skip();
-                            tracing::debug!(
-                                provider = name.as_str(),
-                                model = req.model.as_str(),
-                                failure = %reason_label(reason),
-                                "provider skipped for the Responses protocol; advancing the chain"
-                            );
-                            attempts.push(RouteStep::LocalSkip {
-                                provider: name.clone(),
-                                reason,
-                            });
-                            // The ticket was acquired before the call
-                            // (every dispatch point re-acquires), but
-                            // nothing was sent: give the rpm/tpm
-                            // capacity back instead of leaving the
-                            // estimate charged for the window. A skip
-                            // must cost the provider nothing.
-                            if let Some(t) = ticket {
-                                t.refund();
-                            }
-                            // Next provider in the chain — retrying the
-                            // same one would produce the same skip.
-                            break;
-                        }
-                        match self
-                            .record_attempt_error(name, model, &e, &mut attempts)
-                            .await
-                        {
-                            AttemptOutcome::Recorded { cooldown } => {
-                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
-                                last_error = Some(e);
-                            }
-                            AttemptOutcome::Advance => {
-                                // Do not retry this provider in place; the
-                                // chain's next entry takes the request.
-                                last_error = Some(e);
-                                break;
-                            }
-                            AttemptOutcome::Abort => {
-                                self.apply_pending_cooldown(name, pending_cooldown.take())
-                                    .await;
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-            }
-            // This request is done with the provider: apply the bench
-            // its failures earned.
-            self.apply_pending_cooldown(name, pending_cooldown.take())
-                .await;
-
-            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
-            if failed_count >= max_total {
-                break;
+        let policy = WalkPolicy::responses(model, streaming);
+        let driver = ResponsesDriver {
+            req,
+            raw,
+            streaming,
+        };
+        match self.walk(model, &policy, &driver).await {
+            WalkOutcome::Success(success) => Ok((
+                success.provider,
+                success.output,
+                success.attempts,
+                success.retained_ticket,
+            )),
+            WalkOutcome::Error(error) => Err(error),
+            WalkOutcome::NoVerdict { .. } => {
+                unreachable!("Responses policy always returns a client error")
             }
         }
-
-        if let Some(err) = last_error {
-            return Err(ProxyError::AllProvidersFailed {
-                model: model.name.clone(),
-                attempts,
-                last: Box::new(err),
-            });
-        }
-        if !unmappable.is_empty() && unmappable.len() == chain.len() {
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
-                    model.name,
-                    req.model,
-                    unmappable.len()
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        // Every provider in the chain answered "I cannot serve this
-        // request" (wrong protocol, or the request cannot be expressed).
-        // No upstream call ever fired, so this is a client-visible
-        // configuration problem, not an outage: report it as a 400 that
-        // names each provider and its reason.
-        //
-        // The test is over the *attempt log*, not over the dispatched
-        // count: a chain that mixes protocol skips with cooldowns (or
-        // model_rewrite misses) is only "unusable" for a transient
-        // reason, so it must stay `AllProvidersCoolingDown` — that is
-        // what the client's retry loop is for.
-        let all_protocol_skips = !attempts.is_empty()
-            && attempts.iter().all(|step| {
-                matches!(
-                    step,
-                    RouteStep::LocalSkip {
-                        reason: LocalSkipReason::InboundProtocol
-                            | LocalSkipReason::NotConvertible,
-                        ..
-                    }
-                )
-            });
-        if all_protocol_skips {
-            let detail = attempts
-                .iter()
-                .map(RouteStep::render)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' through the OpenAI Responses API ({})",
-                    model.name, req.model, detail
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        Err(ProxyError::AllProvidersCoolingDown {
-            model: model.name.clone(),
-            attempts: std::mem::take(&mut attempts),
-            retry_after_secs: None,
-        })
     }
 
     /// Execute a client-facing OpenAI Chat Completions request
@@ -2140,202 +2600,22 @@ impl Router {
         req: &ChatInbound<'_>,
         streaming: bool,
     ) -> Result<(SharedProvider, ChatOutput, Vec<RouteStep>, Option<RateTicket>)> {
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut last_error: Option<ProxyError> = None;
-        let mut tried: Vec<String> = Vec::new();
-        let mut unmappable: Vec<String> = Vec::new();
-        let chain: Vec<String> = model.chain().map(String::from).collect();
-        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.chat_token_estimate(&chain, req.raw);
-
-        for name in &chain {
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            let provider = match self
-                .classify_chain_entry(name, req.model, &mut attempts)
-                .await
-            {
-                ChainEntry::Ready(provider) => provider,
-                ChainEntry::Unmappable => {
-                    unmappable.push(name.clone());
-                    continue;
-                }
-                ChainEntry::Cooling | ChainEntry::Unknown => continue,
-            };
-
-            if !attempts.is_empty() {
-                let last = attempts.last().expect("non-empty checked above");
-                tracing::info!(
-                    model = req.model,
-                    provider = %last.provider(),
-                    failure = %last.failure(),
-                    "fallback triggered"
-                );
-            }
-
-            // Streaming has no inner retry (a stream is one HTTP request
-            // whose bytes belong to the client); the non-streaming path
-            // retries the same provider up to `max_retries_per_provider`.
-            let attempts_allowed = if streaming {
-                1
-            } else {
-                model.max_retries_per_provider
-            };
-            // The bench a failure earns is applied only when this
-            // request gives up on the provider (see `AttemptOutcome`).
-            let mut pending_cooldown: Option<PendingCooldown> = None;
-            for _ in 0..attempts_allowed {
-                let ticket = match self
-                    .acquire_chat_rate_ticket(name, req.raw, token_estimate)
-                    .await
-                {
-                    Ok(t) => t,
-                    Err(th) => {
-                        tracing::warn!(
-                            provider = name.as_str(),
-                            eta_ms = th.eta.as_millis() as u64,
-                            "provider throttled by local rate limit; moving to the next chain entry"
-                        );
-                        attempts.push(RouteStep::LocalSkip {
-                            provider: name.clone(),
-                            reason: LocalSkipReason::Throttled,
-                        });
-                        break;
-                    }
-                };
-                let result = if streaming {
-                    provider.chat_stream(req, &HashMap::new()).await
-                } else {
-                    provider.chat_complete(req, &HashMap::new()).await
-                };
-                match result {
-                    Ok(out) => {
-                        // Non-streaming answers settle their window estimate
-                        // here; a stream hands the ticket to the server
-                        // wrapper so the estimate is replaced by the final
-                        // `include_usage` chunk. `settle` consumes the
-                        // ticket (it carries the concurrency permit).
-                        let ticket = if streaming {
-                            ticket
-                        } else {
-                            if let Some(t) = ticket {
-                                t.settle(Self::extract_chat_usage_total(&out));
-                            }
-                            None
-                        };
-                        return Ok((provider, out, attempts, ticket));
-                    }
-                    Err(e) => {
-                        if let Some(skip) = classify_provider_error(&e) {
-                            let reason = skip.as_local_skip();
-                            tracing::debug!(
-                                provider = name.as_str(),
-                                model = req.model,
-                                failure = %reason_label(reason),
-                                "provider skipped for the Chat Completions protocol; advancing the chain"
-                            );
-                            attempts.push(RouteStep::LocalSkip {
-                                provider: name.clone(),
-                                reason,
-                            });
-                            // Nothing was sent: give the rpm/tpm capacity
-                            // back instead of leaving the estimate charged
-                            // for the window.
-                            if let Some(t) = ticket {
-                                t.refund();
-                            }
-                            break;
-                        }
-                        match self
-                            .record_attempt_error(name, model, &e, &mut attempts)
-                            .await
-                        {
-                            AttemptOutcome::Recorded { cooldown } => {
-                                pending_cooldown = merge_pending_cooldown(pending_cooldown, cooldown);
-                                last_error = Some(e);
-                            }
-                            AttemptOutcome::Advance => {
-                                // Do not retry this provider in place; the
-                                // chain's next entry takes the request.
-                                last_error = Some(e);
-                                break;
-                            }
-                            AttemptOutcome::Abort => {
-                                self.apply_pending_cooldown(name, pending_cooldown.take())
-                                    .await;
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-            }
-            // This request is done with the provider: apply the bench
-            // its failures earned.
-            self.apply_pending_cooldown(name, pending_cooldown.take())
-                .await;
-
-            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
-            if failed_count >= max_total {
-                break;
+        let policy = WalkPolicy::chat(model, streaming);
+        let driver = ChatDriver { req, streaming };
+        match self.walk(model, &policy, &driver).await {
+            WalkOutcome::Success(success) => Ok((
+                success.provider,
+                success.output,
+                success.attempts,
+                success.retained_ticket,
+            )),
+            WalkOutcome::Error(error) => Err(error),
+            WalkOutcome::NoVerdict { .. } => {
+                unreachable!("Chat policy always returns a client error")
             }
         }
-
-        if let Some(err) = last_error {
-            return Err(ProxyError::AllProvidersFailed {
-                model: model.name.clone(),
-                attempts,
-                last: Box::new(err),
-            });
-        }
-        if !unmappable.is_empty() && unmappable.len() == chain.len() {
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
-                    model.name,
-                    req.model,
-                    unmappable.len()
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        // Every provider answered "I cannot serve this request" (wrong
-        // protocol). No upstream call fired, so this is a client-visible
-        // configuration problem, not an outage: a 400 naming each provider
-        // and its reason. A chain mixing skips with cooldowns stays
-        // `AllProvidersCoolingDown` (transient).
-        let all_protocol_skips = !attempts.is_empty()
-            && attempts.iter().all(|step| {
-                matches!(
-                    step,
-                    RouteStep::LocalSkip {
-                        reason: LocalSkipReason::InboundProtocol
-                            | LocalSkipReason::NotConvertible,
-                        ..
-                    }
-                )
-            });
-        if all_protocol_skips {
-            let detail = attempts
-                .iter()
-                .map(RouteStep::render)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' through the OpenAI Chat Completions API ({})",
-                    model.name, req.model, detail
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        Err(ProxyError::AllProvidersCoolingDown {
-            model: model.name.clone(),
-            attempts: std::mem::take(&mut attempts),
-            retry_after_secs: None,
-        })
     }
+
     /// Execute a client-facing Jev / TypeSafe System One request
     /// (`POST /v1/systemone`) with retries across the chain.
     ///
@@ -2371,183 +2651,22 @@ impl Router {
         model: &ModelConfig,
         req: &SystemOneInbound<'_>,
     ) -> Result<(SharedProvider, serde_json::Value, Vec<RouteStep>, Option<RateTicket>)> {
-        /// Sticky per-backend restriction statuses for this protocol.
-        const EXTRA_COOLDOWNABLE: &[u16] = &[403, 451];
-
-        let mut attempts: Vec<RouteStep> = Vec::new();
-        let mut last_error: Option<ProxyError> = None;
-        let mut tried: Vec<String> = Vec::new();
-        let mut unmappable: Vec<String> = Vec::new();
-        let chain: Vec<String> = model.chain().map(String::from).collect();
-        let max_total = (model.max_retries_total as usize) * chain.len().max(1);
-        let token_estimate = self.systemone_token_estimate(&chain, req.raw);
-
-        for name in &chain {
-            if tried.contains(name) {
-                continue;
-            }
-            tried.push(name.clone());
-            let provider = match self
-                .classify_chain_entry(name, req.model, &mut attempts)
-                .await
-            {
-                ChainEntry::Ready(provider) => provider,
-                ChainEntry::Unmappable => {
-                    unmappable.push(name.clone());
-                    continue;
-                }
-                ChainEntry::Cooling | ChainEntry::Unknown => continue,
-            };
-
-            if !attempts.is_empty() {
-                let last = attempts.last().expect("non-empty checked above");
-                tracing::info!(
-                    model = req.model,
-                    provider = %last.provider(),
-                    failure = %last.failure(),
-                    "fallback triggered"
-                );
-            }
-
-            for _ in 0..model.max_retries_per_provider {
-                let ticket = match self
-                    .acquire_systemone_rate_ticket(name, req.raw, token_estimate)
-                    .await
-                {
-                    Ok(t) => t,
-                    Err(th) => {
-                        tracing::warn!(
-                            provider = name.as_str(),
-                            eta_ms = th.eta.as_millis() as u64,
-                            "provider throttled by local rate limit; moving to the next chain entry"
-                        );
-                        attempts.push(RouteStep::LocalSkip {
-                            provider: name.clone(),
-                            reason: LocalSkipReason::Throttled,
-                        });
-                        break;
-                    }
-                };
-                match provider
-                    .systemone_complete(req, &HashMap::new())
-                    .await
-                {
-                    Ok(out) => {
-                        if let Some(t) = ticket {
-                            t.settle(Self::extract_systemone_usage_total(&out));
-                        }
-                        return Ok((provider, out, attempts, None));
-                    }
-                    Err(e) => {
-                        if let Some(skip) = classify_provider_error(&e) {
-                            let reason = skip.as_local_skip();
-                            tracing::debug!(
-                                provider = name.as_str(),
-                                model = req.model,
-                                failure = %reason_label(reason),
-                                "provider skipped for the System One protocol; advancing the chain"
-                            );
-                            attempts.push(RouteStep::LocalSkip {
-                                provider: name.clone(),
-                                reason,
-                            });
-                            // Nothing was sent: give the rpm/tpm capacity
-                            // back instead of leaving the estimate charged.
-                            if let Some(t) = ticket {
-                                t.refund();
-                            }
-                            break;
-                        }
-                        // Validation failures and other non-cooldownable
-                        // client-side errors abort (the shared
-                        // `record_attempt_error_with` also guards
-                        // 413/415/422); 403/451 are recorded as
-                        // cooldowns through the route-local list.
-                        match self
-                            .record_attempt_error_with(
-                                name,
-                                model,
-                                &e,
-                                &mut attempts,
-                                EXTRA_COOLDOWNABLE,
-                            )
-                            .await
-                        {
-                            AttemptOutcome::Recorded { cooldown } => {
-                                // System One has no inner retry loop, so
-                                // the bench applies immediately.
-                                self.apply_pending_cooldown(name, cooldown).await;
-                                last_error = Some(e);
-                            }
-                            AttemptOutcome::Advance => {
-                                last_error = Some(e);
-                                break;
-                            }
-                            AttemptOutcome::Abort => return Err(e),
-                        }
-                    }
-                }
-            }
-
-            let failed_count = attempts.iter().filter(|s| s.is_upstream_failure()).count();
-            if failed_count >= max_total {
-                break;
+        let policy = WalkPolicy::systemone(model);
+        let driver = SystemOneDriver { req };
+        match self.walk(model, &policy, &driver).await {
+            WalkOutcome::Success(success) => Ok((
+                success.provider,
+                success.output,
+                success.attempts,
+                success.retained_ticket,
+            )),
+            WalkOutcome::Error(error) => Err(error),
+            WalkOutcome::NoVerdict { .. } => {
+                unreachable!("System One policy always returns a client error")
             }
         }
-
-        if let Some(err) = last_error {
-            return Err(ProxyError::AllProvidersFailed {
-                model: model.name.clone(),
-                attempts,
-                last: Box::new(err),
-            });
-        }
-        if !unmappable.is_empty() && unmappable.len() == chain.len() {
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' (all {} entries have a model_rewrite that excludes it)",
-                    model.name,
-                    req.model,
-                    unmappable.len()
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        // Every provider answered "I cannot serve this request" (wrong
-        // protocol). No upstream call fired, so this is a client-visible
-        // configuration problem, not an outage: a 400 naming each provider
-        // and its reason.
-        let all_protocol_skips = !attempts.is_empty()
-            && attempts.iter().all(|step| {
-                matches!(
-                    step,
-                    RouteStep::LocalSkip {
-                        reason: LocalSkipReason::InboundProtocol
-                            | LocalSkipReason::NotConvertible,
-                        ..
-                    }
-                )
-            });
-        if all_protocol_skips {
-            let detail = attempts
-                .iter()
-                .map(RouteStep::render)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ProxyError::RouterBadRequest {
-                message: format!(
-                    "no provider in chain '{}' can serve model '{}' through the Jev System One API ({})",
-                    model.name, req.model, detail
-                ),
-                attempts: std::mem::take(&mut attempts),
-            });
-        }
-        Err(ProxyError::AllProvidersCoolingDown {
-            model: model.name.clone(),
-            attempts: std::mem::take(&mut attempts),
-            retry_after_secs: None,
-        })
     }
+
 }
 fn reason_label(reason: LocalSkipReason) -> &'static str {
     match reason {
@@ -2571,6 +2690,12 @@ mod tests {
     use futures_util::stream;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    fn no_rewrite() -> &'static HashMap<String, String> {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &EMPTY
+    }
+
     /// A mock provider: returns the given status as an upstream error the
     /// first `fail_count` times, then succeeds.
     struct MockProvider {
@@ -2585,6 +2710,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -2673,6 +2803,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -2699,6 +2834,10 @@ mod tests {
     impl Provider for NonCooldownProvider {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(
@@ -2930,6 +3069,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -3069,8 +3213,7 @@ mod tests {
         // When every candidate provider is on cooldown, the router must
         // fail fast with 503 + Retry-After instead of calling the
         // soonest-expiring provider (which would just trip another
-        // cooldown and hand the client a generic 5xx) — see fix-R7
-        // in docs/TEST_ISSUES.md.
+        // cooldown and hand the client a generic 5xx).
         let router = build_test_router();
         let model = router.find_model("m").unwrap();
         router
@@ -3260,8 +3403,8 @@ mod tests {
     /// Streaming twin of `falls_back_on_429`: a 402 returned by primary's
     /// `stream()` before any bytes flow must (a) be recorded as a
     /// cooldownable attempt and (b) advance the router to backup. This
-    /// covers the copilot-402 plan's claim that `Router::stream()` uses
-    /// the same classification as `Router::complete()`.
+    /// verifies that `Router::stream()` uses the same classification as
+    /// `Router::complete()`.
     #[tokio::test]
     async fn stream_falls_back_on_402_quota() {
         let mut providers = HashMap::new();
@@ -3370,8 +3513,7 @@ mod tests {
     /// 403 must surface immediately and NOT enter cooldown — without
     /// this, a non-quota authorization failure could silently mask a
     /// policy misconfiguration by chaining the request to a provider
-    /// with different access controls. See copilot-402 plan: do not add
-    /// 403 globally.
+    /// with different access controls. Do not cooldown 403 globally.
     #[tokio::test]
     async fn stream_surfaces_403_without_cooldown() {
         let mut providers = HashMap::new();
@@ -3528,6 +3670,33 @@ mod tests {
             .expect("request should fail");
 
         assert!(matches!(error, ProxyError::AllProvidersFailed { .. }));
+        assert!(router.cooldown().is_cooling_down("primary").await);
+        assert!(!router.cooldown().is_cooling_down("backup").await);
+    }
+
+    #[tokio::test]
+    async fn stream_with_zero_total_failure_budget_still_falls_back() {
+        let router = build_test_router();
+        let mut model = router.find_model("m").unwrap().clone();
+        model.max_retries_total = 0;
+
+        let (provider, output, attempts, _ticket) = router
+            .stream(&model, &dummy_request())
+            .await
+            .expect("the stream route has no total failure budget");
+
+        assert_eq!(provider.name(), "backup");
+        assert!(matches!(output, ProviderOutput::Stream(_)));
+        assert_eq!(attempts.len(), 1);
+        match &attempts[0] {
+            RouteStep::Failed {
+                provider, status, ..
+            } => {
+                assert_eq!(provider, "primary");
+                assert_eq!(*status, 429);
+            }
+            other => panic!("expected RouteStep::Failed, got {other:?}"),
+        }
         assert!(router.cooldown().is_cooling_down("primary").await);
         assert!(!router.cooldown().is_cooling_down("backup").await);
     }
@@ -3743,6 +3912,10 @@ mod tests {
             &self.name
         }
 
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -3918,8 +4091,7 @@ mod tests {
         // When all providers are cooling down, the router must return
         // AllProvidersCoolingDown with retry_after_secs equal to the
         // soonest-remaining cooldown — here primary expires first, so
-        // the value comes from primary's 5s window. See fix-R7 in
-        // docs/TEST_ISSUES.md.
+        // the value comes from primary's 5s window.
         let router = build_test_router();
         let model = router.find_model("m").unwrap();
         router
@@ -3954,7 +4126,7 @@ mod tests {
         // When every candidate actually fires and returns an upstream
         // error, the router must surface the last one as
         // AllProvidersFailed (not AllProvidersCoolingDown) so operators
-        // can see the real cause — see fix-B in TEST_ISSUES.md.
+        // can see the real cause.
         let mut providers = HashMap::new();
         for name in ["primary", "backup"] {
             providers.insert(
@@ -4207,6 +4379,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -4233,6 +4410,21 @@ mod tests {
             _model_rewrite: &HashMap<String, String>,
         ) -> Result<ProviderOutput> {
             Err(ProxyError::BadRequest("unused in this test".into()))
+        }
+        async fn systemone_complete(
+            &self,
+            _req: &SystemOneInbound<'_>,
+            _model_rewrite: &HashMap<String, String>,
+        ) -> Result<serde_json::Value> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            match self.errors.lock().unwrap().pop_front() {
+                Some(e) => Err(e),
+                None => Ok(serde_json::json!({
+                    "model": "jev-1.14.0",
+                    "answers": {},
+                    "usage": {"input_tokens": 10, "output_tokens": 2}
+                })),
+            }
         }
     }
 
@@ -4315,7 +4507,7 @@ mod tests {
 
     /// A provider that accepts a fixed allow-list of model names; every
     /// other model is rejected at dispatch time via `can_serve_model`.
-    /// Used by the R11 chain-skip tests.
+    /// Used by the chain-skip tests.
     struct RestrictedMockProvider {
         name: String,
         allowed: Vec<String>,
@@ -4327,6 +4519,13 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
+        // Intentional test override: the allow-list is test-local rather
+        // than a configured rewrite table.
         fn can_serve_model(&self, model: &str) -> bool {
             // Empty allow-list means "no restriction" (matches the
             // OpenAiCompatProvider contract for an unconfigured rewrite
@@ -4439,7 +4638,7 @@ mod tests {
     async fn complete_skips_provider_that_cannot_serve_model_and_uses_next() {
         // Primary has a model_rewrite that excludes `m-allowed-1`.
         // Backup accepts it. The router must skip primary without
-        // calling it and succeed on backup — see fix-R11.
+        // calling it and succeed on backup.
         let (router, primary_count, backup_count) =
             build_restricted_router(vec!["other-model".into()], vec![]);
         let model = router.find_model("m").unwrap();
@@ -4459,8 +4658,8 @@ mod tests {
             "primary must be skipped, not called"
         );
         assert_eq!(backup_count.load(Ordering::SeqCst), 1);
-        // Skipped provider recorded as RouteStep::LocalSkip::ModelUnmapped
-        // (no upstream call fired against it). See plan §Phase 1 commit 2.
+        // Skipped provider recorded as RouteStep::LocalSkip with ModelUnmapped
+        // (no upstream call fired against it).
         assert!(
             attempts.iter().any(|s| matches!(
                 s,
@@ -4482,7 +4681,7 @@ mod tests {
         // Both providers have a rewrite that excludes `m-bad`. The router
         // must surface a 400-level BadRequest so the operator sees that
         // the configuration gap (not a transient upstream failure) is the
-        // cause — see fix-R11.
+        // cause.
         let (router, primary_count, backup_count) =
             build_restricted_router(vec!["unrelated-a".into()], vec!["unrelated-b".into()]);
         let model = router.find_model("m").unwrap();
@@ -4537,6 +4736,13 @@ mod tests {
             fn name(&self) -> &str {
                 &self.name
             }
+
+            fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+                no_rewrite()
+            }
+
+            // Intentional test override: the allow-list is test-local rather
+            // than a configured rewrite table.
             fn can_serve_model(&self, model: &str) -> bool {
                 self.allowed.is_empty() || self.allowed.iter().any(|m| m == model)
             }
@@ -4629,7 +4835,7 @@ mod tests {
         assert_eq!(provider.name(), "backup");
         // The streaming twin of `complete_skips_provider_...`:
         // primary is unmappable, so it's recorded as a
-        // RouteStep::LocalSkip::ModelUnmapped and never called.
+        // RouteStep::LocalSkip with LocalSkipReason::ModelUnmapped and never called.
         assert!(
             attempts.iter().any(|s| matches!(
                 s,
@@ -4795,7 +5001,7 @@ mod tests {
     /// A mock provider that always returns an upstream 400 whose body
     /// looks like a model-unsupported envelope (e.g. Copilot rejecting
     /// `claude-sonnet-4.5`). The router must treat this as a
-    /// "skip this provider, try the next one" signal — see fix-R11.
+    /// "skip this provider, try the next one" signal.
     struct ModelUnsupportedProvider {
         name: String,
         body: String,
@@ -4807,6 +5013,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -4834,7 +5045,7 @@ mod tests {
     #[tokio::test]
     async fn complete_skips_provider_returning_runtime_model_unsupported() {
         // Primary returns 400 + model_not_supported body. The router must
-        // skip it and try backup. Backup succeeds. — see fix-R11.
+        // skip it and try backup. Backup succeeds.
         let primary = Arc::new(ModelUnsupportedProvider {
             name: "primary".into(),
             body: r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#.into(),
@@ -4932,7 +5143,7 @@ mod tests {
         // the router must record the attempt, cool the primary down, and
         // fall back to the backup's stream. Covers router.rs stream()
         // is_model_unsupported branch (the 400 skip on the streaming path)
-        // AND ModelUnsupportedProvider::stream. — see fix-R11.
+        // AND ModelUnsupportedProvider::stream.
         let primary = Arc::new(ModelUnsupportedProvider {
             name: "primary".into(),
             body: r#"{"error":{"code":"model_not_supported","message":"The requested model is not supported.","param":"model","type":"invalid_request_error"}}"#.into(),
@@ -5301,7 +5512,7 @@ mod tests {
         Router::new(Arc::new(cfg), providers, CooldownCache::new())
     }
 
-    // --- OpenAI Responses chain walk (Phase 2) -------------------------
+    // --- OpenAI Responses chain walk -----------------------------------
 
     /// A provider whose `responses_complete`/`responses_stream` behaviour
     /// is configurable: it either serves the request, skips it for a
@@ -5309,7 +5520,7 @@ mod tests {
     struct ResponsesMockProvider {
         name: String,
         /// `None` → serve. `Some(reason)` → skip with that reason.
-        skip: Option<SkipReason>,
+        skip: Option<ProtocolSkipReason>,
         /// Serve but fail the upstream call with this status first.
         fail_status: Option<u16>,
         calls: AtomicU32,
@@ -5317,7 +5528,7 @@ mod tests {
 
     enum ResponsesMockOutcome {
         Serve,
-        Skip(SkipReason),
+        Skip(ProtocolSkipReason),
     }
 
     impl ResponsesMockProvider {
@@ -5329,7 +5540,7 @@ mod tests {
                 calls: AtomicU32::new(0),
             }
         }
-        fn skipping(name: &str, reason: SkipReason) -> Self {
+        fn skipping(name: &str, reason: ProtocolSkipReason) -> Self {
             Self {
                 name: name.to_string(),
                 skip: Some(reason),
@@ -5350,6 +5561,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -5378,10 +5594,10 @@ mod tests {
                 });
             }
             match self.outcome() {
-                ResponsesMockOutcome::Skip(SkipReason::InboundProtocol) => {
+                ResponsesMockOutcome::Skip(ProtocolSkipReason::InboundProtocol) => {
                     Err(ProxyError::ResponsesProtocolUnsupported)
                 }
-                ResponsesMockOutcome::Skip(SkipReason::NotConvertible) => {
+                ResponsesMockOutcome::Skip(ProtocolSkipReason::NotConvertible) => {
                     Err(ProxyError::RequestNotConvertible {
                         detail: "cannot be expressed".into(),
                     })
@@ -5438,7 +5654,9 @@ mod tests {
             max_wait_ms: None,
         }));
         assert_eq!(
-            rpm_only.chain_token_estimate(&chain, &req),
+            rpm_only.token_estimate_if_needed(&chain, || {
+                crate::tokenize::estimate_typed_tokens(&req)
+            }),
             None,
             "an rpm-only limiter needs no token estimate"
         );
@@ -5449,10 +5667,224 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        let est = with_tpm.chain_token_estimate(&chain, &req).expect("tpm needs it");
+        let est = with_tpm
+            .token_estimate_if_needed(&chain, || crate::tokenize::estimate_typed_tokens(&req))
+            .expect("tpm needs it");
         assert!(est > 0, "the estimate must be computed for a tpm limiter");
     }
-    // ─── provider_routing: 503 warning (plan §6.1) ────────────────────
+
+    #[test]
+    fn failure_cooldown_ttl_classes_match_policy() {
+        let configured = Duration::from_secs(90);
+        assert_eq!(
+            FailureCooldown::for_status(500, &[]).ttl(configured),
+            TRANSIENT_COOLDOWN
+        );
+        assert_eq!(FailureCooldown::for_status(402, &[]).ttl(configured), configured);
+        assert_eq!(
+            FailureCooldown::for_status(429, &[403, 451]).ttl(configured),
+            configured
+        );
+        assert_eq!(
+            FailureCooldown::for_status(403, &[]).ttl(configured),
+            TRANSIENT_COOLDOWN
+        );
+        assert_eq!(
+            FailureCooldown::for_status(403, &[403, 451]).ttl(configured),
+            configured
+        );
+        assert_eq!(
+            FailureCooldown::for_model_unsupported().ttl(configured),
+            MODEL_UNSUPPORTED_COOLDOWN
+        );
+    }
+
+    #[test]
+    fn derive_fail_reason_keeps_early_mixed_exit_before_failed() {
+        let skip_a = RouteStep::LocalSkip {
+            provider: "a".into(),
+            reason: LocalSkipReason::Cooldown,
+        };
+        let skip_b = RouteStep::LocalSkip {
+            provider: "b".into(),
+            reason: LocalSkipReason::Throttled,
+        };
+        let failed = RouteStep::Failed {
+            provider: "c".into(),
+            status: 500,
+            body: String::new(),
+        };
+        assert_eq!(
+            derive_fail_reason(&[skip_a, skip_b, failed]),
+            Some(FailReason::Mixed)
+        );
+        let skip_a2 = RouteStep::LocalSkip {
+            provider: "a".into(),
+            reason: LocalSkipReason::Cooldown,
+        };
+        let failed2 = RouteStep::Failed {
+            provider: "c".into(),
+            status: 500,
+            body: String::new(),
+        };
+        assert_eq!(
+            derive_fail_reason(&[skip_a2, failed2]),
+            Some(FailReason::Upstream)
+        );
+    }
+
+    #[test]
+    fn token_estimate_if_needed_is_lazy_and_runs_once() {
+        let count = std::cell::Cell::new(0usize);
+        let chain = vec!["primary".to_string()];
+
+        let no_limiter = router_with_rate_limit(None);
+        assert_eq!(
+            no_limiter.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "no limiter must not run the walk");
+
+        let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(
+            with_tpm.token_estimate_if_needed(&[], || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "an empty chain must not run the walk");
+
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            None
+        );
+        assert_eq!(count.get(), 0, "an rpm-only limiter must not run the walk");
+
+        assert_eq!(
+            with_tpm.token_estimate_if_needed(&chain, || {
+                count.set(count.get() + 1);
+                7
+            }),
+            Some(7)
+        );
+        assert_eq!(count.get(), 1, "a tpm limiter runs the closure exactly once");
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_uses_the_cached_estimate_for_tpm() {
+        let count = std::cell::Cell::new(0usize);
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", Some(123), || {
+                count.set(count.get() + 1);
+                999
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(count.get(), 0, "a cached estimate must skip the closure");
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 123);
+
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(1000),
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                45
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(count.get(), 1, "a missing estimate runs the closure once");
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 45);
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_skips_estimate_for_missing_and_rpm_only_limiters() {
+        let count = std::cell::Cell::new(0usize);
+        let no_limiter = router_with_rate_limit(None);
+        let admission = no_limiter
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                10
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::NoLimiter));
+        assert_eq!(count.get(), 0);
+
+        let rpm_only = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: Some(1),
+            tpm: None,
+            max_concurrency: None,
+            max_wait_ms: None,
+        }));
+        let admission = rpm_only
+            .acquire_rate_ticket("primary", Some(50), || {
+                count.set(count.get() + 1);
+                10
+            })
+            .await;
+        assert!(matches!(admission, TicketAdmission::Admitted(_)));
+        assert_eq!(
+            count.get(),
+            0,
+            "an rpm-only limiter must ignore the estimate closure"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_rate_ticket_reports_the_limiter_eta_when_throttled() {
+        let count = std::cell::Cell::new(0usize);
+        let router = router_with_rate_limit(Some(RateLimitConfig {
+            rpm: None,
+            tpm: Some(10),
+            max_concurrency: None,
+            max_wait_ms: Some(1000),
+        }));
+        let admission = router
+            .acquire_rate_ticket("primary", None, || {
+                count.set(count.get() + 1);
+                20
+            })
+            .await;
+        match admission {
+            TicketAdmission::Throttled(th) => {
+                assert!(th.eta.is_zero(), "an impossible estimate never waits");
+            }
+            _ => panic!("expected a throttled admission"),
+        }
+        assert_eq!(count.get(), 1);
+        let limiter = router.rate_limits.get("primary").expect("configured");
+        assert_eq!(limiter.charged_tokens(), 0);
+    }
+    // ─── provider_routing: 503 warning ────────────────────────────────
 
     /// A router whose primary fails with `status`, optionally carrying a
     /// `provider_routing` block on an OpenRouter host.
@@ -5617,7 +6049,10 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        assert_eq!(rpm_only.responses_token_estimate(&chain, &raw), None);
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || Router::responses_text_estimate(&raw)),
+            None
+        );
 
         let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
             rpm: None,
@@ -5626,7 +6061,7 @@ mod tests {
             max_wait_ms: None,
         }));
         let est = with_tpm
-            .responses_token_estimate(&chain, &raw)
+            .token_estimate_if_needed(&chain, || Router::responses_text_estimate(&raw))
             .expect("tpm needs it");
         assert!(est > 0);
 
@@ -5639,7 +6074,7 @@ mod tests {
             "max_output_tokens": 4096
         });
         let with_reserve = with_tpm
-            .responses_token_estimate(&chain, &reserved)
+            .token_estimate_if_needed(&chain, || Router::responses_text_estimate(&reserved))
             .expect("tpm needs it");
         assert!(
             with_reserve >= est + 4096,
@@ -5794,7 +6229,7 @@ mod tests {
         // were never sent.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let router = build_responses_rate_limited_router(primary.clone());
         let model = router.find_model("m").unwrap();
@@ -5838,7 +6273,7 @@ mod tests {
     async fn responses_protocol_skip_advances_the_chain_without_cooldown() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5872,7 +6307,7 @@ mod tests {
     async fn responses_not_convertible_skip_is_recorded_and_advances() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5900,7 +6335,7 @@ mod tests {
         // not count against it — the request still reaches the backup.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -5920,11 +6355,11 @@ mod tests {
     async fn responses_all_skipped_is_a_400_naming_every_provider() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::skipping(
             "backup",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let router = build_responses_router(primary.clone(), backup.clone());
 
@@ -5956,7 +6391,7 @@ mod tests {
         // reasons side by side.
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary.clone(), backup.clone());
@@ -6028,7 +6463,7 @@ mod tests {
     async fn responses_stream_uses_the_same_skip_rules() {
         let primary = Arc::new(ResponsesMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ResponsesMockProvider::serving("backup"));
         let router = build_responses_router(primary, backup);
@@ -6059,7 +6494,7 @@ mod tests {
     struct ChatMockProvider {
         name: String,
         /// `None` → serve. `Some(reason)` → skip with that reason.
-        skip: Option<SkipReason>,
+        skip: Option<ProtocolSkipReason>,
         /// Serve but fail the upstream call with this status.
         fail_status: Option<u16>,
         calls: AtomicU32,
@@ -6074,7 +6509,7 @@ mod tests {
                 calls: AtomicU32::new(0),
             }
         }
-        fn skipping(name: &str, reason: SkipReason) -> Self {
+        fn skipping(name: &str, reason: ProtocolSkipReason) -> Self {
             Self {
                 name: name.to_string(),
                 skip: Some(reason),
@@ -6090,8 +6525,8 @@ mod tests {
                 });
             }
             match self.skip {
-                Some(SkipReason::InboundProtocol) => Err(ProxyError::ChatProtocolUnsupported),
-                Some(SkipReason::NotConvertible) => Err(ProxyError::RequestNotConvertible {
+                Some(ProtocolSkipReason::InboundProtocol) => Err(ProxyError::ChatProtocolUnsupported),
+                Some(ProtocolSkipReason::NotConvertible) => Err(ProxyError::RequestNotConvertible {
                     detail: "cannot be expressed".into(),
                 }),
                 None => Ok(()),
@@ -6104,6 +6539,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -6188,7 +6628,7 @@ mod tests {
     async fn chat_protocol_skip_advances_the_chain_without_cooldown() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary.clone(), backup.clone());
@@ -6212,11 +6652,11 @@ mod tests {
     async fn chat_all_skipped_is_a_400_naming_the_chat_protocol() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::skipping(
             "backup",
-            SkipReason::NotConvertible,
+            ProtocolSkipReason::NotConvertible,
         ));
         let router = build_chat_router(primary, backup);
 
@@ -6243,7 +6683,7 @@ mod tests {
     async fn chat_skip_spends_no_retry_budget() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary.clone(), backup);
@@ -6268,7 +6708,7 @@ mod tests {
     async fn chat_cooldown_mixed_with_a_protocol_skip_stays_cooling_down() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary, backup.clone());
@@ -6294,7 +6734,7 @@ mod tests {
     async fn chat_stream_uses_the_same_skip_rules() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let backup = Arc::new(ChatMockProvider::serving("backup"));
         let router = build_chat_router(primary, backup);
@@ -6375,7 +6815,7 @@ mod tests {
         });
         assert_eq!(
             Router::chat_text_estimate(&absurd),
-            input + Router::MAX_OUTPUT_RESERVE
+            input + Router::MAX_OUTPUT_RESERVE_TOKENS
         );
     }
 
@@ -6490,7 +6930,7 @@ mod tests {
     async fn chat_skip_refunds_the_rate_ticket() {
         let primary = Arc::new(ChatMockProvider::skipping(
             "primary",
-            SkipReason::InboundProtocol,
+            ProtocolSkipReason::InboundProtocol,
         ));
         let router = build_chat_rate_limited_router(primary);
         let raw = chat_raw();
@@ -6512,7 +6952,7 @@ mod tests {
     /// A schema the Responses→Chat conversion cannot strictify is a
     /// provider-specific failure: a passthrough provider in the same
     /// chain can still serve the request. It must be a local skip, never
-    /// a chain abort (plan D4).
+    /// a chain abort.
     #[test]
     fn a_schema_failure_is_classified_as_a_not_convertible_skip() {
         let err = ProxyError::Schema(crate::conversion::util::SchemaError {
@@ -6520,7 +6960,7 @@ mod tests {
         });
         assert!(matches!(
             classify_provider_error(&err),
-            Some(SkipReason::NotConvertible)
+            Some(ProtocolSkipReason::NotConvertible)
         ));
     }
 
@@ -6570,6 +7010,11 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
+        }
+
         async fn complete(
             &self,
             _req: &MessagesRequest,
@@ -6607,16 +7052,19 @@ mod tests {
         }
     }
 
-    fn build_systemone_router(
-        primary: Arc<SystemOneMockProvider>,
-        backup: Arc<SystemOneMockProvider>,
+    fn build_systemone_router<P: Provider + 'static, Q: Provider + 'static>(
+        primary: Arc<P>,
+        backup: Arc<Q>,
     ) -> Router {
         build_systemone_router_with_rate_limit(primary, backup, None)
     }
 
-    fn build_systemone_router_with_rate_limit(
-        primary: Arc<SystemOneMockProvider>,
-        backup: Arc<SystemOneMockProvider>,
+    fn build_systemone_router_with_rate_limit<
+        P: Provider + 'static,
+        Q: Provider + 'static,
+    >(
+        primary: Arc<P>,
+        backup: Arc<Q>,
         rate_limit: Option<RateLimitConfig>,
     ) -> Router {
         let mut providers = HashMap::new();
@@ -6689,10 +7137,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn systemone_applies_each_cooldown_so_a_later_short_failure_overwrites_429() {
+        let primary = Arc::new(FailSequenceProvider {
+            name: "primary".into(),
+            errors: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                ProxyError::Upstream {
+                    status: 429,
+                    body: "slow down".into(),
+                },
+                ProxyError::Upstream {
+                    status: 503,
+                    body: "blip".into(),
+                },
+            ])),
+            call_count: AtomicU32::new(0),
+        });
+        let backup = Arc::new(SystemOneMockProvider::serving("backup"));
+        let base = build_systemone_router(primary.clone(), backup.clone());
+        let mut cfg = base.config().clone();
+        cfg.models[0].max_retries_per_provider = 2;
+        let router = Router::new(Arc::new(cfg), base.providers.clone(), CooldownCache::new());
+        let model = router.find_model("m").unwrap().clone();
+        let raw = systemone_body();
+        let (out, attempts, served_by, _) = router
+            .systemone_complete(&model, &systemone_req(&raw))
+            .await
+            .unwrap();
+        assert_eq!(out["model"], "jev-1.14.0");
+        assert_eq!(served_by.as_deref(), Some("backup"));
+        assert_eq!(primary.call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+        let statuses: Vec<u16> = attempts
+            .iter()
+            .filter_map(|step| match step {
+                RouteStep::Failed {
+                    provider, status, ..
+                } if provider == "primary" => Some(*status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, vec![429, 503]);
+        let active = router.cooldown().active().await;
+        let (_, status, remaining) = active
+            .iter()
+            .find(|(name, _, _)| name == "primary")
+            .expect("primary must be cooling down");
+        assert_eq!(
+            *status, 503,
+            "immediate cooldown lets the later short failure overwrite 429"
+        );
+        assert!(*remaining <= Duration::from_secs(5));
+        assert!(*remaining > Duration::from_secs(0));
+    }
+
+    #[tokio::test]
     async fn systemone_chain_aborts_on_a_model_blamed_422_without_cooldown() {
         // A real FastAPI validation body: `loc` contains the quoted token
         // `"model"`, which `is_model_unsupported` matches. The route must
-        // still abort — no cooldown, no fallback (plan D9a).
+        // still abort — no cooldown, no fallback.
         let body = r#"{"detail":[{"type":"string_type","loc":["body","model"],"msg":"Input should be a valid string"}]}"#;
         let primary =
             Arc::new(SystemOneMockProvider::failing_with_body("primary", 422, body));
@@ -6875,7 +7377,10 @@ mod tests {
             max_concurrency: None,
             max_wait_ms: None,
         }));
-        assert_eq!(rpm_only.systemone_token_estimate(&chain, &raw), None);
+        assert_eq!(
+            rpm_only.token_estimate_if_needed(&chain, || Router::systemone_text_estimate(&raw)),
+            None
+        );
         let with_tpm = router_with_rate_limit(Some(RateLimitConfig {
             rpm: None,
             tpm: Some(1000),
@@ -6883,7 +7388,7 @@ mod tests {
             max_wait_ms: None,
         }));
         assert!(with_tpm
-            .systemone_token_estimate(&chain, &raw)
+            .token_estimate_if_needed(&chain, || Router::systemone_text_estimate(&raw))
             .is_some_and(|v| v > 0));
     }
 
@@ -6948,6 +7453,10 @@ mod tests {
     impl Provider for OpenRouterFailureProvider {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(
@@ -7229,6 +7738,7 @@ mod tests {
         NoText,
         Stream,
         Fail500,
+        FailStatus(u16),
     }
 
     /// A provider whose non-streaming replies are scripted per call, for
@@ -7255,6 +7765,10 @@ mod tests {
     impl Provider for ScriptedProvider {
         fn name(&self) -> &str {
             &self.name
+        }
+
+        fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+            no_rewrite()
         }
 
         async fn complete(
@@ -7297,6 +7811,10 @@ mod tests {
                 ScriptOut::Fail500 => Err(ProxyError::Upstream {
                     status: 500,
                     body: "upstream failed".into(),
+                }),
+                ScriptOut::FailStatus(status) => Err(ProxyError::Upstream {
+                    status,
+                    body: "scripted failure".into(),
                 }),
             }
         }
@@ -7409,6 +7927,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_mode_classify_throttled_locally_returns_none_without_calling() {
+        let capture = crate::tracing_capture::TracingCapture::install();
         let p = Arc::new(ScriptedProvider::new("p", vec![], Duration::ZERO));
         let mut providers = HashMap::new();
         providers.insert("p".to_string(), p.clone() as SharedProvider);
@@ -7432,6 +7951,12 @@ mod tests {
             .await;
         assert!(result.is_none());
         assert_eq!(p.call_count.load(Ordering::SeqCst), 0);
+        let log = capture.take();
+        assert!(
+            log.contains("auto mode classifier: provider locally throttled; skipping"),
+            "expected the throttle debug line, got:\n{log}"
+        );
+        assert!(log.contains("eta_ms=0"), "expected the throttle eta: {log}");
     }
 
     #[tokio::test]
@@ -7549,6 +8074,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_mode_classify_advances_after_413_abort_without_cooldown() {
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![ScriptOut::FailStatus(413)],
+            Duration::ZERO,
+        ));
+        let backup = Arc::new(ScriptedProvider::new(
+            "backup",
+            vec![ScriptOut::Text("ok".into())],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary.clone() as SharedProvider);
+        providers.insert("backup".to_string(), backup.clone() as SharedProvider);
+        let (router, model) = classifier_router(
+            vec![
+                classifier_provider("primary", None),
+                classifier_provider("backup", None),
+            ],
+            vec!["primary", "backup"],
+            providers,
+        );
+        let call = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("backup answers after the deterministic abort");
+        assert_eq!(call.text, "ok");
+        assert_eq!(primary.call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(backup.call_count.load(Ordering::SeqCst), 1);
+        assert!(!router.cooldown().is_cooling_down("primary").await);
+    }
+
+    #[tokio::test]
     async fn auto_mode_classify_returns_success_after_an_earlier_failure() {
         let fail = Arc::new(ScriptedProvider::new(
             "fail",
@@ -7582,5 +8144,60 @@ mod tests {
         assert_eq!(call.text, "not_flagged");
         assert_eq!(fail.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(ok.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_classify_terminal_warn_names_failed_and_rejected_providers() {
+        let capture = crate::tracing_capture::TracingCapture::install();
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![ScriptOut::Fail500],
+            Duration::ZERO,
+        ));
+        let backup = Arc::new(ScriptedProvider::new(
+            "backup",
+            vec![ScriptOut::FailStatus(413)],
+            Duration::ZERO,
+        ));
+        let mut providers = HashMap::new();
+        providers.insert("primary".to_string(), primary.clone() as SharedProvider);
+        providers.insert("backup".to_string(), backup.clone() as SharedProvider);
+        let (router, model) = classifier_router(
+            vec![
+                classifier_provider("primary", None),
+                classifier_provider("backup", None),
+            ],
+            vec!["primary", "backup"],
+            providers,
+        );
+        let result = router
+            .auto_mode_classify(
+                &model,
+                &dummy_request(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+        assert!(result.is_none());
+        let log = capture.take();
+        assert!(
+            log.contains(
+                "auto mode classifier: no eligible provider produced a verdict"
+            ),
+            "expected the terminal WARN, got:\n{log}"
+        );
+        assert!(log.contains("attempts=1"), "{log}");
+        assert!(log.contains("failed_providers=primary:500"), "{log}");
+        assert!(
+            log.contains(
+                "backup:rejected(upstream error: status=413, body=scripted failure)"
+            ),
+            "rejected provider detail missing: {log}"
+        );
+        assert!(
+            log.contains(
+                "last_error=upstream error: status=413, body=scripted failure"
+            ),
+            "last error missing: {log}"
+        );
     }
 }

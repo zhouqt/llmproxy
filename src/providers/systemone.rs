@@ -95,20 +95,8 @@ impl Provider for SystemOneProvider {
         &self.name
     }
 
-    fn can_serve_model(&self, model: &str) -> bool {
-        // Same semantics as the other providers: empty rewrite = pass
-        // through verbatim (the upstream has its own catalog); non-empty =
-        // explicit allow-list.
-        self.model_rewrite.is_empty() || self.model_rewrite.contains_key(model)
-    }
-
-    fn merged_rewrite<'a>(
-        &'a self,
-        runtime: &'a HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut merged = self.model_rewrite.clone();
-        merged.extend(runtime.iter().map(|(k, v)| (k.clone(), v.clone())));
-        merged
+    fn configured_model_rewrite(&self) -> &HashMap<String, String> {
+        &self.model_rewrite
     }
 
     /// This provider speaks System One only. The Messages chain has no
