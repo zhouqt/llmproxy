@@ -185,10 +185,18 @@ Key points:
   At the end of each review a DEBUG line `auto mode review completed` summarizes
   actions/eligible/allowed/flagged/unavailable plus the
   over_budget/empty_id/incomplete_input/dispatch_failed/parse_failed/deadline_expired/
-  missing_id counts; a batched reply with a missing id or unparseable content, an unparseable
-  per-action stage reply, an expired deadline, and a streaming `tool_use` argument parse
-  failure or missing `content_block_stop` each also emit a WARN naming which actions therefore
-  became `unavailable`. With concurrent reviews these DEBUG records interleave in call
+  missing_id counts. When a batched reply leaves any action without a verdict, the WARN names
+  the `provider`, `classifier_model` (not the parent request's `model`), upstream `stop_reason`
+  (or `none`), expected/parsed/missing/invalid_entries counts, `output_bytes`, a sanitized
+  `reply_preview` (secrets redacted, URLs reduced to scheme+host, whitespace collapsed, truncated
+  on a UTF-8 boundary to 120 bytes with `…`), and a `reason` classifying the failure shape:
+  `missing_id` (some valid verdicts, ids omitted), `non_json` (no parsable JSON or verdicts
+  object found), `wrong_top_level_key` (JSON but no `verdicts` key), `invalid_entries`
+  (`verdicts` is not an object or an expected id's entry has a non-bool `flagged`), or
+  `id_mismatch` (only unexpected ids were returned). The reply text itself is never logged
+  outside the sanitized preview. An unparseable per-action stage reply, an expired deadline,
+  and a streaming `tool_use` argument parse failure or missing `content_block_stop` each also
+  emit a WARN naming which actions therefore became `unavailable`. With concurrent reviews these DEBUG records interleave in call
   completion order. In other words, at the default INFO level auto mode leaves only WARN
   (anomalies and degradation); normal review detail requires `RUST_LOG=llmproxy=debug`.
 - Concurrent `per_action` calls reuse the existing concurrency-safety machinery: the provider's

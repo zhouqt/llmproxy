@@ -36,6 +36,10 @@ The proxy classifies the pending `tool_use` blocks on a provider's
   (`parse_batch_verdicts`; markdown fences and prose around the JSON are
   salvaged, with the last balanced `verdicts` object winning, and a
   missing/invalid per-id entry degrades only that action to `unavailable`). The
+  incomplete-reply WARN records the real `provider`/`classifier_model`,
+  upstream `stop_reason`, a redacted/truncated `reply_preview`, and a `reason`
+  taxonomy (`non_json`/`wrong_top_level_key`/`invalid_entries`/`id_mismatch`/
+  `missing_id`); the verdict logic itself is unchanged. The
   batched `max_tokens` scales per action (`4096` each, floor = stage-2 10240,
   ceiling 32768) so a backend that spends its budget on reasoning does not
   truncate the verdicts.

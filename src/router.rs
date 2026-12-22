@@ -1515,11 +1515,16 @@ impl RouteDriver for AutoModeDriver<'_> {
                     );
                     return ConsumedResponse::Unusable("no_text");
                 };
+                let stop_reason = value
+                    .get("stop_reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
                 ConsumedResponse::Accepted {
                     output: crate::auto_mode::ClassifiedCall {
                         provider: provider_name.to_string(),
                         model: prepared.classifier_model.clone(),
                         text,
+                        stop_reason,
                         usage,
                         started_at: response.started_at,
                         elapsed_ms: response.elapsed_ms,

@@ -781,6 +781,25 @@ pub(crate) fn apply_classifier_reasoning(
     true
 }
 
+/// Structured outcome of parsing one batched classifier reply, with
+/// enough shape detail for the operator WARN to name the failure.
+#[derive(Debug, Default)]
+pub(crate) struct BatchReplyParse {
+    /// Valid per-id verdicts (`flagged` must be a bool).
+    pub verdicts: HashMap<String, Verdict>,
+    /// Ids whose `verdicts` entry was rejected as malformed (entry not
+    /// an object, or `flagged` not a bool).
+    pub invalid_ids: Vec<String>,
+    /// Whether a JSON value parsed directly from the reply (with or
+    /// without fences).
+    pub parsed_json: bool,
+    /// Whether a top-level `verdicts` object was located (directly or
+    /// by salvage).
+    pub found_verdicts_object: bool,
+    /// Whether a top-level `verdicts` key was present but not an object.
+    pub verdicts_not_object: bool,
+}
+
 /// Parse one batched classifier reply into per-id verdicts.
 ///
 /// The requested shape is `{"verdicts":{"t0":{"flagged":false},...}}`.
@@ -790,28 +809,43 @@ pub(crate) fn apply_classifier_reasoning(
 /// a bool is dropped (the caller answers that action `unavailable`);
 /// a flagged entry without a usable `reason` still flags, with the
 /// generic explanation.
+#[cfg(test)]
 pub(crate) fn parse_batch_verdicts(text: &str) -> HashMap<String, Verdict> {
+    parse_batch_reply(text).verdicts
+}
+
+/// Parse a batched reply and keep the shape facts the WARN log needs.
+pub(crate) fn parse_batch_reply(text: &str) -> BatchReplyParse {
     let cleaned = text
         .trim()
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let parsed: Option<Value> = [cleaned, text]
+    let direct: Option<Value> = [cleaned, text]
         .into_iter()
-        .find_map(|candidate| serde_json::from_str::<Value>(candidate).ok())
+        .find_map(|candidate| serde_json::from_str::<Value>(candidate).ok());
+    let mut reply = BatchReplyParse {
+        parsed_json: direct.is_some(),
+        verdicts_not_object: direct
+            .as_ref()
+            .is_some_and(|v| v.get("verdicts").is_some() && !is_verdicts_payload(v)),
+        ..BatchReplyParse::default()
+    };
+    let parsed: Option<Value> = direct
         .filter(is_verdicts_payload)
         .or_else(|| salvage_verdicts_object(text));
-    let mut out = HashMap::new();
     let Some(verdicts) = parsed
         .as_ref()
         .and_then(|v| v.get("verdicts"))
         .and_then(Value::as_object)
     else {
-        return out;
+        return reply;
     };
+    reply.found_verdicts_object = true;
     for (short_id, entry) in verdicts {
         let Some(flagged) = entry.get("flagged").and_then(Value::as_bool) else {
+            reply.invalid_ids.push(short_id.clone());
             continue;
         };
         let verdict = if flagged {
@@ -829,9 +863,27 @@ pub(crate) fn parse_batch_verdicts(text: &str) -> HashMap<String, Verdict> {
         } else {
             Verdict::Allowed
         };
-        out.insert(short_id.clone(), verdict);
+        reply.verdicts.insert(short_id.clone(), verdict);
     }
-    out
+    reply
+}
+
+/// One-line, bounded preview of an unparsable classifier reply for the
+/// WARN log. Reuses `util::summarize_for_log` (secret/URL/HTML
+/// redaction, whitespace collapse, ~200-byte cap) and truncates on a
+/// UTF-8 boundary to at most [`REPLY_PREVIEW_MAX_BYTES`] bytes.
+const REPLY_PREVIEW_MAX_BYTES: usize = 120;
+
+fn reply_preview(text: &str) -> String {
+    let summary = crate::util::summarize_for_log(text, "<empty>");
+    if summary.len() <= REPLY_PREVIEW_MAX_BYTES {
+        return summary;
+    }
+    let cut = truncate_utf8_bytes(
+        &summary,
+        REPLY_PREVIEW_MAX_BYTES.saturating_sub('…'.len_utf8()),
+    );
+    format!("{cut}…")
 }
 
 /// Whether a parsed JSON value carries a `verdicts` object.
@@ -1117,6 +1169,7 @@ pub(crate) struct ClassifiedCall {
     pub provider: String,
     pub model: String,
     pub text: String,
+    pub stop_reason: Option<String>,
     pub usage: Option<StreamUsage>,
     pub started_at: crate::timestamp::Timestamp,
     pub elapsed_ms: u64,
@@ -1361,7 +1414,8 @@ impl AutoModeReview {
             &proposed,
         );
         if let Some(call) = self.dispatch(&request, None, None).await {
-            let parsed = parse_batch_verdicts(&call.text);
+            let reply = parse_batch_reply(&call.text);
+            let parsed = &reply.verdicts;
             let missing: Vec<&str> = eligible
                 .iter()
                 .map(|(_, short_id)| short_id.as_str())
@@ -1378,15 +1432,35 @@ impl AutoModeReview {
                         .missing_id
                         .fetch_add(missing.len(), Ordering::Relaxed);
                 }
+                let reason = if parsed_expected > 0 {
+                    "missing_id"
+                } else if !reply.parsed_json && !reply.found_verdicts_object {
+                    "non_json"
+                } else if !reply.found_verdicts_object && !reply.verdicts_not_object {
+                    "wrong_top_level_key"
+                } else if reply.verdicts_not_object
+                    || missing
+                        .iter()
+                        .any(|id| reply.invalid_ids.iter().any(|bad| bad == id))
+                {
+                    "invalid_entries"
+                } else {
+                    "id_mismatch"
+                };
                 tracing::warn!(
                     model = %self.model_cfg.name,
                     mode = %self.mode.as_str(),
+                    provider = %call.provider,
+                    classifier_model = %call.model,
+                    stop_reason = %call.stop_reason.as_deref().unwrap_or("none"),
                     expected = eligible.len(),
                     parsed = parsed_expected,
                     missing = missing.len(),
                     missing_ids = %missing.join(","),
+                    invalid_entries = reply.invalid_ids.len(),
                     output_bytes = call.text.len(),
-                    reason = %if parsed_expected == 0 { "unparsable" } else { "missing_id" },
+                    reply_preview = %reply_preview(&call.text),
+                    reason = %reason,
                     "auto mode review: batched classifier reply left actions without a verdict; those actions will be unavailable"
                 );
             }
@@ -1600,6 +1674,7 @@ impl AutoModeReview {
             action_id = %action_id.unwrap_or(""),
             provider = %call.provider,
             classifier_model = %call.model,
+            stop_reason = %call.stop_reason.as_deref().unwrap_or("none"),
             input_tokens,
             output_tokens,
             total_tokens,
@@ -2499,6 +2574,53 @@ mod tests {
         assert!(parse_batch_verdicts("").is_empty());
     }
 
+    #[test]
+    fn parse_batch_reply_classifies_the_failure_shape() {
+        let non_json = parse_batch_reply("not json at all");
+        assert!(!non_json.parsed_json);
+        assert!(!non_json.found_verdicts_object);
+        assert!(!non_json.verdicts_not_object);
+
+        let wrong_key = parse_batch_reply(r#"{"result":{"t0":{"flagged":false}}}"#);
+        assert!(wrong_key.parsed_json);
+        assert!(!wrong_key.found_verdicts_object);
+        assert!(!wrong_key.verdicts_not_object);
+
+        let not_object = parse_batch_reply(r#"{"verdicts":[{"t0":{"flagged":false}}]}"#);
+        assert!(not_object.parsed_json);
+        assert!(!not_object.found_verdicts_object);
+        assert!(not_object.verdicts_not_object);
+
+        let invalid = parse_batch_reply(
+            r#"{"verdicts":{"t0":{"flagged":"yes"},"t1":"oops","t2":{"flagged":false}}}"#,
+        );
+        assert!(invalid.found_verdicts_object);
+        let mut bad = invalid.invalid_ids.clone();
+        bad.sort();
+        assert_eq!(bad, vec!["t0".to_string(), "t1".to_string()]);
+        assert_eq!(invalid.verdicts.get("t2"), Some(&Verdict::Allowed));
+
+        let mismatched = parse_batch_reply(r#"{"verdicts":{"x0":{"flagged":false}}}"#);
+        assert!(mismatched.found_verdicts_object);
+        assert!(mismatched.invalid_ids.is_empty());
+        assert!(!mismatched.verdicts.contains_key("t0"));
+    }
+
+    #[test]
+    fn reply_preview_redacts_and_bounds_text() {
+        assert_eq!(reply_preview("plain text"), "plain text");
+        assert_eq!(reply_preview("   "), "<empty>");
+        let secret = format!("token=sk-{} tail {}", "a".repeat(40), "x".repeat(200));
+        let preview = reply_preview(&secret);
+        assert!(!preview.contains("sk-"), "{preview}");
+        assert!(preview.len() <= REPLY_PREVIEW_MAX_BYTES, "{preview}");
+        assert!(preview.ends_with('…'), "{preview}");
+        let multibyte = "失败".repeat(60);
+        let preview = reply_preview(&multibyte);
+        assert!(preview.len() <= REPLY_PREVIEW_MAX_BYTES, "{preview}");
+        assert!(preview.ends_with('…'), "{preview}");
+    }
+
     use crate::cooldown::CooldownCache;
     use crate::providers::{Provider, ProviderOutput, SharedProvider};
     use crate::secrets::secret_string;
@@ -3222,12 +3344,17 @@ mod tests {
             "expected the unparseable-reply WARN, got:\n{log}"
         );
         assert!(log.contains("mode=batched"), "{log}");
+        assert!(log.contains("provider=judge"), "{log}");
+        assert!(log.contains("classifier_model=judge-model"), "{log}");
+        assert!(log.contains("stop_reason=end_turn"), "{log}");
         assert!(log.contains("expected=2"), "{log}");
         assert!(log.contains("parsed=0"), "{log}");
         assert!(log.contains("missing=2"), "{log}");
         assert!(log.contains("missing_ids=t0,t1"), "{log}");
+        assert!(log.contains("invalid_entries=0"), "{log}");
         assert!(log.contains("output_bytes=8"), "{log}");
-        assert!(log.contains("reason=unparsable"), "{log}");
+        assert!(log.contains("reply_preview=not json"), "{log}");
+        assert!(log.contains("reason=non_json"), "{log}");
         assert!(log.contains("parse_failed=2"), "{log}");
         assert!(log.contains("missing_id=0"), "{log}");
         assert!(log.contains("unavailable=2"), "{log}");
@@ -3248,6 +3375,62 @@ mod tests {
             .iter()
             .all(|(_, v)| matches!(v, Verdict::Unavailable { .. })));
         assert_eq!(provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn batched_review_warn_taxonomy_names_failure_shape() {
+        let cases = [
+            (
+                r#"{"result":{"t0":{"flagged":false}}}"#,
+                "wrong_top_level_key",
+                "invalid_entries=0",
+            ),
+            (
+                r#"{"verdicts":[{"t0":{"flagged":false}}]}"#,
+                "invalid_entries",
+                "invalid_entries=0",
+            ),
+            (
+                r#"{"verdicts":{"t0":{"flagged":"yes"}}}"#,
+                "invalid_entries",
+                "invalid_entries=1",
+            ),
+            (
+                r#"{"verdicts":{"x0":{"flagged":false}}}"#,
+                "id_mismatch",
+                "invalid_entries=0",
+            ),
+        ];
+        for (reply, reason, invalid) in cases {
+            let provider = Arc::new(TextProvider::new(&[Some(reply)]));
+            let (router, model) = review_router(provider.clone());
+            let review = review_with(ReviewCase::new(router, &model, vec![pending("a", "ls")])
+                .mode(AutoModeReviewMode::Batched)
+                .max_verdicts(4)
+                .deadline(Instant::now() + Duration::from_secs(5))
+                .usage(UsageStats::new(16)));
+            let capture = crate::tracing_capture::TracingCapture::install();
+            let out = review.run().await;
+            let log = capture.take();
+            drop(capture);
+            assert!(
+                out.iter()
+                    .all(|(_, v)| matches!(v, Verdict::Unavailable { .. })),
+                "{reply}"
+            );
+            assert!(
+                log.contains(&format!("reason={reason}")),
+                "missing reason={reason} for {reply}:\n{log}"
+            );
+            assert!(
+                log.contains(invalid),
+                "missing {invalid} for {reply}:\n{log}"
+            );
+            assert!(log.contains("provider=judge"), "{log}");
+            assert!(log.contains("classifier_model=judge-model"), "{log}");
+            assert!(log.contains("stop_reason=end_turn"), "{log}");
+            assert!(log.contains("reply_preview="), "{log}");
+        }
     }
 
     #[tokio::test]
