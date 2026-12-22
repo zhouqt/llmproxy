@@ -497,7 +497,7 @@ fn tool_result_to_text(c: &crate::anthropic::ToolResultContent) -> String {
                 }
             }
             if !dropped.is_empty() {
-                tracing::warn!(
+                tracing::debug!(
                     kinds = ?dropped,
                     "tool_result carried non-text content the Chat Completions protocol cannot express; inserted placeholders"
                 );

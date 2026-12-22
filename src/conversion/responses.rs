@@ -515,7 +515,7 @@ fn tool_result_to_responses_output(
     }
 
     if !dropped.is_empty() {
-        tracing::warn!(
+        tracing::debug!(
             kinds = ?dropped,
             "tool_result carried content the Responses function_call_output cannot express; dropped it"
         );
