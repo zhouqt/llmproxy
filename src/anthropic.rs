@@ -68,8 +68,12 @@ pub struct MessagesRequest {
     pub extra: std::collections::HashMap<String, Value>,
 }
 
-fn default_max_tokens() -> u32 {
-    1024
+/// The Messages `max_tokens` default, also used when a non-Anthropic
+/// inbound request names no output limit.
+pub const DEFAULT_MAX_TOKENS: u32 = 1024;
+
+pub fn default_max_tokens() -> u32 {
+    DEFAULT_MAX_TOKENS
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -764,7 +768,7 @@ pub struct CacheCreation {
 
 // ─── Streaming SSE events ────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     MessageStart {
@@ -793,7 +797,7 @@ pub enum StreamEvent {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BlockDelta {
     TextDelta { text: String },
@@ -803,7 +807,7 @@ pub enum BlockDelta {
     CitationsDelta { citation: Value },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDeltaPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,

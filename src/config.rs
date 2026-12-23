@@ -1077,28 +1077,57 @@ macro_rules! provider_config {
             #[serde(rename = "gateway")]
             Gateway {
                 name: String,
-                /// Default credential for both endpoints (`x-api-key` on the
-                /// Anthropic side, `Authorization: Bearer` on the OpenAI side —
-                /// the wrappers already differ). Optional so a configuration
-                /// whose endpoints each carry an override needs no dummy
-                /// provider-level key; every configured endpoint must resolve to
-                /// *some* key.
-                #[serde(default, serialize_with = "serialize_redacted_secret_option")]
+                /// Default credential for every endpoint; an endpoint's own
+                /// `*_api_key` wins.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    serialize_with = "serialize_redacted_secret_option"
+                )]
                 api_key: Option<SecretString>,
-                /// Anthropic-Messages endpoint. Absent ⇒ `/v1/messages` is
-                /// served by the OpenAI side's converter.
+                /// Anthropic Messages base URL. Absent ⇒ this dialect is not
+                /// offered by the gateway.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
-                anthropic: Option<AnthropicEndpoint>,
-                /// OpenAI endpoint. Absent ⇒ `/v1/responses` is a protocol skip.
+                anthropic: Option<String>,
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    serialize_with = "serialize_redacted_secret_option"
+                )]
+                anthropic_api_key: Option<SecretString>,
+                /// Same meaning as on `type: anthropic`.
+                #[serde(default)]
+                anthropic_thinking_when_absent: ThinkingWhenAbsent,
+                /// OpenAI Chat Completions base URL.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
-                openai: Option<OpenAiEndpoint>,
-                /// System One endpoint. Absent ⇒ `/v1/systemone` is a protocol
-                /// skip. Strictly additive: it does not satisfy the "at least one
-                /// of `anthropic:` / `openai:`" rule, because `/v1/messages` has
-                /// no protocol-skip fallback and a systemone-only gateway would
-                /// answer it with an internal 500.
+                openai_chat: Option<String>,
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    serialize_with = "serialize_redacted_secret_option"
+                )]
+                openai_chat_api_key: Option<SecretString>,
+                /// Chat-only knob (same meaning as on `type: openai_compat`).
+                #[serde(default)]
+                openai_chat_reasoning_echo: bool,
+                /// OpenAI Responses base URL.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
-                systemone: Option<SystemOneEndpoint>,
+                openai_responses: Option<String>,
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    serialize_with = "serialize_redacted_secret_option"
+                )]
+                openai_responses_api_key: Option<SecretString>,
+                /// System One base URL. Strictly additive.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                systemone: Option<String>,
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    serialize_with = "serialize_redacted_secret_option"
+                )]
+                systemone_api_key: Option<SecretString>,
                 $($model_rewrite)*
                 $($auto_mode_model)*
                 $($provider_routing)*
@@ -1179,73 +1208,6 @@ provider_config! {
     };
 }
 
-/// Which OpenAI dialect an `openai:` endpoint block speaks.
-///
-/// Required (no default): the two choices differ in fidelity — `Responses`
-/// is a native passthrough on the `/v1/responses` route while `Chat` is
-/// converted — so the operator states it rather than inheriting a lossy
-/// guess. A wrong choice surfaces as an upstream 400/404, never as a
-/// silent degradation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenAiApi {
-    Chat,
-    Responses,
-}
-
-macro_rules! gateway_endpoints {
-    (
-        shared = { $($shared:tt)* };
-    ) => {
-        /// The Anthropic-Messages endpoint of a `gateway` provider.
-        #[derive(Debug, Clone, Deserialize, Serialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct AnthropicEndpoint {
-            $($shared)*
-            /// Same meaning as on `type: anthropic` — see [`ThinkingWhenAbsent`].
-            #[serde(default)]
-            pub thinking_when_absent: ThinkingWhenAbsent,
-        }
-
-        /// The OpenAI endpoint of a `gateway` provider. Speaks either Chat
-        /// Completions or the Responses API, per `api`.
-        #[derive(Debug, Clone, Deserialize, Serialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct OpenAiEndpoint {
-            $($shared)*
-            /// Which OpenAI dialect `api_base` speaks (required).
-            pub api: OpenAiApi,
-            /// Chat-only knob (same meaning as on `type: openai_compat`),
-            /// rejected together with `api: responses`.
-            #[serde(default)]
-            pub reasoning_echo: bool,
-        }
-
-        /// The System One endpoint of a `gateway` provider.
-        #[derive(Debug, Clone, Deserialize, Serialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct SystemOneEndpoint {
-            $($shared)*
-        }
-    };
-}
-
-gateway_endpoints! {
-    shared = {
-        /// Base URL; required and non-empty (a gateway must state its
-        /// addresses — the `anthropic` type's OpenRouter default is not
-        /// inherited). Requests go to `{api_base}/messages` on the Anthropic
-        /// endpoint, `{api_base}/chat/completions` or `{api_base}/responses`
-        /// on the OpenAI endpoint according to `api`, and
-        /// `{api_base}/systemone` (including `/v1`) on the System One endpoint.
-        pub api_base: String,
-        /// Overrides the provider-level `api_key` for this endpoint (some
-        /// gateways issue one key per protocol). Absent ⇒ the provider key
-        /// is used.
-        #[serde(default, serialize_with = "serialize_redacted_secret_option")]
-        pub api_key: Option<SecretString>,
-    };
-}
 
 fn default_vscode_version() -> String {
     "1.95.0".to_string()
@@ -1288,16 +1250,19 @@ impl ProviderConfig {
             | ProviderConfig::OpenaiCompat { api_base, .. }
             | ProviderConfig::OpenaiResponses { api_base, .. } => Some(api_base),
             ProviderConfig::SystemOne { api_base, .. } => Some(api_base),
-            // A gateway has up to two bases. Its only consumer today is
+            // A gateway has up to three bases. Its only consumer today is
             // the router's 503-routing warning, which cannot tell which
             // endpoint served the request; report the Anthropic base
-            // first and the OpenAI base when there is no Anthropic side.
+            // first, then Chat, then Responses.
             ProviderConfig::Gateway {
-                anthropic, openai, ..
+                anthropic,
+                openai_chat,
+                openai_responses,
+                ..
             } => anthropic
-                .as_ref()
-                .map(|ep| ep.api_base.as_str())
-                .or_else(|| openai.as_ref().map(|ep| ep.api_base.as_str())),
+                .as_deref()
+                .or(openai_chat.as_deref())
+                .or(openai_responses.as_deref()),
         }
     }
 
@@ -1360,9 +1325,11 @@ impl ProviderConfig {
                 thinking_when_absent,
                 ..
             } => Some(*thinking_when_absent),
-            ProviderConfig::Gateway { anthropic, .. } => {
-                anthropic.as_ref().map(|ep| ep.thinking_when_absent)
-            }
+            ProviderConfig::Gateway {
+                anthropic,
+                anthropic_thinking_when_absent,
+                ..
+            } => anthropic.as_ref().map(|_| *anthropic_thinking_when_absent),
             ProviderConfig::GithubCopilot { .. }
             | ProviderConfig::OpenaiCompat { .. }
             | ProviderConfig::OpenaiResponses { .. }
@@ -1402,18 +1369,17 @@ impl ModelConfig {
 
 fn validate_gateway_anthropic_endpoint(
     name: &str,
-    has_provider_key: bool,
-    ep: &AnthropicEndpoint,
+    url: &str,
+    key: Option<&SecretString>,
 ) -> Result<()> {
-    if ep.api_base.trim().is_empty() {
+    if url.trim().is_empty() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': anthropic.api_base must not be empty"
+            "provider '{name}': anthropic must not be empty"
         )));
     }
-    if ep.api_key.is_none() && !has_provider_key {
+    if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': anthropic endpoint has no credential; set \
-             anthropic.api_key or the provider-level api_key"
+            "provider '{name}': anthropic endpoint has no credential; set anthropic_api_key"
         )));
     }
     Ok(())
@@ -1421,34 +1387,28 @@ fn validate_gateway_anthropic_endpoint(
 
 fn validate_gateway_openai_endpoint(
     name: &str,
-    has_provider_key: bool,
+    field: &str,
+    url: &str,
+    key: Option<&SecretString>,
     has_provider_routing: bool,
-    ep: &OpenAiEndpoint,
 ) -> Result<()> {
-    if ep.api_base.trim().is_empty() {
+    if url.trim().is_empty() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': openai.api_base must not be empty"
+            "provider '{name}': {field} must not be empty"
         )));
     }
-    if ep.api_key.is_none() && !has_provider_key {
+    if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': openai endpoint has no credential; set \
-             openai.api_key or the provider-level api_key"
+            "provider '{name}': {field} endpoint has no credential; set {field}_api_key"
         )));
     }
-    if ep.reasoning_echo && matches!(ep.api, OpenAiApi::Responses) {
-        return Err(ProxyError::Config(format!(
-            "provider '{name}': openai.reasoning_echo has no meaning with \
-             api: responses; remove it or use api: chat"
-        )));
-    }
-    if has_provider_routing && matches!(ep.api, OpenAiApi::Responses) {
+    if has_provider_routing && field == "openai_responses" {
         tracing::warn!(
             provider = %name,
-            "provider_routing is ignored on the gateway's openai endpoint \
-             (api: responses does not inject the OpenRouter provider object); \
-             the block still applies to the anthropic endpoint when its base \
-             is openrouter.ai"
+            "provider_routing is ignored on the gateway's openai_responses endpoint \
+             (the Responses API does not inject the OpenRouter provider object); \
+             the block still applies to the anthropic and openai_chat endpoints \
+             when their base is openrouter.ai"
         );
     }
     Ok(())
@@ -1456,18 +1416,17 @@ fn validate_gateway_openai_endpoint(
 
 fn validate_gateway_systemone_endpoint(
     name: &str,
-    has_provider_key: bool,
-    ep: &SystemOneEndpoint,
+    url: &str,
+    key: Option<&SecretString>,
 ) -> Result<()> {
-    if ep.api_base.trim().is_empty() {
+    if url.trim().is_empty() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': systemone.api_base must not be empty"
+            "provider '{name}': systemone must not be empty"
         )));
     }
-    if ep.api_key.is_none() && !has_provider_key {
+    if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': systemone endpoint has no credential; set \
-             systemone.api_key or the provider-level api_key"
+            "provider '{name}': systemone endpoint has no credential; set systemone_api_key"
         )));
     }
     Ok(())
@@ -1495,6 +1454,7 @@ impl Config {
     /// step behaves exactly as it did before the overlay existed.
     pub fn parse(raw: &str) -> Result<Self> {
         let overlay = load_secrets_overlay(raw)?;
+        reject_legacy_gateway_schema(raw)?;
         let expanded = expand_env_vars_with_overlay(raw, &overlay);
         let cfg: Config = serde_saphyr::from_str_with_options(&expanded, yaml_options())?;
         cfg.validate()?;
@@ -1749,33 +1709,56 @@ impl Config {
                 name,
                 api_key,
                 anthropic,
-                openai,
+                anthropic_api_key,
+                openai_chat,
+                openai_chat_api_key,
+                openai_responses,
+                openai_responses_api_key,
                 systemone,
+                systemone_api_key,
                 provider_routing,
                 ..
             } = p
             else {
                 continue;
             };
-            if anthropic.is_none() && openai.is_none() {
+            if anthropic.is_none() && openai_chat.is_none() && openai_responses.is_none() {
                 return Err(ProxyError::Config(format!(
-                    "provider '{name}': gateway requires at least one of 'anthropic:' or 'openai:'"
+                    "provider '{name}': gateway requires at least one of 'anthropic:', \
+                     'openai_chat:' or 'openai_responses:'"
                 )));
             }
-            let has_provider_key = api_key.is_some();
-            if let Some(ep) = anthropic {
-                validate_gateway_anthropic_endpoint(name, api_key.is_some(), ep)?;
-            }
-            if let Some(ep) = openai {
-                validate_gateway_openai_endpoint(
+            if let Some(url) = anthropic {
+                validate_gateway_anthropic_endpoint(
                     name,
-                    has_provider_key,
-                    provider_routing.is_some(),
-                    ep,
+                    url,
+                    anthropic_api_key.as_ref().or(api_key.as_ref()),
                 )?;
             }
-            if let Some(ep) = systemone {
-                validate_gateway_systemone_endpoint(name, has_provider_key, ep)?;
+            if let Some(url) = openai_chat {
+                validate_gateway_openai_endpoint(
+                    name,
+                    "openai_chat",
+                    url,
+                    openai_chat_api_key.as_ref().or(api_key.as_ref()),
+                    provider_routing.is_some(),
+                )?;
+            }
+            if let Some(url) = openai_responses {
+                validate_gateway_openai_endpoint(
+                    name,
+                    "openai_responses",
+                    url,
+                    openai_responses_api_key.as_ref().or(api_key.as_ref()),
+                    provider_routing.is_some(),
+                )?;
+            }
+            if let Some(url) = systemone {
+                validate_gateway_systemone_endpoint(
+                    name,
+                    url,
+                    systemone_api_key.as_ref().or(api_key.as_ref()),
+                )?;
             }
         }
         Ok(())
@@ -1900,6 +1883,74 @@ fn extract_secrets_config(raw: &str) -> Result<SecretsConfig> {
     }
     serde_json::from_value::<SecretsConfig>(block.clone())
         .map_err(|e| ProxyError::Config(format!("secrets: {e}")))
+}
+
+/// The nested `anthropic: {api_base: …}` / `openai: {…}` / `systemone: {…}`
+/// gateway shape is gone. Detect it before the typed parse so the operator
+/// gets migration guidance instead of a bare type error.
+fn reject_legacy_gateway_schema(raw: &str) -> Result<()> {
+    let Ok(value) = serde_saphyr::from_str_with_options::<serde_json::Value>(raw, yaml_options())
+    else {
+        return Ok(());
+    };
+    let Some(providers) = value.get("providers").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    for provider in providers {
+        if provider.get("type").and_then(|v| v.as_str()) != Some("gateway") {
+            continue;
+        }
+        for field in ["anthropic", "openai", "systemone"] {
+            if provider.get(field).is_some_and(|v| v.is_object()) {
+                let name = provider
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unnamed>");
+                return Err(ProxyError::Config(format!(
+                    "provider '{name}': the nested gateway '{field}:' block is no longer \
+                     supported; use flat fields: anthropic/openai_chat/openai_responses/\
+                     systemone URLs plus <endpoint>_api_key"
+                )));
+            }
+        }
+        const KNOWN: &[&str] = &[
+            "type",
+            "name",
+            "api_key",
+            "anthropic",
+            "anthropic_api_key",
+            "anthropic_thinking_when_absent",
+            "openai_chat",
+            "openai_chat_api_key",
+            "openai_chat_reasoning_echo",
+            "openai_responses",
+            "openai_responses_api_key",
+            "systemone",
+            "systemone_api_key",
+            "model_rewrite",
+            "auto_mode_model",
+            "provider_routing",
+            "use_proxy",
+            "user_agent",
+            "referer",
+            "headers",
+            "rate_limit",
+        ];
+        if let Some(map) = provider.as_object() {
+            for key in map.keys() {
+                if !KNOWN.contains(&key.as_str()) {
+                    let name = provider
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<unnamed>");
+                    return Err(ProxyError::Config(format!(
+                        "provider '{name}': gateway has no field '{key}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Expand ${VAR} / $VAR references in a string using process environment.
@@ -2128,8 +2179,7 @@ providers:
   - name: p
     type: gateway
     api_key: sk-test
-    anthropic:
-      api_base: https://x.example/anthropic
+    anthropic: https://x.example/anthropic
     rate_limit:
       rpm: 190
       tpm: 9500000
@@ -2479,9 +2529,7 @@ providers:
   - name: p
     type: gateway
     api_key: sk-test
-    openai:
-      api_base: https://x.example/v1
-      api: chat
+    openai_chat: https://x.example/v1
     auto_mode_model: smol-4-8
 models:
   - name: gpt-4
@@ -3029,16 +3077,12 @@ providers:
   - name: gw
     type: gateway
     api_key: "${LLMPROXY_P2_GATEWAY_KEY}"
-    anthropic:
-      api_base: "${LLMPROXY_P2_ANTHROPIC_BASE}"
-      api_key: "${LLMPROXY_P2_ANTHROPIC_KEY}"
-    openai:
-      api_base: "${LLMPROXY_P2_OPENAI_BASE}"
-      api_key: "${LLMPROXY_P2_OPENAI_KEY}"
-      api: chat
-    systemone:
-      api_base: "${LLMPROXY_P2_SYSTEMONE_BASE}"
-      api_key: "${LLMPROXY_P2_SYSTEMONE_KEY}"
+    anthropic: "${LLMPROXY_P2_ANTHROPIC_BASE}"
+    anthropic_api_key: "${LLMPROXY_P2_ANTHROPIC_KEY}"
+    openai_chat: "${LLMPROXY_P2_OPENAI_BASE}"
+    openai_chat_api_key: "${LLMPROXY_P2_OPENAI_KEY}"
+    systemone: "${LLMPROXY_P2_SYSTEMONE_BASE}"
+    systemone_api_key: "${LLMPROXY_P2_SYSTEMONE_KEY}"
     model_rewrite:
       judge: "${LLMPROXY_P2_UPSTREAM_MODEL}"
     rate_limit:
@@ -3095,50 +3139,47 @@ models:
         expect_variant!(gateway, ProviderConfig::Gateway {
             api_key,
             anthropic,
-            openai,
+            anthropic_api_key,
+            openai_chat,
+            openai_chat_api_key,
             systemone,
+            systemone_api_key,
             ..
         } => {
             assert_eq!(
                 api_key.as_ref().expect("gateway key").expose_secret(),
                 "gateway-key"
             );
-            let anthropic = anthropic.as_ref().expect("anthropic endpoint");
-            assert_eq!(anthropic.api_base, "https://example.test/anthropic");
+            assert_eq!(anthropic.as_deref(), Some("https://example.test/anthropic"));
             assert_eq!(
-                anthropic.api_key.as_ref().expect("anthropic key").expose_secret(),
+                anthropic_api_key.as_ref().expect("anthropic key").expose_secret(),
                 "anthropic-key"
             );
-            let openai = openai.as_ref().expect("openai endpoint");
-            assert_eq!(openai.api_base, "https://example.test/openai");
+            assert_eq!(openai_chat.as_deref(), Some("https://example.test/openai"));
             assert_eq!(
-                openai.api_key.as_ref().expect("openai key").expose_secret(),
+                openai_chat_api_key.as_ref().expect("openai key").expose_secret(),
                 "openai-key"
             );
-            let systemone = systemone.as_ref().expect("systemone endpoint");
-            assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
             assert_eq!(
-                systemone.api_key.as_ref().expect("systemone key").expose_secret(),
+                systemone.as_deref(),
+                Some("https://example.test/systemone/v1")
+            );
+            assert_eq!(
+                systemone_api_key.as_ref().expect("systemone key").expose_secret(),
                 "systemone-key"
             );
         });
         let gateway_value = serde_json::to_value(gateway).unwrap();
         assert_eq!(gateway_value["api_key"], "[REDACTED]");
+        assert_eq!(gateway_value["anthropic"], "https://example.test/anthropic");
+        assert_eq!(gateway_value["anthropic_api_key"], "[REDACTED]");
+        assert_eq!(gateway_value["openai_chat"], "https://example.test/openai");
+        assert_eq!(gateway_value["openai_chat_api_key"], "[REDACTED]");
         assert_eq!(
-            gateway_value["anthropic"]["api_base"],
-            "https://example.test/anthropic"
-        );
-        assert_eq!(gateway_value["anthropic"]["api_key"], "[REDACTED]");
-        assert_eq!(
-            gateway_value["openai"]["api_base"],
-            "https://example.test/openai"
-        );
-        assert_eq!(gateway_value["openai"]["api_key"], "[REDACTED]");
-        assert_eq!(
-            gateway_value["systemone"]["api_base"],
+            gateway_value["systemone"],
             "https://example.test/systemone/v1"
         );
-        assert_eq!(gateway_value["systemone"]["api_key"], "[REDACTED]");
+        assert_eq!(gateway_value["systemone_api_key"], "[REDACTED]");
         assert_eq!(gateway_value["model_rewrite"]["judge"], "upstream-model");
         assert_eq!(gateway_value["rate_limit"]["rpm"], 7);
     }
@@ -3493,18 +3534,16 @@ models:
                     auto_mode_model: None,
                     name: "gateway".into(),
                     api_key: Some(secret_string("k")),
-                    anthropic: Some(AnthropicEndpoint {
-                        api_base: "https://example.test/anthropic".into(),
-                        api_key: None,
-                        thinking_when_absent: ThinkingWhenAbsent::Omit,
-                    }),
-                    openai: Some(OpenAiEndpoint {
-                        api_base: "https://example.test/v1".into(),
-                        api_key: None,
-                        api: OpenAiApi::Chat,
-                        reasoning_echo: false,
-                    }),
+                    anthropic: Some("https://example.test/anthropic".into()),
+                    anthropic_api_key: None,
+                    anthropic_thinking_when_absent: ThinkingWhenAbsent::Omit,
+                    openai_chat: Some("https://example.test/v1".into()),
+                    openai_chat_api_key: None,
+                    openai_chat_reasoning_echo: false,
+                    openai_responses: None,
+                    openai_responses_api_key: None,
                     systemone: None,
+                    systemone_api_key: None,
                     model_rewrite: HashMap::new(),
                     provider_routing: None,
                     use_proxy: false,
@@ -3563,7 +3602,7 @@ models:
             "    type: openai_compat\n    api_key: sk-test\n    api_base: https://x.example/v1",
             "    type: openai_responses\n    api_key: sk-test\n    api_base: https://x.example/v1",
             "    type: systemone\n    api_key: sk-test",
-            "    type: gateway\n    api_key: sk-test\n    anthropic:\n      api_base: https://x.example/anthropic",
+            "    type: gateway\n    api_key: sk-test\n    anthropic: https://x.example/anthropic",
         ];
         for provider in providers {
             let raw = format!(
@@ -3580,8 +3619,8 @@ models:
             let err = Config::parse(&raw).unwrap_err();
             let message = err.to_string();
             assert!(
-                matches!(err, ProxyError::Yaml(_)),
-                "unknown field should be a YAML error: {message}"
+                matches!(err, ProxyError::Yaml(_) | ProxyError::Config(_)),
+                "unknown field should be a config error: {message}"
             );
             assert!(
                 message.contains("bogus_field"),
@@ -3720,9 +3759,7 @@ providers:
   - name: gw
     type: gateway
     api_key: k
-    openai:
-      api_base: "https://example.test/openai"
-      api: chat
+    openai_chat: "https://example.test/openai"
     model_rewrite:
       claude-b: first
       claude-b: second
@@ -3781,7 +3818,7 @@ models:
     #[test]
     fn merge_keys_remain_ordinary_inside_shared_blocks() {
         // `<<` stays an ordinary key inside macro-spliced shared fields
-        // and endpoint blocks, as it is at the model_rewrite mapping.
+        // and shared blocks, as it is at the model_rewrite mapping.
         let raws = [
             r#"
 providers:
@@ -3804,12 +3841,14 @@ providers:
   - name: first
     type: gateway
     api_key: k
-    anthropic: &ep
-      api_base: "https://example.test/anthropic"
+    anthropic: "https://example.test/anthropic"
+    headers: &ep
+      X-Title: first
   - name: second
     type: gateway
     api_key: k
-    anthropic:
+    anthropic: "https://example.test/anthropic"
+    headers:
       <<: *ep
 models:
   - name: m
@@ -3971,19 +4010,18 @@ models:
     /// admin endpoints consume. `api_base()` reports the Anthropic base
     /// first (its only consumer cannot tell which endpoint served).
     #[test]
-    fn gateway_with_both_endpoints_parses_and_accessors_report_provider_level_values() {
+    fn gateway_with_all_endpoints_parses_and_accessors_report_provider_level_values() {
         let raw = r#"
 providers:
   - name: deepseek
     type: gateway
     api_key: "shared-key"
-    anthropic:
-      api_base: "https://api.deepseek.com/anthropic"
-      thinking_when_absent: effort_low
-    openai:
-      api_base: "https://api.deepseek.com/v1"
-      api: chat
-      reasoning_echo: true
+    anthropic: "https://api.deepseek.com/anthropic"
+    anthropic_thinking_when_absent: effort_low
+    openai_chat: "https://api.deepseek.com/v1"
+    openai_chat_reasoning_echo: true
+    openai_responses: "https://api.deepseek.com/responses"
+    systemone: "https://api.deepseek.com/systemone/v1"
     model_rewrite:
       "claude-sonnet-4.6": "deepseek-chat"
     provider_routing:
@@ -4015,65 +4053,69 @@ models:
         let ProviderConfig::Gateway {
             api_key,
             anthropic,
-            openai,
+            anthropic_thinking_when_absent,
+            openai_chat,
+            openai_chat_reasoning_echo,
+            openai_responses,
+            systemone,
             ..
         } = p
         else {
             panic!("expected Gateway, got {p:?}");
         };
         assert_eq!(api_key.as_ref().unwrap().expose_secret(), "shared-key");
-        let anthropic = anthropic.as_ref().expect("anthropic endpoint");
-        assert_eq!(anthropic.api_base, "https://api.deepseek.com/anthropic");
+        assert_eq!(anthropic.as_deref(), Some("https://api.deepseek.com/anthropic"));
+        assert_eq!(*anthropic_thinking_when_absent, ThinkingWhenAbsent::EffortLow);
+        assert_eq!(openai_chat.as_deref(), Some("https://api.deepseek.com/v1"));
+        assert!(*openai_chat_reasoning_echo);
         assert_eq!(
-            anthropic.thinking_when_absent,
-            ThinkingWhenAbsent::EffortLow
+            openai_responses.as_deref(),
+            Some("https://api.deepseek.com/responses")
         );
-        assert!(anthropic.api_key.is_none());
-        let openai = openai.as_ref().expect("openai endpoint");
-        assert_eq!(openai.api_base, "https://api.deepseek.com/v1");
-        assert_eq!(openai.api, OpenAiApi::Chat);
-        assert!(openai.reasoning_echo);
+        assert_eq!(
+            systemone.as_deref(),
+            Some("https://api.deepseek.com/systemone/v1")
+        );
 
-        // Serialization redacts the credential (secrecy has no
-        // Serialize impl on purpose) without exposing which key is set.
         let value = serde_json::to_value(p).unwrap();
         assert_eq!(value["type"], "gateway");
         assert_eq!(value["api_key"], "[REDACTED]");
-        assert!(value["anthropic"]["api_key"].is_null());
-        assert!(value["openai"]["api_key"].is_null());
+        assert_eq!(value["anthropic"], "https://api.deepseek.com/anthropic");
+        assert!(value["anthropic_api_key"].is_null());
+        assert!(value["openai_chat_api_key"].is_null());
     }
 
     #[test]
     fn gateway_with_only_one_endpoint_parses() {
-        // OpenAI-only gateway: the OpenAI base is what `api_base()`
-        // reports.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
     api_key: k
-    openai:
-      api_base: "https://example.test/v1"
-      api: responses
+    openai_responses: "https://example.test/v1"
 models:
   - name: m
     primary: gw
 "#;
         let cfg = Config::parse(raw).unwrap();
         assert_eq!(cfg.providers[0].api_base(), Some("https://example.test/v1"));
-        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { openai, anthropic, .. } => {
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway {
+            openai_responses,
+            openai_chat,
+            anthropic,
+            ..
+        } => {
             assert!(anthropic.is_none());
-            assert_eq!(openai.as_ref().unwrap().api, OpenAiApi::Responses);
+            assert!(openai_chat.is_none());
+            assert!(openai_responses.is_some());
         });
 
-        // Anthropic-only gateway.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: "https://example.test/anthropic"
+    anthropic: "https://example.test/anthropic"
 models:
   - name: m
     primary: gw
@@ -4083,8 +4125,14 @@ models:
             cfg.providers[0].api_base(),
             Some("https://example.test/anthropic")
         );
-        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { openai, anthropic, .. } => {
-            assert!(openai.is_none());
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway {
+            openai_responses,
+            openai_chat,
+            anthropic,
+            ..
+        } => {
+            assert!(openai_responses.is_none());
+            assert!(openai_chat.is_none());
             assert!(anthropic.is_some());
         });
     }
@@ -4102,87 +4150,82 @@ models:
 "#;
         let err = Config::parse(raw).unwrap_err();
         assert!(
-            err.to_string().contains("at least one of 'anthropic:' or 'openai:'"),
+            err.to_string().contains("at least one of 'anthropic:'"),
             "got: {err}"
         );
     }
 
     #[test]
-    fn gateway_rejects_empty_endpoint_api_base() {
+    fn gateway_rejects_empty_endpoint_url() {
         for endpoint in [
-            "    anthropic:\n      api_base: \"  \"\n",
-            "    openai:\n      api_base: \"\"\n      api: chat\n",
+            "    anthropic: \"  \"\n",
+            "    openai_chat: \"\"\n",
+            "    openai_responses: \"\"\n",
         ] {
             let raw = format!(
                 "providers:\n  - name: gw\n    type: gateway\n    api_key: k\n{endpoint}models:\n  - name: m\n    primary: gw\n"
             );
             let err = Config::parse(&raw).unwrap_err();
-            assert!(err.to_string().contains("api_base must not be empty"), "got: {err}");
+            assert!(err.to_string().contains("must not be empty"), "got: {err}");
         }
     }
 
     #[test]
     fn gateway_requires_a_credential_for_every_endpoint() {
-        // Provider-level key absent, endpoint key absent → error naming
-        // the endpoint.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
-    anthropic:
-      api_base: "https://example.test/anthropic"
-    openai:
-      api_base: "https://example.test/v1"
-      api: chat
+    anthropic: "https://example.test/anthropic"
 models:
   - name: m
     primary: gw
 "#;
         let err = Config::parse(raw).unwrap_err();
-        assert!(err.to_string().contains("anthropic endpoint has no credential"), "got: {err}");
+        assert!(
+            err.to_string().contains("anthropic endpoint has no credential"),
+            "got: {err}"
+        );
 
-        // The provider-level key alone satisfies both endpoints.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: "https://example.test/anthropic"
-    openai:
-      api_base: "https://example.test/v1"
-      api: chat
+    anthropic: "https://example.test/anthropic"
+    openai_chat: "https://example.test/v1"
 models:
   - name: m
     primary: gw
 "#;
         Config::parse(raw).unwrap();
 
-        // Per-endpoint overrides work without a provider-level key.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      api_key: anthropic-key
-    openai:
-      api_base: "https://example.test/v1"
-      api: chat
-      api_key: openai-key
+    anthropic: "https://example.test/anthropic"
+    anthropic_api_key: anthropic-key
+    openai_chat: "https://example.test/v1"
+    openai_chat_api_key: openai-key
 models:
   - name: m
     primary: gw
 "#;
         let cfg = Config::parse(raw).unwrap();
-        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { api_key, anthropic, openai, .. } => {
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway {
+            api_key,
+            anthropic_api_key,
+            openai_chat_api_key,
+            ..
+        } => {
             assert!(api_key.is_none());
             assert_eq!(
-                anthropic.as_ref().unwrap().api_key.as_ref().unwrap().expose_secret(),
+                anthropic_api_key.as_ref().unwrap().expose_secret(),
                 "anthropic-key"
             );
             assert_eq!(
-                openai.as_ref().unwrap().api_key.as_ref().unwrap().expose_secret(),
+                openai_chat_api_key.as_ref().unwrap().expose_secret(),
                 "openai-key"
             );
         });
@@ -4190,91 +4233,40 @@ models:
 
     #[test]
     fn gateway_accepts_an_empty_env_expanded_endpoint_key() {
-        // Matches the existing provider types: an unset `${VAR}` expands
-        // to "" and is accepted (only `server.api_key` rejects empty).
-        // Rejecting it here would break the no-migration promise.
         let raw = r#"
 providers:
   - name: gw
     type: gateway
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      api_key: "${LLMPROXY_TEST_UNSET_GATEWAY_KEY}"
+    anthropic: "https://example.test/anthropic"
+    anthropic_api_key: "${LLMPROXY_TEST_UNSET_GATEWAY_KEY}"
 models:
   - name: m
     primary: gw
 "#;
         let cfg = Config::parse(raw).unwrap();
-        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { anthropic, .. } => {
-            let key = anthropic.as_ref().unwrap().api_key.as_ref().unwrap();
+        expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { anthropic_api_key, .. } => {
+            let key = anthropic_api_key.as_ref().unwrap();
             assert_eq!(key.expose_secret(), "");
         });
     }
 
     #[test]
-    fn gateway_openai_endpoint_requires_api() {
+    fn gateway_rejects_unknown_fields() {
         let raw = r#"
 providers:
   - name: gw
     type: gateway
     api_key: k
-    openai:
-      api_base: "https://example.test/v1"
+    anthropic: "https://example.test/anthropic"
+    bogus: true
 models:
   - name: m
     primary: gw
 "#;
         let err = Config::parse(raw).unwrap_err();
-        assert!(matches!(err, ProxyError::Yaml(_)), "got: {err:?}");
-    }
-
-    #[test]
-    fn gateway_rejects_reasoning_echo_with_responses_api() {
-        let raw = r#"
-providers:
-  - name: gw
-    type: gateway
-    api_key: k
-    openai:
-      api_base: "https://example.test/v1"
-      api: responses
-      reasoning_echo: true
-models:
-  - name: m
-    primary: gw
-"#;
-        let err = Config::parse(raw).unwrap_err();
-        assert!(
-            err.to_string().contains("reasoning_echo has no meaning with api: responses"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn gateway_endpoint_blocks_reject_unknown_fields() {
-        // deny_unknown_fields on every endpoint struct, not just the
-        // variant: a typo inside any endpoint block must not be silently
-        // ignored (the block is the operator's whole intent).
-        let endpoints = [
-            "    anthropic:\n      api_base: \"https://example.test/anthropic\"\n      bogus: true\n",
-            "    openai:\n      api_base: \"https://example.test/v1\"\n      api: chat\n      bogus: true\n",
-            "    systemone:\n      api_base: \"https://example.test/systemone/v1\"\n      bogus: true\n",
-        ];
-        for endpoint in endpoints {
-            let raw = format!(
-                "providers:\n  - name: gw\n    type: gateway\n    api_key: k\n{endpoint}models:\n  - name: m\n    primary: gw\n"
-            );
-            let err = Config::parse(&raw).unwrap_err();
-            let message = err.to_string();
-            assert!(
-                matches!(err, ProxyError::Yaml(_)),
-                "got non-YAML error: {message}"
-            );
-            assert!(
-                message.contains("bogus"),
-                "the unknown endpoint field should be named: {message}"
-            );
-        }
+        let message = err.to_string();
+        assert!(matches!(err, ProxyError::Config(_)), "got: {message}");
+        assert!(message.contains("bogus"), "got: {message}");
     }
 
     /// `reasoning_echo: true` parses correctly on `openai_compat`
@@ -4945,18 +4937,13 @@ providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: https://x.example/anthropic
-      thinking_when_absent: omit
-    openai:
-      api_base: https://x.example/v1
-      api: chat
+    anthropic: https://x.example/anthropic
+    anthropic_thinking_when_absent: omit
+    openai_chat: https://x.example/v1
   - name: gw_openai_only
     type: gateway
     api_key: k
-    openai:
-      api_base: https://x.example/v1
-      api: chat
+    openai_chat: https://x.example/v1
   - name: compat
     type: openai_compat
     api_key: k
@@ -5369,9 +5356,7 @@ providers:
   - name: gateway_default
     type: gateway
     api_key: sk-test
-    openai:
-      api_base: https://x.example/v1
-      api: chat
+    openai_chat: https://x.example/v1
 models:
   - name: m
     primary: copilot
@@ -5438,7 +5423,8 @@ models:
                     name,
                     api_key,
                     anthropic,
-                    openai,
+                    openai_chat,
+                    openai_responses,
                     systemone,
                     ..
                 } => {
@@ -5447,16 +5433,14 @@ models:
                     assert_eq!(value["api_key"], "[REDACTED]");
                     assert!(anthropic.is_none());
                     assert!(systemone.is_none());
+                    assert!(openai_responses.is_none());
                     assert!(value.get("anthropic").is_none(), "{value}");
                     assert!(value.get("systemone").is_none(), "{value}");
-                    assert!(openai.is_some());
-                    let openai_value = &value["openai"];
-                    assert!(openai_value.is_object(), "{value}");
-                    assert_eq!(openai_value["api_base"], "https://x.example/v1");
-                    assert_eq!(openai_value["api"], "chat");
-                    assert_eq!(openai_value["reasoning_echo"], false);
-                    assert!(openai_value.get("api_key").is_some());
-                    assert!(openai_value["api_key"].is_null(), "{value}");
+                    assert!(value.get("openai_responses").is_none(), "{value}");
+                    assert!(openai_chat.is_some());
+                    assert_eq!(value["openai_chat"], "https://x.example/v1");
+                    assert_eq!(value["openai_chat_reasoning_echo"], false);
+                    assert!(value.get("openai_chat_api_key").is_none(), "{value}");
                 }
             }
         }
@@ -5537,18 +5521,14 @@ providers:
       rpm: 12
   - name: gateway_full
     type: gateway
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      api_key: anthropic-key
-      thinking_when_absent: effort_low
-    openai:
-      api_base: "https://example.test/openai"
-      api_key: openai-key
-      api: chat
-      reasoning_echo: true
-    systemone:
-      api_base: "https://example.test/systemone/v1"
-      api_key: systemone-key
+    anthropic: "https://example.test/anthropic"
+    anthropic_api_key: anthropic-key
+    anthropic_thinking_when_absent: effort_low
+    openai_chat: "https://example.test/openai"
+    openai_chat_api_key: openai-key
+    openai_chat_reasoning_echo: true
+    systemone: "https://example.test/systemone/v1"
+    systemone_api_key: systemone-key
     model_rewrite:
       claude-a: upstream-a
     auto_mode_model: auto-model
@@ -5746,22 +5726,31 @@ models:
                     name,
                     api_key,
                     anthropic,
-                    openai,
+                    anthropic_api_key,
+                    anthropic_thinking_when_absent,
+                    openai_chat,
+                    openai_chat_api_key,
+                    openai_chat_reasoning_echo,
+                    openai_responses,
                     systemone,
+                    systemone_api_key,
                     ..
                 } => {
                     assert_eq!(name, "gateway_full");
                     assert!(api_key.is_none());
-                    assert!(value.get("api_key").is_some(), "{value}");
-                    assert!(value["api_key"].is_null(), "{value}");
+                    assert!(value.get("api_key").is_none(), "{value}");
                     assert_in_order(
                         &serialized,
                         &[
                             "name",
-                            "api_key",
                             "anthropic",
-                            "openai",
+                            "anthropic_api_key",
+                            "anthropic_thinking_when_absent",
+                            "openai_chat",
+                            "openai_chat_api_key",
+                            "openai_chat_reasoning_echo",
                             "systemone",
+                            "systemone_api_key",
                             "model_rewrite",
                             "auto_mode_model",
                             "provider_routing",
@@ -5773,124 +5762,84 @@ models:
                         ],
                     );
 
-                    let anthropic = anthropic.as_ref().expect("anthropic endpoint");
-                    assert_eq!(anthropic.api_base, "https://example.test/anthropic");
+                    assert_eq!(anthropic.as_deref(), Some("https://example.test/anthropic"));
                     assert_eq!(
-                        anthropic
-                            .api_key
-                            .as_ref()
-                            .expect("anthropic key")
-                            .expose_secret(),
+                        anthropic_api_key.as_ref().unwrap().expose_secret(),
                         "anthropic-key"
                     );
-                    assert_eq!(
-                        anthropic.thinking_when_absent,
-                        ThinkingWhenAbsent::EffortLow
-                    );
-                    let anthropic_value = &value["anthropic"];
-                    assert!(anthropic_value.is_object(), "{value}");
-                    assert_eq!(
-                        anthropic_value["api_base"],
-                        "https://example.test/anthropic"
-                    );
-                    assert_eq!(anthropic_value["api_key"], "[REDACTED]");
-                    assert_eq!(anthropic_value["thinking_when_absent"], "effort_low");
-                    assert!(anthropic_value.get("api").is_none(), "{value}");
-                    assert_in_order(
-                        &serde_json::to_string(anthropic).unwrap(),
-                        &["api_base", "api_key", "thinking_when_absent"],
-                    );
+                    assert_eq!(*anthropic_thinking_when_absent, ThinkingWhenAbsent::EffortLow);
+                    assert_eq!(value["anthropic"], "https://example.test/anthropic");
+                    assert_eq!(value["anthropic_api_key"], "[REDACTED]");
+                    assert_eq!(value["anthropic_thinking_when_absent"], "effort_low");
 
-                    let openai = openai.as_ref().expect("openai endpoint");
-                    assert_eq!(openai.api_base, "https://example.test/openai");
+                    assert_eq!(openai_chat.as_deref(), Some("https://example.test/openai"));
                     assert_eq!(
-                        openai.api_key.as_ref().expect("openai key").expose_secret(),
+                        openai_chat_api_key.as_ref().unwrap().expose_secret(),
                         "openai-key"
                     );
-                    assert_eq!(openai.api, OpenAiApi::Chat);
-                    assert!(openai.reasoning_echo);
-                    let openai_value = &value["openai"];
-                    assert!(openai_value.is_object(), "{value}");
-                    assert_eq!(openai_value["api_base"], "https://example.test/openai");
-                    assert_eq!(openai_value["api_key"], "[REDACTED]");
-                    assert_eq!(openai_value["api"], "chat");
-                    assert_eq!(openai_value["reasoning_echo"], true);
-                    assert!(
-                        openai_value.get("thinking_when_absent").is_none(),
-                        "{value}"
-                    );
-                    assert_in_order(
-                        &serde_json::to_string(openai).unwrap(),
-                        &["api_base", "api_key", "api", "reasoning_echo"],
-                    );
+                    assert!(*openai_chat_reasoning_echo);
+                    assert_eq!(value["openai_chat"], "https://example.test/openai");
+                    assert_eq!(value["openai_chat_api_key"], "[REDACTED]");
+                    assert_eq!(value["openai_chat_reasoning_echo"], true);
+                    assert!(openai_responses.is_none());
+                    assert!(value.get("openai_responses").is_none(), "{value}");
 
-                    let systemone = systemone.as_ref().expect("systemone endpoint");
-                    assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
                     assert_eq!(
-                        systemone
-                            .api_key
-                            .as_ref()
-                            .expect("systemone key")
-                            .expose_secret(),
+                        systemone.as_deref(),
+                        Some("https://example.test/systemone/v1")
+                    );
+                    assert_eq!(
+                        systemone_api_key.as_ref().unwrap().expose_secret(),
                         "systemone-key"
                     );
-                    let systemone_value = &value["systemone"];
-                    assert!(systemone_value.is_object(), "{value}");
                     assert_eq!(
-                        systemone_value["api_base"],
+                        value["systemone"],
                         "https://example.test/systemone/v1"
                     );
-                    assert_eq!(systemone_value["api_key"], "[REDACTED]");
-                    assert_eq!(systemone_value.as_object().map(|o| o.len()), Some(2));
-                    assert_in_order(
-                        &serde_json::to_string(systemone).unwrap(),
-                        &["api_base", "api_key"],
-                    );
+                    assert_eq!(value["systemone_api_key"], "[REDACTED]");
 
                     let dumped = serde_saphyr::to_string(p).unwrap();
                     let reparsed: ProviderConfig = serde_saphyr::from_str(&dumped).unwrap();
                     expect_variant!(&reparsed, ProviderConfig::Gateway {
                         api_key,
                         anthropic,
-                        openai,
+                        anthropic_api_key,
+                        anthropic_thinking_when_absent,
+                        openai_chat,
+                        openai_chat_api_key,
+                        openai_chat_reasoning_echo,
                         systemone,
+                        systemone_api_key,
                         ..
                     } => {
                         assert!(api_key.is_none());
-                        let anthropic = anthropic.as_ref().expect("reparsed anthropic");
-                        assert_eq!(anthropic.api_base, "https://example.test/anthropic");
                         assert_eq!(
-                            anthropic
-                                .api_key
-                                .as_ref()
-                                .expect("redacted anthropic key")
-                                .expose_secret(),
+                            anthropic.as_deref(),
+                            Some("https://example.test/anthropic")
+                        );
+                        assert_eq!(
+                            anthropic_api_key.as_ref().unwrap().expose_secret(),
                             "[REDACTED]"
                         );
                         assert_eq!(
-                            anthropic.thinking_when_absent,
+                            *anthropic_thinking_when_absent,
                             ThinkingWhenAbsent::EffortLow
                         );
-                        let openai = openai.as_ref().expect("reparsed openai");
-                        assert_eq!(openai.api_base, "https://example.test/openai");
                         assert_eq!(
-                            openai
-                                .api_key
-                                .as_ref()
-                                .expect("redacted openai key")
-                                .expose_secret(),
+                            openai_chat.as_deref(),
+                            Some("https://example.test/openai")
+                        );
+                        assert_eq!(
+                            openai_chat_api_key.as_ref().unwrap().expose_secret(),
                             "[REDACTED]"
                         );
-                        assert_eq!(openai.api, OpenAiApi::Chat);
-                        assert!(openai.reasoning_echo);
-                        let systemone = systemone.as_ref().expect("reparsed systemone");
-                        assert_eq!(systemone.api_base, "https://example.test/systemone/v1");
+                        assert!(*openai_chat_reasoning_echo);
                         assert_eq!(
-                            systemone
-                                .api_key
-                                .as_ref()
-                                .expect("redacted systemone key")
-                                .expose_secret(),
+                            systemone.as_deref(),
+                            Some("https://example.test/systemone/v1")
+                        );
+                        assert_eq!(
+                            systemone_api_key.as_ref().unwrap().expose_secret(),
                             "[REDACTED]"
                         );
                     });
@@ -5969,9 +5918,7 @@ providers:
   - name: gateway
     type: gateway
     api_key: "key"
-    openai:
-      api_base: "https://example.invalid"
-      api: chat
+    openai_chat: "https://example.invalid"
     user_agent: "omp/18.14.0"
     referer: "https://omp.sh/"
     headers:
@@ -6135,10 +6082,8 @@ providers:
   - name: oc_go
     type: gateway
     api_key: "k"
-    anthropic:
-      api_base: "https://example.test/anthropic"
-    systemone:
-      api_base: "https://example.test/systemone/v1"
+    anthropic: "https://example.test/anthropic"
+    systemone: "https://example.test/systemone/v1"
     model_rewrite:
       judge: jev-1.14
 models:
@@ -6147,8 +6092,7 @@ models:
 "#;
         let cfg = Config::parse(yaml).unwrap();
         expect_variant!(&cfg.providers[0], ProviderConfig::Gateway { systemone, .. } => {
-            let ep = systemone.as_ref().expect("systemone side present");
-            assert_eq!(ep.api_base, "https://example.test/systemone/v1");
+            assert_eq!(systemone.as_deref(), Some("https://example.test/systemone/v1"));
         });
     }
 
@@ -6159,41 +6103,38 @@ providers:
   - name: oc_go
     type: gateway
     api_key: "k"
-    systemone:
-      api_base: "https://example.test/systemone/v1"
+    systemone: "https://example.test/systemone/v1"
 models:
   - name: m
     primary: oc_go
 "#;
         let err = Config::parse(yaml).unwrap_err().to_string();
-        assert!(
-            err.contains("at least one of 'anthropic:' or 'openai:'"),
-            "{err}"
-        );
+        assert!(err.contains("at least one of 'anthropic:'"), "{err}");
     }
 
     #[test]
-    fn a_gateway_systemone_side_needs_an_api_base_and_a_credential() {
+    fn a_gateway_systemone_side_needs_a_url_and_a_credential() {
         let no_base = r#"
 providers:
   - name: g
     type: gateway
     api_key: "k"
-    openai: { api_base: "http://x", api: chat }
-    systemone: { api_base: "" }
+    openai_chat: "http://x"
+    systemone: ""
 models:
   - name: m
     primary: g
 "#;
         let err = Config::parse(no_base).unwrap_err().to_string();
-        assert!(err.contains("systemone.api_base must not be empty"), "{err}");
+        assert!(err.contains("systemone must not be empty"), "{err}");
 
         let no_key = r#"
 providers:
   - name: g
     type: gateway
-    openai: { api_base: "http://x", api: chat, api_key: "k" }
-    systemone: { api_base: "http://y" }
+    openai_chat: "http://x"
+    openai_chat_api_key: "k"
+    systemone: "http://y"
 models:
   - name: m
     primary: g
@@ -6204,17 +6145,22 @@ models:
 
     #[test]
     fn gateway_with_systemone_and_openai_or_anthropic_combinations_roundtrip() {
-        let assert_gateway = |provider: &ProviderConfig,
-                              label: &str,
-                              expected_api_base: &str,
-                              expected_key: &str,
-                              has_anthropic: bool,
-                              has_openai: bool| {
+        #[allow(clippy::too_many_arguments)]
+        fn assert_gateway(
+            provider: &ProviderConfig,
+            label: &str,
+            expected_api_base: &str,
+            expected_key: &str,
+            has_anthropic: bool,
+            has_chat: bool,
+            has_responses: bool,
+        ) {
             assert_eq!(provider.api_base(), Some(expected_api_base), "{label}");
             expect_variant!(provider, ProviderConfig::Gateway {
                 api_key,
                 anthropic,
-                openai,
+                openai_chat,
+                openai_responses,
                 systemone,
                 ..
             } => {
@@ -6224,38 +6170,24 @@ models:
                     "{label}"
                 );
                 assert_eq!(anthropic.is_some(), has_anthropic, "{label}");
-                assert_eq!(openai.is_some(), has_openai, "{label}");
-                if let Some(endpoint) = anthropic {
-                    assert_eq!(
-                        endpoint.api_base,
-                        "https://example.test/anthropic",
-                        "{label}"
-                    );
-                    assert_eq!(
-                        endpoint.thinking_when_absent,
-                        ThinkingWhenAbsent::Omit,
-                        "{label}"
-                    );
+                assert_eq!(openai_chat.is_some(), has_chat, "{label}");
+                assert_eq!(openai_responses.is_some(), has_responses, "{label}");
+                if let Some(url) = anthropic {
+                    assert_eq!(url, "https://example.test/anthropic", "{label}");
                 }
-                if let Some(endpoint) = openai {
-                    assert_eq!(
-                        endpoint.api_base,
-                        "https://example.test/openai",
-                        "{label}"
-                    );
-                    assert_eq!(endpoint.api, OpenAiApi::Chat, "{label}");
-                    assert!(endpoint.reasoning_echo, "{label}");
+                if let Some(url) = openai_chat {
+                    assert_eq!(url, "https://example.test/openai", "{label}");
                 }
-                let systemone = systemone
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{label}: systemone endpoint missing"));
+                if let Some(url) = openai_responses {
+                    assert_eq!(url, "https://example.test/responses", "{label}");
+                }
                 assert_eq!(
-                    systemone.api_base,
-                    "https://example.test/systemone/v1",
+                    systemone.as_deref(),
+                    Some("https://example.test/systemone/v1"),
                     "{label}"
                 );
             });
-        };
+        }
 
         let cases = [
             (
@@ -6263,24 +6195,43 @@ models:
                 "https://example.test/anthropic",
                 true,
                 false,
+                false,
                 r#"
 providers:
   - name: g
     type: gateway
     api_key: "shared-key"
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      thinking_when_absent: omit
-    systemone:
-      api_base: "https://example.test/systemone/v1"
+    anthropic: "https://example.test/anthropic"
+    anthropic_thinking_when_absent: omit
+    systemone: "https://example.test/systemone/v1"
 models:
   - name: m
     primary: g
 "#,
             ),
             (
-                "openai + systemone",
+                "openai_chat + systemone",
                 "https://example.test/openai",
+                false,
+                true,
+                false,
+                r#"
+providers:
+  - name: g
+    type: gateway
+    api_key: "shared-key"
+    openai_chat: "https://example.test/openai"
+    openai_chat_reasoning_echo: true
+    systemone: "https://example.test/systemone/v1"
+models:
+  - name: m
+    primary: g
+"#,
+            ),
+            (
+                "openai_responses + systemone",
+                "https://example.test/responses",
+                false,
                 false,
                 true,
                 r#"
@@ -6288,20 +6239,17 @@ providers:
   - name: g
     type: gateway
     api_key: "shared-key"
-    openai:
-      api_base: "https://example.test/openai"
-      api: chat
-      reasoning_echo: true
-    systemone:
-      api_base: "https://example.test/systemone/v1"
+    openai_responses: "https://example.test/responses"
+    systemone: "https://example.test/systemone/v1"
 models:
   - name: m
     primary: g
 "#,
             ),
             (
-                "anthropic + openai + systemone",
+                "anthropic + openai_chat + openai_responses + systemone",
                 "https://example.test/anthropic",
+                true,
                 true,
                 true,
                 r#"
@@ -6309,22 +6257,19 @@ providers:
   - name: g
     type: gateway
     api_key: "shared-key"
-    anthropic:
-      api_base: "https://example.test/anthropic"
-      thinking_when_absent: omit
-    openai:
-      api_base: "https://example.test/openai"
-      api: chat
-      reasoning_echo: true
-    systemone:
-      api_base: "https://example.test/systemone/v1"
+    anthropic: "https://example.test/anthropic"
+    anthropic_thinking_when_absent: omit
+    openai_chat: "https://example.test/openai"
+    openai_chat_reasoning_echo: true
+    openai_responses: "https://example.test/responses"
+    systemone: "https://example.test/systemone/v1"
 models:
   - name: m
     primary: g
 "#,
             ),
         ];
-        for (label, expected_api_base, has_anthropic, has_openai, raw) in cases {
+        for (label, expected_api_base, has_anthropic, has_chat, has_responses, raw) in cases {
             let cfg = Config::parse(raw).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_gateway(
                 &cfg.providers[0],
@@ -6332,7 +6277,8 @@ models:
                 expected_api_base,
                 "shared-key",
                 has_anthropic,
-                has_openai,
+                has_chat,
+                has_responses,
             );
             let dumped = serde_saphyr::to_string(&cfg).unwrap();
             let reparsed = Config::parse(&dumped)
@@ -6343,7 +6289,8 @@ models:
                 expected_api_base,
                 "[REDACTED]",
                 has_anthropic,
-                has_openai,
+                has_chat,
+                has_responses,
             );
 
             let provider_unknown =
@@ -6351,26 +6298,7 @@ models:
             let err = Config::parse(&provider_unknown).unwrap_err();
             let message = err.to_string();
             assert!(
-                matches!(err, ProxyError::Yaml(_)),
-                "{label}: unknown provider field must be a YAML error: {message}"
-            );
-            assert!(
                 message.contains("bogus_gateway_field"),
-                "{label}: {message}"
-            );
-
-            let endpoint_unknown = raw.replace(
-                "    systemone:\n",
-                "    systemone:\n      bogus_systemone_field: true\n",
-            );
-            let err = Config::parse(&endpoint_unknown).unwrap_err();
-            let message = err.to_string();
-            assert!(
-                matches!(err, ProxyError::Yaml(_)),
-                "{label}: unknown endpoint field must be a YAML error: {message}"
-            );
-            assert!(
-                message.contains("bogus_systemone_field"),
                 "{label}: {message}"
             );
         }

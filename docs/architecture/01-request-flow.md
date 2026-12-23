@@ -13,8 +13,8 @@ auth middleware (shared bearer token, optional via server.api_key)
     → stream? Router::stream : Router::complete (src/router.rs)
        → for each provider in chain (skip cooling down / can't serve model)
           → provider.complete|stream(req, model_rewrite)
-             → gateway? anthropic side natively, else the OpenAI side's converter
-             → conversion to provider-native format
+             → gateway? encode-first endpoint: anthropic → openai_responses → openai_chat
+             → conversion to the endpoint's native format
              → reqwest call (proxied or direct shared client)
              → conversion back to Anthropic shape
        → on cooldownable error: record attempt, cooldown provider, next in chain

@@ -129,12 +129,12 @@ Its reasoning posture is pinned and never inherited: the client's `thinking` /
 `output_config` belong to the main model and are absent from the classifier
 template, and the backend's default reasoning level must not apply either.
 Providers on the Anthropic dialect (`type: anthropic`, or a gateway with an
-`anthropic:` side) keep their own `thinking_when_absent` policy: `disabled`
+`anthropic:` endpoint) keep their own `thinking_when_absent` policy: `disabled`
 switches thinking off, `effort_low` pins the cheapest effort the backend
 accepts (MiniMax forces thinking on and rejects
 `thinking:{"type":"disabled"}`), `omit` sends neither field. Providers that
 speak only the OpenAI dialect (`github_copilot`, `openai_compat`,
-`openai_responses`, a gateway with no `anthropic:` side) have no such policy,
+`openai_responses`, a gateway with no `anthropic:` endpoint) have no such policy,
 so the proxy pins `output_config.effort = "low"` → `reasoning_effort: "low"` —
 never `none`, which o-series / gpt-5 / Kimi K3 reject. A 400 that names the
 pinned effort strips exactly that field and retries once, mirroring the

@@ -189,8 +189,12 @@ compressed request bodies are not supported (see §4).
 
 ### `type: gateway`
 
-One provider entry for one upstream account that exposes up to three dialects;
-see §5.
+One provider entry for one upstream account that exposes up to four
+endpoints (`anthropic`, `openai_chat`, `openai_responses`, `systemone`).
+Endpoints are declared flat, one URL per dialect (`anthropic: <url>`) with an
+optional `<endpoint>_api_key` override and the provider-level `api_key` as
+the default credential. Every LLM route is served by every configured LLM
+dialect, encode-first; see §5.
 
 ### `server.expose_upstream_details`
 
