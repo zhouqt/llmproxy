@@ -117,7 +117,7 @@ version = "1.5.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.ctor]]
-version = "1.0.14"
+version = "1.0.15"
 criteria = "safe-to-run"
 
 [[exemptions.deadpool]]
@@ -321,7 +321,7 @@ version = "0.2.191"
 criteria = "safe-to-deploy"
 
 [[exemptions.link-section]]
-version = "0.19.4"
+version = "0.19.5"
 criteria = "safe-to-run"
 
 [[exemptions.linktime-proc-macro]]
@@ -501,7 +501,7 @@ version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde-saphyr]]
-version = "3.0.0"
+version = "3.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
@@ -605,7 +605,7 @@ version = "1.13.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
-version = "1.54.1"
+version = "1.54.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
@@ -637,11 +637,11 @@ version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing]]
-version = "0.1.44"
+version = "0.1.45"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-attributes]]
-version = "0.1.31"
+version = "0.1.32"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-core]]
@@ -653,7 +653,7 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tracing-subscriber]]
-version = "0.3.23"
+version = "0.3.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.try-lock]]
