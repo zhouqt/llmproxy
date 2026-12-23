@@ -122,6 +122,7 @@ impl Provider for WiremockOpenAiProvider {
             return Err(ProxyError::Upstream {
                 status: status.as_u16(),
                 body: text,
+                recovery: None,
             });
         }
         let parsed: Value = serde_json::from_str(&text).map_err(ProxyError::Json)?;
@@ -210,6 +211,8 @@ async fn mock_llm_provider_primary_succeeds_returns_anthropic_response() {
         },
         proxy: Default::default(),
         user_agent: llmproxy::config::default_user_agent(),
+        cooldown_max_backoff_seconds:
+            llmproxy::config::default_cooldown_max_backoff_seconds(),
         secrets: Default::default(),
         providers: vec![ProviderConfig::OpenaiCompat {
             auto_mode_model: None,
@@ -1095,7 +1098,7 @@ async fn mock_llm_provider_does_not_fall_back_on_403() {
         .err()
         .expect("403 must surface as Err, not silently fall back");
     match err {
-        ProxyError::Upstream { status, body } => {
+        ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 403);
             assert_eq!(body, "forbidden");
         }
@@ -1217,7 +1220,7 @@ async fn mock_llm_provider_chain_exhausted_returns_last_upstream_error() {
                 _ => panic!("expected two RouteStep::Failed entries"),
             }
             match last.as_ref() {
-                ProxyError::Upstream { status, body } => {
+                ProxyError::Upstream { status, body, .. } => {
                     assert_eq!(*status, 500);
                     assert_eq!(body, "backup-error");
                 }
@@ -1232,9 +1235,13 @@ async fn mock_llm_provider_chain_exhausted_returns_last_upstream_error() {
 async fn mock_llm_provider_per_provider_retry_three_times_before_chain_advance() {
     // Primary is configured with max_retries_per_provider=3 and must
     // actually be hit 3 times (2 failures + 1 success) before we yield
-    // a result. Primary returns 429 twice then 200. We expect the
-    // server to record exactly 3 requests and the response text "third
+    // a result. Primary returns a transient 503 twice then 200. We expect
+    // the server to record exactly 3 requests and the response text "third
     // time lucky" to come back.
+    //
+    // The failures must be transient: a quota-class failure (402/429 or an
+    // error with an explicit recovery hint) is benched and the chain
+    // advances instead of burning the retry budget in place.
     let primary = MockServer::start().await;
     // wiremock's Mock can be re-mounted for the same matcher and serve
     // a different response each call. We use an atomic counter inside
@@ -1246,7 +1253,7 @@ async fn mock_llm_provider_per_provider_retry_three_times_before_chain_advance()
         .respond_with(move |_req: &wiremock::Request| {
             let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n < 2 {
-                ResponseTemplate::new(429).set_body_string("please retry")
+                ResponseTemplate::new(503).set_body_string("please retry")
             } else {
                 ResponseTemplate::new(200)
                     .set_body_json(anthropic_ok("third time lucky", "claude-test"))
@@ -1326,12 +1333,12 @@ async fn mock_llm_provider_per_provider_retry_three_times_before_chain_advance()
         panic!("expected JSON output");
     };
     assert_eq!(body["content"][0]["text"], "third time lucky");
-    // Two 429 attempts before the success.
+    // Two transient attempts before the success.
     assert_eq!(attempts.len(), 2);
     assert_eq!(
         attempts
             .iter()
-            .filter(|a| matches!(a, RouteStep::Failed { status: 429, .. }))
+            .filter(|a| matches!(a, RouteStep::Failed { status: 503, .. }))
             .count(),
         2
     );
@@ -1550,7 +1557,7 @@ async fn http_end_to_end_anthropic_provider_strip_max_attempts_then_passthrough(
         .err()
         .expect("second 400 must surface as Err, not fall back");
     match err {
-        ProxyError::Upstream { status, body } => {
+        ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(
                 body.contains("must be passed back"),
@@ -1593,6 +1600,8 @@ fn build_axum_app(
         proxy: Default::default(),
         user_agent: llmproxy::config::default_user_agent(),
         secrets: Default::default(),
+        cooldown_max_backoff_seconds:
+            llmproxy::config::default_cooldown_max_backoff_seconds(),
         providers: provider_configs,
         models: vec![ModelConfig {
             name: "claude-test".to_string(),
@@ -2053,6 +2062,7 @@ impl Provider for DeferredProvider {
                     Err(ProxyError::Upstream {
                         status: *status,
                         body: format!("synthetic-{status}"),
+                        recovery: None,
                     })
                 } else {
                     Ok(ProviderOutput::Json(ok.clone()))

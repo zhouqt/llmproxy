@@ -280,6 +280,7 @@ impl OpenAiCompatProvider {
         ProxyError::Upstream {
             status: 400,
             body: friendly.to_string(),
+            recovery: None,
         }
     }
 }
@@ -430,6 +431,7 @@ impl Provider for OpenAiCompatProvider {
                 .await?;
 
             let status = resp.status();
+            let headers = resp.headers().clone();
             let body = resp.text().await?;
             if !status.is_success() {
                 if status.as_u16() == 400 && attempt < MAX_ATTEMPTS {
@@ -469,10 +471,11 @@ impl Provider for OpenAiCompatProvider {
                     // json_schema) or neither subtitle matched — surface
                     // the 400 verbatim; do NOT spin an identical retry.
                 }
-                return Err(ProxyError::Upstream {
-                    status: status.as_u16(),
+                return Err(crate::providers::upstream_error(
+                    status.as_u16(),
                     body,
-                });
+                    &headers,
+                ));
             }
 
             let parsed: Value = serde_json::from_str(&body)?;
@@ -481,7 +484,7 @@ impl Provider for OpenAiCompatProvider {
                 // with an OpenAI error envelope instead of a chat response. Treat
                 // it as a 400-class upstream failure so the client sees the real
                 // message instead of a generic 500 "missing field `object`".
-                return Err(ProxyError::Upstream { status: 400, body });
+                return Err(crate::providers::upstream_error(400, body, &headers));
             }
             let chat: crate::openai::ChatResponse = serde_json::from_value(parsed)?;
             let msg_id = make_message_id();
@@ -545,6 +548,7 @@ impl Provider for OpenAiCompatProvider {
                 .await?;
 
             let status = resp.status();
+            let headers = resp.headers().clone();
             if status.is_success() {
                 // A 200 `application/json` body is not a stream: some
                 // backends report an unknown model or a quota problem
@@ -594,10 +598,11 @@ impl Provider for OpenAiCompatProvider {
                     &text,
                 ));
             }
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
     }
 
@@ -642,6 +647,7 @@ impl Provider for OpenAiCompatProvider {
                 .await?;
 
             let status = resp.status();
+            let headers = resp.headers().clone();
             let body = resp.text().await?;
             if !status.is_success() {
                 if status.as_u16() == 400
@@ -657,15 +663,16 @@ impl Provider for OpenAiCompatProvider {
                     format_downgraded = true;
                     continue;
                 }
-                return Err(ProxyError::Upstream {
-                    status: status.as_u16(),
+                return Err(crate::providers::upstream_error(
+                    status.as_u16(),
                     body,
-                });
+                    &headers,
+                ));
             }
 
             let parsed: Value = serde_json::from_str(&body)?;
             if looks_like_error_envelope(&parsed) {
-                return Err(ProxyError::Upstream { status: 400, body });
+                return Err(crate::providers::upstream_error(400, body, &headers));
             }
             if format_downgraded {
                 tracing::info!(
@@ -685,10 +692,7 @@ impl Provider for OpenAiCompatProvider {
                         error = %e,
                         "upstream Chat response failed to parse; treating it as a gateway failure"
                     );
-                    ProxyError::Upstream {
-                        status: 502,
-                        body: body.clone(),
-                    }
+                    crate::providers::upstream_error(502, body.clone(), &headers)
                 })?;
             let response = crate::conversion::chat_to_responses_response(&chat, &req.model)?;
             return Ok(crate::providers::ResponsesOutput::Json(
@@ -738,6 +742,7 @@ impl Provider for OpenAiCompatProvider {
                 .await?;
 
             let status = resp.status();
+            let headers = resp.headers().clone();
             if status.is_success() {
                 // A 200 `application/json` body is not a stream (some
                 // backends report an unknown model that way). Laundering
@@ -774,10 +779,11 @@ impl Provider for OpenAiCompatProvider {
                 format_downgraded = true;
                 continue;
             }
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
     }
 
@@ -814,12 +820,14 @@ impl Provider for OpenAiCompatProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         let value: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -832,10 +840,10 @@ impl Provider for OpenAiCompatProvider {
                     error = %e,
                     "upstream Chat response failed to parse; treating it as a gateway failure"
                 );
-                return Err(ProxyError::Upstream { status: 502, body: text });
+                return Err(crate::providers::upstream_error(502, text, &headers));
             }
         };
-        crate::providers::classify_chat_completion_response(value, text)
+        crate::providers::classify_chat_completion_response(value, text, &headers)
     }
 
     /// Streaming twin of [`Self::chat_complete`]: the upstream already
@@ -863,12 +871,14 @@ impl Provider for OpenAiCompatProvider {
             .await?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         if !status.is_success() {
             let text = resp.text().await?;
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
         // A 200 `application/json` body is not a stream (some backends
         // report an unknown model that way); make it an upstream error so
@@ -1422,9 +1432,47 @@ mod tests {
             .err()
             .expect("request should fail");
 
-        expect_variant!(error, ProxyError::Upstream { status, body } => {
+        expect_variant!(error, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 429);
             assert_eq!(body, "rate limited");
+        });
+    }
+
+    #[tokio::test]
+    async fn complete_preserves_recovery_hint_from_response_headers() {
+        use crate::cooldown_hints::RecoverySource;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "90")
+                    .set_body_string("rate limited"),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatProvider::new(
+            "test".to_string(),
+            server.uri(),
+            secret_string("key"),
+            HashMap::new(),
+            None,
+            false,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        let error = provider
+            .complete(&request(false), &HashMap::new())
+            .await
+            .err()
+            .expect("request should fail");
+
+        expect_variant!(error, ProxyError::Upstream { status, recovery: Some(hint), .. } => {
+            assert_eq!(status, 429);
+            assert_eq!(hint.delay, std::time::Duration::from_secs(90));
+            assert_eq!(hint.source, RecoverySource::Header);
         });
     }
 
@@ -1466,7 +1514,7 @@ mod tests {
             .err()
             .expect("error envelope should surface as Err");
 
-        expect_variant!(error, ProxyError::Upstream { status, body } => {
+        expect_variant!(error, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("Model Not Exist"), "body was: {body}");
             assert!(body.contains("model_not_found"), "body was: {body}");
@@ -1666,7 +1714,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            ProxyError::Upstream { status: 503, ref body } if body == "unavailable"
+            ProxyError::Upstream { status: 503, ref body, .. } if body == "unavailable"
         ));
     }
 
@@ -1703,7 +1751,7 @@ mod tests {
             .await
             .err()
             .expect("a JSON 200 must not become an SSE stream");
-        expect_variant!(error, ProxyError::Upstream { status, body } => {
+        expect_variant!(error, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("model not found"));
         });
@@ -2734,7 +2782,7 @@ mod tests {
             .err()
             .expect("second 400 must surface as Err");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -2796,7 +2844,7 @@ mod tests {
             .expect("should fail");
         assert!(matches!(
             err,
-            ProxyError::Upstream { status: 400, ref body } if body.contains("model not found")
+            ProxyError::Upstream { status: 400, ref body, .. } if body.contains("model not found")
         ));
     }
 
@@ -2877,7 +2925,7 @@ mod tests {
             .err()
             .expect("reasoning-echo must surface as Err");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -3221,7 +3269,7 @@ mod tests {
             .err()
             .expect("second 400 must surface as Err");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -3278,7 +3326,7 @@ mod tests {
             .expect("should fail");
         assert!(matches!(
             err,
-            ProxyError::Upstream { status: 400, ref body } if body.contains("model not found")
+            ProxyError::Upstream { status: 400, ref body, .. } if body.contains("model not found")
         ));
     }
 
@@ -3485,7 +3533,7 @@ mod tests {
             .err()
             .expect("second 400 must surface as Err");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -3539,7 +3587,7 @@ mod tests {
             .expect("should fail");
         assert!(matches!(
             err,
-            ProxyError::Upstream { status: 400, ref body } if body.contains("model not found")
+            ProxyError::Upstream { status: 400, ref body, .. } if body.contains("model not found")
         ));
     }
 
@@ -4597,7 +4645,7 @@ mod tests {
     ///   - NOT wrap in the friendly `reasoning_content_not_passed_back`
     ///     envelope (the same gate suppresses it in `stream()`).
     ///   - Surface the 400 VERBATIM as `ProxyError::Upstream { status,
-    ///     body }` so the client sees the real upstream error.
+    ///     body, .. }` so the client sees the real upstream error.
     /// This is the surface-path test that pins the `&& !self.reasoning_echo`
     /// guards on lines ~396 and ~534.
     #[tokio::test]
@@ -4632,7 +4680,7 @@ mod tests {
         // inside the body; we assert the body bytes are the literal
         // upstream response, untouched.
         match err {
-            ProxyError::Upstream { status, ref body } => {
+            ProxyError::Upstream { status, ref body, .. } => {
                 assert_eq!(status, 400);
                 assert_eq!(body, REASONING_ECHO_400);
             }

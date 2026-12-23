@@ -371,7 +371,7 @@ async fn strip_exhausted_no_deeper_fallback() {
 
     // -- Error is raw Upstream 400, not a friendly envelope ---------------
     match &err {
-        ProxyError::Upstream { status, body } => {
+        ProxyError::Upstream { status, body, .. } => {
             assert_eq!(*status, 400);
             let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
             assert_eq!(

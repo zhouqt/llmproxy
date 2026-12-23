@@ -632,6 +632,7 @@ impl Provider for AnthropicProvider {
                 .send()
                 .await?;
             let status = resp.status();
+            let headers = resp.headers().clone();
             let text = resp.text().await?;
             if !removal_continuation {
                 attempt += 1;
@@ -659,9 +660,12 @@ impl Provider for AnthropicProvider {
                         continue;
                     }
                     OpenRouterOnlyRetry::Exhausted => {
+                        let recovery =
+                            crate::providers::recovery_from_response(&headers, &text);
                         return Err(ProxyError::OpenRouterProvidersExhausted {
                             status: 400,
                             body: text,
+                            recovery,
                         });
                     }
                     // No safe removal: surface the provider error; the
@@ -684,10 +688,7 @@ impl Provider for AnthropicProvider {
                 // turns it into a 500). Same rule as the
                 // `openai_compat` twin.
                 if crate::openai::looks_like_error_envelope(&val) {
-                    return Err(ProxyError::Upstream {
-                        status: 400,
-                        body: text,
-                    });
+                    return Err(crate::providers::upstream_error(400, text, &headers));
                 }
                 return Ok(ProviderOutput::Json(val));
             }
@@ -741,10 +742,11 @@ impl Provider for AnthropicProvider {
             // assistant-thinking block in the request history) passes
             // through untouched — the friendly `thinking_not_supported`
             // envelope is only produced on the streaming path.
-            return Err(ProxyError::Upstream {
-                status: status_code,
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status_code,
+                text,
+                &headers,
+            ));
         }
     }
 
@@ -787,6 +789,7 @@ impl Provider for AnthropicProvider {
                 .send()
                 .await?;
             let status = resp.status();
+            let headers = resp.headers().clone();
             if status.is_success() {
                 // Some backends answer `stream: true` with HTTP 200 plus
                 // an `application/json` error body. Forwarding those
@@ -815,6 +818,7 @@ impl Provider for AnthropicProvider {
                     Err(ProxyError::Upstream {
                         status: 400,
                         body: upstream_body,
+                        recovery,
                     }) if self.is_openrouter
                         && crate::providers::is_openrouter_provider_error_body(&upstream_body) =>
                     {
@@ -830,6 +834,7 @@ impl Provider for AnthropicProvider {
                                 return Err(ProxyError::OpenRouterProvidersExhausted {
                                     status: 400,
                                     body: upstream_body,
+                                    recovery,
                                 });
                             }
                             OpenRouterOnlyRetry::NoRetry => {
@@ -863,9 +868,12 @@ impl Provider for AnthropicProvider {
                         continue;
                     }
                     OpenRouterOnlyRetry::Exhausted => {
+                        let recovery =
+                            crate::providers::recovery_from_response(&headers, &text);
                         return Err(ProxyError::OpenRouterProvidersExhausted {
                             status: 400,
                             body: text,
+                            recovery,
                         });
                     }
                     OpenRouterOnlyRetry::NoRetry => {
@@ -911,10 +919,11 @@ impl Provider for AnthropicProvider {
                     &text,
                 ));
             }
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: text,
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                text,
+                &headers,
+            ));
         }
     }
 }
@@ -1751,11 +1760,11 @@ mod tests {
 
         assert!(matches!(
             complete,
-            ProxyError::Upstream { status: 429, ref body } if body == "limited"
+            ProxyError::Upstream { status: 429, ref body, .. } if body == "limited"
         ));
         assert!(matches!(
             stream,
-            ProxyError::Upstream { status: 429, ref body } if body == "limited"
+            ProxyError::Upstream { status: 429, ref body, .. } if body == "limited"
         ));
     }
 
@@ -2152,7 +2161,7 @@ mod tests {
             .err()
             .expect("should fail");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -2216,7 +2225,7 @@ mod tests {
             .err()
             .expect("should fail");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -2348,7 +2357,7 @@ mod tests {
             .err()
             .expect("second 400 must surface as Err");
         let (status, body) = match err {
-            ProxyError::Upstream { status, body } => (status, body),
+            ProxyError::Upstream { status, body, .. } => (status, body),
             other => panic!("expected Upstream, got: {other:?}"),
         };
         assert_eq!(status, 400);
@@ -2474,7 +2483,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            ProxyError::Upstream { status: 400, ref body } if body.contains("model not found")
+            ProxyError::Upstream { status: 400, ref body, .. } if body.contains("model not found")
         ));
     }
 
@@ -2560,7 +2569,7 @@ mod tests {
             .expect("should fail");
         assert!(matches!(
             err,
-            ProxyError::Upstream { status: 400, ref body } if body == "plain text error"
+            ProxyError::Upstream { status: 400, ref body, .. } if body == "plain text error"
         ));
     }
 
@@ -4155,7 +4164,7 @@ mod tests {
             Ok(_) => panic!("expected the upstream 400 to surface"),
             Err(e) => e,
         };
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("max_tokens is too large"));
         });
@@ -4304,7 +4313,7 @@ mod tests {
             Ok(_) => panic!("expected the upstream 400 to surface"),
             Err(e) => e,
         };
-        expect_variant!(err, ProxyError::Upstream { status, body } => {
+        expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("unsupported value"));
         });
@@ -4710,7 +4719,7 @@ mod tests {
             Ok(_) => panic!("expected exhaustion"),
             Err(err) => err,
         };
-        expect_variant!(err, ProxyError::OpenRouterProvidersExhausted { status, body } => {
+        expect_variant!(err, ProxyError::OpenRouterProvidersExhausted { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("Provider returned error"));
         });

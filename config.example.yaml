@@ -225,6 +225,20 @@ server:
 # client version, and Copilot sends `GitHubCopilotChat/<version>` itself.
 
 # ───────────────────────────────────────────────────────────────────────
+# cooldown_max_backoff_seconds: exponential cooldown backoff cap
+# ───────────────────────────────────────────────────────────────────────
+# When an upstream error carries no explicit recovery time (Retry-After,
+# rate-limit reset headers, or a "resets in 4h 57m" style body), the
+# provider's cooldown doubles with each consecutive failure, starting from
+# the model's cooldown_seconds for 402/429 (or 5 seconds for 5xx and
+# transport failures), and stops growing at this cap. Explicit recovery
+# hints are used as given and are not truncated to this value.
+#
+# Default: 14400 (4 hours). Must be greater than 0.
+#
+# cooldown_max_backoff_seconds: 14400
+
+# ───────────────────────────────────────────────────────────────────────
 # usage_capacity: in-memory ring buffer size for /admin/usage
 # ───────────────────────────────────────────────────────────────────────
 # Every /v1/messages request — streaming and non-streaming — appends
@@ -501,8 +515,10 @@ providers:
     #                   llmproxy removes that slug from `only` and retries
     #                   here, keeping sort/zdr/allow_fallbacks/etc. intact.
     #                   Once every listed candidate has failed, the provider
-    #                   is benched for `cooldown_seconds` and the model
-    #                   chain advances; the next request starts from the
+    #                   is benched starting at `cooldown_seconds` (a recovery
+    #                   hint or exponential backoff up to
+    #                   `cooldown_max_backoff_seconds` can extend it) and the
+    #                   model chain advances; the next request starts from the
     #                   original `only` list again.
     #   sort          — price | throughput | latency | exacto, or
     #                   {by: <same>, partition: model|none}. When set,
@@ -593,8 +609,9 @@ providers:
     # avoid the 429 → cooldown → fallback cascade entirely instead of
     # reacting to it: a bursty client (parallel subagents + background
     # calls) waits a few hundred ms at the gate and the provider keeps
-    # serving, rather than the proxy eating a 429 and marking the
-    # provider down for `cooldown_seconds`.
+    # serving, rather than the proxy eating a 429 and entering a cooldown
+    # (starting at `cooldown_seconds`, extended by a recovery hint or
+    # exponential backoff).
     #
     # Three independent knobs (any combination; at least one required):
     #   rpm             — max requests in any rolling 60 s window
@@ -962,9 +979,14 @@ providers:
 #   fallback_chain          — ordered list of provider names tried when
 #                             the current one returns a cooldownable
 #                             error (429, 401, 408, 404, 5xx).
-#   cooldown_seconds        — TTL on the per-provider cooldown set after
-#                             a cooldownable error. Default: 300 (5 min).
-#                             After the TTL the provider is retried.
+#   cooldown_seconds        — baseline TTL for 402/429 and System One
+#                             403/451 cooldowns. Default: 300 (5 min).
+#                             Without an explicit recovery hint (Retry-After,
+#                             rate-limit reset headers, or error-body text)
+#                             the cooldown doubles with each consecutive
+#                             failure up to `cooldown_max_backoff_seconds`.
+#                             Other cooldownable errors start at 5 s;
+#                             400/404 model-unsupported stays fixed at 60 s.
 #   max_retries_per_provider — how many times to retry the same provider
 #                             (across cooldown cycles) before moving to
 #                             the next in the chain. Default: 2.

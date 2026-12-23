@@ -515,7 +515,7 @@ fn tool_result_to_responses_output(
     }
 
     if !dropped.is_empty() {
-        tracing::warn!(
+        tracing::debug!(
             kinds = ?dropped,
             "tool_result carried content the Responses function_call_output cannot express; dropped it"
         );
@@ -774,6 +774,7 @@ pub fn responses_to_anthropic_response(
             return Err(ProxyError::Upstream {
                 status: 502,
                 body: err_msg,
+                recovery: None,
             });
         }
         _ => None,
@@ -1879,7 +1880,7 @@ mod tests {
         let resp: ResponsesResponse = serde_json::from_value(raw).unwrap();
         let err = responses_to_anthropic_response(&resp, "gpt-5", "msg_f2").unwrap_err();
         match &err {
-            ProxyError::Upstream { status, body } => {
+            ProxyError::Upstream { status, body, .. } => {
                 assert_eq!(*status, 502);
                 assert!(body.contains("too fast"), "body: {body}");
             }

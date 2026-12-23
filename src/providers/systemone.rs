@@ -197,12 +197,14 @@ impl Provider for SystemOneProvider {
 
         let resp = rb.send().await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let bytes = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ProxyError::Upstream {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).to_string(),
-            });
+            return Err(crate::providers::upstream_error(
+                status.as_u16(),
+                String::from_utf8_lossy(&bytes).to_string(),
+                &headers,
+            ));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
             ProxyError::Internal(format!(
@@ -214,10 +216,11 @@ impl Provider for SystemOneProvider {
         // official success body has no `error` key, so this cannot reject a
         // valid response.
         if crate::openai::looks_like_error_envelope(&value) {
-            return Err(ProxyError::Upstream {
-                status: 400,
-                body: value.to_string(),
-            });
+            return Err(crate::providers::upstream_error(
+                400,
+                value.to_string(),
+                &headers,
+            ));
         }
         Ok(value)
     }
@@ -409,7 +412,7 @@ mod tests {
             .systemone_complete(&inbound(&raw, "judge"), &HashMap::new())
             .await
             .unwrap_err();
-        crate::expect_variant!(err, ProxyError::Upstream { status, body } => {
+        crate::expect_variant!(err, ProxyError::Upstream { status, body, .. } => {
             assert_eq!(status, 403);
             assert!(body.contains("RegionError"));
         });

@@ -136,6 +136,7 @@ impl Provider for TestProvider {
             CompleteBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "upstream failed".to_string(),
+                recovery: None,
             }),
             CompleteBehavior::UpstreamText(message) => Err(ProxyError::UpstreamText {
                 message: (*message).to_string(),
@@ -150,6 +151,7 @@ impl Provider for TestProvider {
                     Err(ProxyError::Upstream {
                         status: *status,
                         body: format!("planned fail #{n}"),
+                        recovery: None,
                     })
                 } else {
                     Ok(ProviderOutput::Json(json!({
@@ -195,6 +197,7 @@ impl Provider for TestProvider {
             StreamBehavior::Error(status) => Err(ProxyError::Upstream {
                 status,
                 body: "stream failed".to_string(),
+                recovery: None,
             }),
             StreamBehavior::ItemError => Ok(ProviderOutput::Stream(Box::new(stream::iter([Err(
                 ProxyError::Internal("stream item failed".to_string()),
@@ -204,6 +207,7 @@ impl Provider for TestProvider {
                     ProxyError::Upstream {
                         status: 502,
                         body: long_html_error().to_string(),
+                        recovery: None,
                     },
                 )]))))
             }
@@ -344,6 +348,8 @@ fn build_app_full_with_limit(
         }],
 
         usage_capacity: capacity,
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
     let cooldown = CooldownCache::new();
@@ -2045,6 +2051,8 @@ async fn list_models_aggregates_static_and_provider_discovered_models() {
         ],
 
         usage_capacity: 0,
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
     let cooldown = CooldownCache::new();
@@ -2192,6 +2200,8 @@ async fn list_models_collision_winner_follows_chain_order_deterministically() {
         }],
 
         usage_capacity: 0,
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
     let cooldown = CooldownCache::new();
@@ -2333,6 +2343,8 @@ async fn admin_models_lists_every_provider_without_dedup() {
         }],
 
         usage_capacity: 0,
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
     let cooldown = CooldownCache::new();
@@ -2453,6 +2465,8 @@ async fn admin_models_reports_fetch_failed_for_provider_without_catalog() {
         }],
 
         usage_capacity: 0,
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let config = Arc::new(config);
     let cooldown = CooldownCache::new();
@@ -3553,6 +3567,10 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
     // Manually build the app (build_app_with_usage hardcodes
     // max_retries_per_provider = 1) so primary gets 3 attempts:
     // 2 failures + 1 success.
+    //
+    // The failures must be transient: a quota-class failure (402/429 or an
+    // error with an explicit recovery hint) is benched instead of being
+    // retried in place, so it would never reach the third attempt.
     let counter = Arc::new(AtomicU32::new(0));
     let mut providers = HashMap::new();
     providers.insert(
@@ -3560,7 +3578,7 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
         Arc::new(TestProvider {
             name: "primary".into(),
             complete: CompleteBehavior::FailThenSucceed {
-                status: 429,
+                status: 503,
                 fail_count: 2,
                 counter: counter.clone(),
             },
@@ -3605,6 +3623,8 @@ async fn admin_usage_excludes_serving_provider_from_failed_providers_on_retry() 
             max_retries_total: 3,
         }],
         usage_capacity: usage.capacity(),
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let cfg = Arc::new(cfg);
     let cooldown = CooldownCache::new();
@@ -3738,6 +3758,8 @@ async fn admin_usage_keeps_fallback_failures_when_serving_provider_is_different(
             max_retries_total: 2,
         }],
         usage_capacity: usage.capacity(),
+
+        cooldown_max_backoff_seconds: llmproxy::config::default_cooldown_max_backoff_seconds(),
     };
     let cfg = Arc::new(cfg);
     let cooldown = CooldownCache::new();
@@ -4707,6 +4729,7 @@ impl Provider for ResponsesProvider {
             ResponsesBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "responses upstream failed".to_string(),
+                recovery: None,
             }),
         }
     }
@@ -4737,6 +4760,7 @@ impl Provider for ResponsesProvider {
             ResponsesBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "responses upstream failed".to_string(),
+                recovery: None,
             }),
         }
     }
@@ -5437,6 +5461,7 @@ impl Provider for ChatProvider {
             ChatBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "chat upstream failed".to_string(),
+                recovery: None,
             }),
             ChatBehavior::ProtocolSkip => Err(ProxyError::ChatProtocolUnsupported),
         }
@@ -5461,6 +5486,7 @@ impl Provider for ChatProvider {
             ChatBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "chat upstream failed".to_string(),
+                recovery: None,
             }),
             ChatBehavior::ProtocolSkip => Err(ProxyError::ChatProtocolUnsupported),
         }
@@ -6055,10 +6081,12 @@ impl Provider for SystemOneTestProvider {
             SystemOneBehavior::Error(status) => Err(ProxyError::Upstream {
                 status: *status,
                 body: "systemone upstream failed".to_string(),
+                recovery: None,
             }),
             SystemOneBehavior::ErrorBody(status, body) => Err(ProxyError::Upstream {
                 status: *status,
                 body: body.clone(),
+                recovery: None,
             }),
             SystemOneBehavior::ProtocolSkip => Err(ProxyError::SystemOneProtocolUnsupported),
         }
