@@ -24,6 +24,32 @@ fn not_convertible(detail: impl Into<String>) -> ProxyError {
     }
 }
 
+/// Anthropic Messages accepts temperatures in `0.0..=1.0`; values outside
+/// that range have no equivalent.
+pub(crate) fn anthropic_temperature(temperature: Option<f32>) -> Result<Option<f32>> {
+    match temperature {
+        Some(t) if !(0.0..=1.0).contains(&t) => Err(not_convertible(format!(
+            "temperature {t} is outside Anthropic Messages' 0..=1 range"
+        ))),
+        other => Ok(other),
+    }
+}
+
+/// Map an OpenAI-style reasoning effort onto Anthropic's effort
+/// vocabulary. `none` disables effort; `minimal` is Anthropic `low`.
+pub(crate) fn anthropic_reasoning_effort(effort: Option<&str>) -> Result<Option<String>> {
+    match effort {
+        None | Some("none") => Ok(None),
+        Some("minimal") => Ok(Some("low".to_string())),
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+            Ok(Some(level.to_string()))
+        }
+        Some(other) => Err(not_convertible(format!(
+            "unsupported reasoning effort '{other}'"
+        ))),
+    }
+}
+
 /// Convert a decoded Chat Completions request into an Anthropic Messages
 /// request.
 ///
@@ -37,6 +63,13 @@ pub fn chat_to_anthropic_request(
         return Err(not_convertible(
             "n > 1 (Anthropic Messages returns exactly one choice)",
         ));
+    }
+    for field in ["functions", "function_call"] {
+        if body.extra.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(not_convertible(format!(
+                "legacy Chat `{field}` field has no Anthropic Messages equivalent; use `tools`/`tool_choice`"
+            )));
+        }
     }
 
     let mut system_text: Vec<String> = Vec::new();
@@ -97,6 +130,11 @@ pub fn chat_to_anthropic_request(
     let tools = convert_tools(body)?;
     let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
     let tool_choice = convert_tool_choice(body, has_tools);
+    // Temperature validation happens in the Anthropic provider's
+    // `build_body`, not here: Chat and Responses share this hub, and a
+    // value above 1.0 is legal for the Responses target.
+    let temperature = body.temperature;
+    let reasoning_disabled = body.reasoning_effort.as_deref() == Some("none");
 
     let system = if system_text.is_empty() {
         None
@@ -114,7 +152,7 @@ pub fn chat_to_anthropic_request(
     };
 
     let mut output_config = OutputConfig {
-        effort: body.reasoning_effort.clone(),
+        effort: anthropic_reasoning_effort(body.reasoning_effort.as_deref())?,
         format: None,
         verbosity: body
             .extra
@@ -173,12 +211,16 @@ pub fn chat_to_anthropic_request(
         }
     }
 
+    let output_limit = body.output_limit()?;
+
     Ok(MessagesRequest {
         model: body.model.clone(),
         messages,
-        max_tokens: body.output_limit()?.unwrap_or_else(default_max_tokens),
+        max_tokens: output_limit.unwrap_or_else(default_max_tokens),
+        max_tokens_defaulted: output_limit.is_none(),
+        reasoning_disabled,
         system,
-        temperature: body.temperature,
+        temperature,
         top_p: body.top_p,
         top_k: None,
         stop_sequences: stop_sequences(body.stop.as_ref())?,
@@ -435,12 +477,17 @@ fn assistant_blocks(message: &ChatInboundMessage) -> Result<Vec<ContentBlock>> {
             let arguments = function
                 .get("arguments")
                 .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let input: Value = serde_json::from_str(arguments).map_err(|e| {
-                not_convertible(format!(
-                    "tool call '{name}' has arguments that are not valid JSON: {e}"
-                ))
-            })?;
+                .map(str::trim)
+                .unwrap_or("");
+            let input: Value = if arguments.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(arguments).map_err(|e| {
+                    not_convertible(format!(
+                        "tool call '{name}' has arguments that are not valid JSON: {e}"
+                    ))
+                })?
+            };
             out.push(ContentBlock::ToolUse {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -515,17 +562,21 @@ pub(crate) fn image_block(url: &str) -> Result<ContentBlock> {
                 kind: "base64".to_string(),
                 media_type: media_type.to_string(),
                 data: data.to_string(),
+                url: None,
             },
             cache_control: None,
         });
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        // Anthropic's image source has a URL form that our typed
-        // `ImageSource` does not model; `Unknown` round-trips it verbatim.
-        return Ok(ContentBlock::Unknown(json!({
-            "type": "image",
-            "source": {"type": "url", "url": url}
-        })));
+        return Ok(ContentBlock::Image {
+            source: ImageSource {
+                kind: "url".to_string(),
+                media_type: String::new(),
+                data: String::new(),
+                url: Some(url.to_string()),
+            },
+            cache_control: None,
+        });
     }
     Err(not_convertible(format!(
         "image URL '{url}' is neither a data: URL nor an http(s) URL"
@@ -550,11 +601,28 @@ pub(crate) fn file_block(file: &Value) -> Result<ContentBlock> {
                 .next()
                 .filter(|m| !m.is_empty())
                 .ok_or_else(|| not_convertible("file data URL without a media type"))?;
+            if !meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+                return Err(not_convertible(
+                    "non-base64 file data URL cannot be an Anthropic document source",
+                ));
+            }
             json!({"type": "base64", "media_type": media_type, "data": payload})
         } else if data.starts_with("http://") || data.starts_with("https://") {
             json!({"type": "url", "url": data})
         } else {
-            json!({"type": "text", "media_type": "text/plain", "data": data})
+            // A bare `file_data` value is base64-encoded bytes, not text.
+            let media_type = file
+                .get("media_type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    file.get("mime_type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| infer_file_media_type(filename.as_deref()).to_string());
+            json!({"type": "base64", "media_type": media_type, "data": data})
         }
     } else if let Some(url) = file_url {
         json!({"type": "url", "url": url})
@@ -576,6 +644,38 @@ pub(crate) fn file_block(file: &Value) -> Result<ContentBlock> {
     })
 }
 
+/// Infer a document media type from a filename extension (case-insensitive),
+/// falling back to `application/octet-stream` when unknown.
+fn infer_file_media_type(filename: Option<&str>) -> &'static str {
+    let ext = filename
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("txt" | "text") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("md" | "markdown") => "text/markdown",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("doc") => "application/msword",
+        Some("docx") => {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        }
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        }
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
 fn convert_tools(body: &ChatInboundBody) -> Result<Option<Vec<Tool>>> {
     let mut out = Vec::new();
     if let Some(tools) = &body.tools {
@@ -595,6 +695,15 @@ fn convert_tools(body: &ChatInboundBody) -> Result<Option<Vec<Tool>>> {
                             "dropping tool strict flag: Anthropic Messages has no equivalent"
                         );
                     }
+                    let input_schema = match function.get("parameters") {
+                        None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
+                        Some(v) if v.is_object() => v.clone(),
+                        Some(_) => {
+                            return Err(not_convertible(format!(
+                                "function tool '{name}' parameters must be a JSON schema object"
+                            )));
+                        }
+                    };
                     out.push(Tool {
                         name: name.to_string(),
                         description: function
@@ -602,10 +711,7 @@ fn convert_tools(body: &ChatInboundBody) -> Result<Option<Vec<Tool>>> {
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         kind: None,
-                        input_schema: function
-                            .get("parameters")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                        input_schema,
                         extra: HashMap::new(),
                     });
                 }
@@ -651,17 +757,26 @@ fn convert_tool_choice(body: &ChatInboundBody, has_tools: bool) -> Option<ToolCh
         return None;
     }
     let disable_parallel = (body.parallel_tool_calls == Some(false)).then_some(true);
-    match body.tool_choice.as_ref()? {
-        Value::String(choice) => match choice.as_str() {
-            "auto" => Some(ToolChoice::Auto),
+    match body.tool_choice.as_ref() {
+        None | Some(Value::Null) => disable_parallel.map(|disable_parallel_tool_use| {
+            ToolChoice::Auto {
+                disable_parallel_tool_use: Some(disable_parallel_tool_use),
+            }
+        }),
+        Some(Value::String(choice)) => match choice.as_str() {
+            "auto" => Some(ToolChoice::Auto {
+                disable_parallel_tool_use: disable_parallel,
+            }),
             "none" => Some(ToolChoice::None),
-            "required" => Some(ToolChoice::Any),
+            "required" => Some(ToolChoice::Any {
+                disable_parallel_tool_use: disable_parallel,
+            }),
             other => {
                 tracing::debug!(choice = other, "dropping unknown Chat tool_choice");
                 None
             }
         },
-        Value::Object(obj) => {
+        Some(Value::Object(obj)) => {
             let name = obj
                 .get("function")
                 .and_then(|f| f.get("name"))
@@ -690,12 +805,7 @@ fn response_format_to_anthropic(format: Option<&Value>) -> Result<Option<Value>>
                 .ok_or_else(|| not_convertible("json_schema response_format without a schema"))?;
             Ok(Some(json!({"type": "json_schema", "schema": schema})))
         }
-        Some("json_object") => {
-            tracing::debug!(
-                "dropping response_format json_object: Anthropic requires a JSON schema"
-            );
-            Ok(None)
-        }
+        Some("json_object") => Ok(Some(json!({"type": "json_object"}))),
         Some("text") | None => Ok(None),
         Some(other) => Err(not_convertible(format!(
             "response_format type '{other}' has no Anthropic Messages representation"
@@ -745,7 +855,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(req.model, "m");
-        assert_eq!(req.max_tokens, 1024);
+        assert_eq!(req.max_tokens, 4096);
         assert_eq!(req.client_session.as_deref(), Some("session-1"));
         assert!(matches!(req.system, Some(SystemPrompt::Blocks(ref b)) if b[0].text == "be brief"));
         assert_eq!(req.messages.len(), 3);
@@ -832,6 +942,335 @@ mod tests {
         let err = convert(json!({
             "model": "m",
             "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+    }
+
+    #[test]
+    fn maps_http_image_url_to_typed_url_source() {
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        let MessageContent::Blocks(blocks) = &req.messages[0].content else {
+            panic!("expected blocks");
+        };
+        let ContentBlock::Image { source, .. } = &blocks[0] else {
+            panic!("expected typed image block");
+        };
+        assert_eq!(source.kind, "url");
+        assert_eq!(source.url.as_deref(), Some("https://example.com/a.png"));
+        let value = serde_json::to_value(&blocks[0]).unwrap();
+        assert_eq!(
+            value["source"],
+            json!({"type": "url", "url": "https://example.com/a.png"})
+        );
+        assert!(value["source"].get("media_type").is_none());
+        assert!(value["source"].get("data").is_none());
+    }
+
+    #[test]
+    fn maps_empty_tool_call_arguments_to_empty_object() {
+        for arguments in ["", "   "] {
+            let req = convert(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "call it"},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "t1", "type": "function", "function": {"name": "f", "arguments": arguments}}
+                    ]}
+                ]
+            }))
+            .unwrap();
+            assert!(matches!(
+                req.messages[1].content,
+                MessageContent::Blocks(ref b)
+                    if matches!(&b[0], ContentBlock::ToolUse { input, .. } if *input == json!({}))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_functions_and_function_call() {
+        let err = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "functions": [{"name": "f", "parameters": {"type": "object"}}]
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ProxyError::RequestNotConvertible { detail } if detail.contains("functions")
+        ));
+
+        let err = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "function_call": "auto"
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ProxyError::RequestNotConvertible { detail } if detail.contains("function_call")
+        ));
+
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "function_call": null
+        }))
+        .unwrap();
+        assert_eq!(req.model, "m");
+    }
+
+    #[test]
+    fn maps_json_object_response_format() {
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.format.as_ref()),
+            Some(&json!({"type": "json_object"}))
+        );
+    }
+
+    #[test]
+    fn preserves_parallel_tool_calls_false_across_tool_choice_shapes() {
+        for (tool_choice, expected_type) in [
+            (None, "auto"),
+            (Some(json!("auto")), "auto"),
+            (Some(json!("required")), "any"),
+            (Some(json!({"type": "function", "function": {"name": "f"}})), "tool"),
+        ] {
+            let mut raw = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+                "parallel_tool_calls": false
+            });
+            if let Some(choice) = tool_choice {
+                raw["tool_choice"] = choice;
+            }
+            let req = convert(raw).unwrap();
+            let choice = req.tool_choice.as_ref().expect("tool_choice preserved");
+            assert_eq!(choice.disable_parallel_tool_use(), Some(true));
+            assert_eq!(serde_json::to_value(choice).unwrap()["type"], expected_type);
+
+            let responses =
+                crate::conversion::anthropic_to_responses_request(&req, &Default::default())
+                    .unwrap();
+            assert_eq!(responses.parallel_tool_calls, Some(false));
+            let chat = crate::conversion::anthropic_to_openai_request(
+                &req,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(chat.parallel_tool_calls, Some(false));
+        }
+
+        // Without parallel_tool_calls=false the field stays off the wire.
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        assert_eq!(req.tool_choice.as_ref().unwrap().disable_parallel_tool_use(), None);
+        assert_eq!(
+            serde_json::to_value(req.tool_choice.as_ref().unwrap()).unwrap(),
+            json!({"type": "auto"})
+        );
+    }
+
+    #[test]
+    fn maps_raw_base64_file_data_and_infers_media_type() {
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "report.PDF", "file_data": "JVBERi0="}}
+            ]}]
+        }))
+        .unwrap();
+        let MessageContent::Blocks(blocks) = &req.messages[0].content else {
+            panic!("expected blocks");
+        };
+        let ContentBlock::Document { source, .. } = &blocks[0] else {
+            panic!("expected document block");
+        };
+        assert_eq!(
+            *source,
+            json!({"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="})
+        );
+
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "blob-without-extension", "file_data": "AAAA"}}
+            ]}]
+        }))
+        .unwrap();
+        let MessageContent::Blocks(blocks) = &req.messages[0].content else {
+            panic!("expected blocks");
+        };
+        let ContentBlock::Document { source, .. } = &blocks[0] else {
+            panic!("expected document block");
+        };
+        assert_eq!(
+            *source,
+            json!({"type": "base64", "media_type": "application/octet-stream", "data": "AAAA"})
+        );
+
+        // The `base64` flag is matched case-insensitively.
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {
+                    "filename": "a.bin",
+                    "file_data": "data:application/pdf;BASE64,PDF"
+                }}
+            ]}]
+        }))
+        .unwrap();
+        let MessageContent::Blocks(blocks) = &req.messages[0].content else {
+            panic!("expected blocks");
+        };
+        let ContentBlock::Document { source, .. } = &blocks[0] else {
+            panic!("expected document block");
+        };
+        assert_eq!(
+            *source,
+            json!({"type": "base64", "media_type": "application/pdf", "data": "PDF"})
+        );
+    }
+
+    #[test]
+    fn rejects_non_base64_file_data_url() {
+        let err = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf,not-base64"}}
+            ]}]
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+    }
+
+    #[test]
+    fn defaulted_max_tokens_is_not_forwarded_as_responses_output_limit() {
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(req.max_tokens, 4096);
+        assert!(req.max_tokens_defaulted);
+        let responses =
+            crate::conversion::anthropic_to_responses_request(&req, &Default::default()).unwrap();
+        assert_eq!(responses.max_output_tokens, None);
+
+        // Anthropic wire still carries the default.
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["max_tokens"], 4096);
+
+        let explicit = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 3
+        }))
+        .unwrap();
+        assert!(!explicit.max_tokens_defaulted);
+        let responses =
+            crate::conversion::anthropic_to_responses_request(&explicit, &Default::default())
+                .unwrap();
+        assert_eq!(responses.max_output_tokens, Some(16));
+    }
+
+    #[test]
+    fn function_tool_parameters_must_be_schema_object() {
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": null}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            req.tools.as_ref().unwrap()[0].input_schema,
+            json!({"type": "object", "properties": {}})
+        );
+
+        let err = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": "bad"}}]
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+    }
+
+    #[test]
+    fn validates_temperature_and_maps_reasoning_effort() {
+        // Chat's temperature range is wider than Anthropic's; the hub keeps
+        // the value and the Anthropic provider rejects it only when that
+        // dialect is actually targeted.
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 1.5
+        }))
+        .unwrap();
+        assert_eq!(req.temperature, Some(1.5));
+
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "reasoning_effort": "minimal"
+        }))
+        .unwrap();
+        assert_eq!(req.temperature, Some(0.7));
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.effort.as_deref()),
+            Some("low")
+        );
+
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none"
+        }))
+        .unwrap();
+        assert!(req.output_config.is_none());
+        assert!(req.reasoning_disabled);
+        let responses =
+            crate::conversion::anthropic_to_responses_request(&req, &Default::default()).unwrap();
+        let reasoning = responses.reasoning.expect("reasoning config");
+        assert_eq!(reasoning.effort.as_deref(), Some("none"));
+        assert!(reasoning.summary.is_none());
+
+        let req = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "xhigh"
+        }))
+        .unwrap();
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.effort.as_deref()),
+            Some("xhigh")
+        );
+
+        let err = convert(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "turbo"
         }))
         .unwrap_err();
         assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));

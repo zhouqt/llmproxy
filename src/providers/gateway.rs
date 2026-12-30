@@ -348,11 +348,14 @@ impl Provider for GatewayProvider {
 
 
 /// Errors that mean "this dialect could not encode the request", not "the
-/// upstream failed". Only these advance to the next gateway side.
+/// upstream failed". Only these advance to the next gateway side. Schema
+/// strictification failures (e.g. an unresolvable `$ref`) are conversion
+/// skips too, not upstream failures.
 fn should_try_next(err: &ProxyError) -> bool {
     matches!(
         err,
         ProxyError::RequestNotConvertible { .. }
+            | ProxyError::Schema(_)
             | ProxyError::ResponsesProtocolUnsupported
             | ProxyError::ChatProtocolUnsupported
     )
@@ -1397,5 +1400,18 @@ models:
             seen[0], seen[1],
             "one provider must carry one stable id on every side"
         );
+    }
+
+    #[test]
+    fn schema_errors_are_conversion_skips() {
+        let err = ProxyError::Schema(crate::conversion::util::SchemaError {
+            message: "strictify_schema: external $ref not supported".into(),
+        });
+        assert!(should_try_next(&err));
+        assert!(!should_try_next(&ProxyError::Upstream {
+            status: 500,
+            body: "x".into(),
+            recovery: None,
+        }));
     }
 }

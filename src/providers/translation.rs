@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::anthropic::StreamEvent;
 use crate::conversion::{
-    encode_chat_chunk, encode_responses_event, AnthropicToChatTranslator,
+    encode_chat_chunk, encode_responses_event, make_message_id, AnthropicToChatTranslator,
     ResponsesFromChatTranslator,
 };
 use crate::conversion::responses_stream::{is_terminal_event, ResponsesStreamTranslator};
@@ -32,19 +32,20 @@ pub(crate) struct AnthropicToClientPipeline {
 }
 
 impl AnthropicToClientPipeline {
-    pub(crate) fn chat() -> Self {
+    pub(crate) fn chat(model: impl Into<String>) -> Self {
         Self {
-            chat: AnthropicToChatTranslator::new(),
+            chat: AnthropicToChatTranslator::with_model(model),
             responses: None,
             output: Output::Chat,
             done: false,
         }
     }
 
-    pub(crate) fn responses() -> Self {
+    pub(crate) fn responses(model: impl Into<String>) -> Self {
+        let model = model.into();
         Self {
-            chat: AnthropicToChatTranslator::new(),
-            responses: Some(ResponsesFromChatTranslator::new(String::new())),
+            chat: AnthropicToChatTranslator::with_model(model.clone()),
+            responses: Some(ResponsesFromChatTranslator::new(model)),
             output: Output::Responses,
             done: false,
         }
@@ -152,10 +153,11 @@ pub(crate) struct ResponsesToChatPipeline {
 }
 
 impl ResponsesToChatPipeline {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(model: impl Into<String>) -> Self {
+        let model = model.into();
         Self {
-            responses: ResponsesStreamTranslator::new(String::new(), String::new()),
-            chat: AnthropicToChatTranslator::new(),
+            responses: ResponsesStreamTranslator::new(make_message_id(), model.clone()),
+            chat: AnthropicToChatTranslator::with_model(model),
             done: false,
         }
     }
@@ -239,5 +241,79 @@ impl AnthropicSsePipeline for ResponsesToChatPipeline {
         let events = self.responses.finalize();
         let _ = self.feed_anthropic(out, events);
         self.finish(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joined(out: &VecDeque<Bytes>) -> String {
+        out.iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn chat_pipeline_uses_requested_model() {
+        let mut pipeline = AnthropicToClientPipeline::chat("requested-model");
+        let mut out = VecDeque::new();
+        for payload in [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"upstream-model","content":[],"usage":{"input_tokens":2,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            if matches!(pipeline.on_data(payload, &mut out), SseStep::Stop) {
+                break;
+            }
+        }
+        let text = joined(&out);
+        assert!(text.contains("\"model\":\"requested-model\""), "{text}");
+        assert!(!text.contains("upstream-model"), "{text}");
+        assert!(text.contains("\"content\":\"hi\""), "{text}");
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    }
+
+    #[test]
+    fn responses_pipeline_uses_requested_model_and_nonempty_id() {
+        let mut pipeline = AnthropicToClientPipeline::responses("requested-model");
+        let mut out = VecDeque::new();
+        for payload in [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"upstream-model","content":[],"usage":{"input_tokens":2,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            if matches!(pipeline.on_data(payload, &mut out), SseStep::Stop) {
+                break;
+            }
+        }
+        let text = joined(&out);
+        assert!(text.contains("\"model\":\"requested-model\""), "{text}");
+        assert!(text.contains("\"id\":\"resp_msg_1\""), "{text}");
+        assert!(!text.contains("malformed Anthropic SSE"), "{text}");
+    }
+
+    #[test]
+    fn responses_to_chat_pipeline_uses_requested_model() {
+        let mut pipeline = ResponsesToChatPipeline::new("requested-model");
+        let mut out = VecDeque::new();
+        for payload in [
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"","object":"response","model":""}}"#,
+            r#"{"type":"response.completed","sequence_number":1,"response":{"id":"","object":"response","model":"","status":"completed"}}"#,
+        ] {
+            if matches!(pipeline.on_data(payload, &mut out), SseStep::Stop) {
+                break;
+            }
+        }
+        let text = joined(&out);
+        assert!(text.contains("\"model\":\"requested-model\""), "{text}");
+        assert!(text.contains("\"id\":\"msg_"), "{text}");
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
     }
 }

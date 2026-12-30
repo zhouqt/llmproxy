@@ -13,7 +13,9 @@ use crate::anthropic::{
     default_max_tokens, ContentBlock, Message, MessageContent, MessagesRequest, Metadata,
     OutputConfig, SystemBlock, SystemPrompt, Tool, ToolChoice, ToolResultContent,
 };
-use crate::conversion::chat_to_anthropic::image_block;
+use crate::conversion::chat_to_anthropic::{
+    anthropic_reasoning_effort, anthropic_temperature, image_block,
+};
 use crate::error::{ProxyError, Result};
 use crate::responses::{
     KnownInputItem, KnownInputPart, ReasoningTextContent, ResponseInputContent, ResponseInputItem,
@@ -28,7 +30,11 @@ fn not_convertible(detail: impl Into<String>) -> ProxyError {
 
 /// Convert a typed Responses request into an Anthropic Messages request.
 pub fn responses_to_anthropic_request(req: &ResponsesRequest) -> Result<MessagesRequest> {
-    if req.extra.get("previous_response_id").is_some() {
+    if req
+        .extra
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+    {
         return Err(not_convertible(
             "previous_response_id requires server-side conversation state that this proxy does not keep",
         ));
@@ -43,7 +49,7 @@ pub fn responses_to_anthropic_request(req: &ResponsesRequest) -> Result<Messages
             "background responses have no synchronous Anthropic Messages equivalent",
         ));
     }
-    if req.extra.get("conversation").is_some() {
+    if req.extra.get("conversation").is_some_and(|v| !v.is_null()) {
         return Err(not_convertible(
             "conversation references require server-side state that this proxy does not keep",
         ));
@@ -102,11 +108,16 @@ pub fn responses_to_anthropic_request(req: &ResponsesRequest) -> Result<Messages
                     arguments,
                 } => {
                     saw_conversation = true;
-                    let input: Value = serde_json::from_str(&arguments).map_err(|e| {
-                        not_convertible(format!(
-                            "function call '{name}' has arguments that are not valid JSON: {e}"
-                        ))
-                    })?;
+                    let arguments = arguments.trim();
+                    let input: Value = if arguments.is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(arguments).map_err(|e| {
+                            not_convertible(format!(
+                                "function call '{name}' has arguments that are not valid JSON: {e}"
+                            ))
+                        })?
+                    };
                     push_blocks(
                         &mut messages,
                         "assistant",
@@ -172,10 +183,13 @@ pub fn responses_to_anthropic_request(req: &ResponsesRequest) -> Result<Messages
 
     let tools = convert_tools(req)?;
     let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
-    let tool_choice = convert_tool_choice(req, has_tools);
+    let tool_choice = convert_tool_choice(req, has_tools)?;
+    let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    let reasoning_disabled = reasoning_effort == Some("none");
+    let max_tokens_defaulted = req.max_output_tokens.is_none();
 
     let mut output_config = OutputConfig {
-        effort: req.reasoning.as_ref().and_then(|r| r.effort.clone()),
+        effort: anthropic_reasoning_effort(reasoning_effort)?,
         format: None,
         verbosity: None,
     };
@@ -232,8 +246,10 @@ pub fn responses_to_anthropic_request(req: &ResponsesRequest) -> Result<Messages
         model: req.model.clone(),
         messages,
         max_tokens: req.max_output_tokens.unwrap_or_else(default_max_tokens),
+        max_tokens_defaulted,
+        reasoning_disabled,
         system,
-        temperature: req.temperature,
+        temperature: anthropic_temperature(req.temperature)?,
         top_p: req.top_p,
         top_k: None,
         stop_sequences: None,
@@ -395,6 +411,11 @@ fn tool_output_part(part: &Value) -> Result<Value> {
                 .ok_or_else(|| not_convertible("tool output image without a URL"))?;
             serde_json::to_value(image_block(url)?).map_err(Into::into)
         }
+        "input_file" | "file" => {
+            let file = part.get("file").unwrap_or(part);
+            serde_json::to_value(crate::conversion::chat_to_anthropic::file_block(file)?)
+                .map_err(Into::into)
+        }
         other => Err(not_convertible(format!(
             "tool output part '{other}' has no Anthropic tool-result representation"
         ))),
@@ -430,13 +451,20 @@ fn convert_tools(req: &ResponsesRequest) -> Result<Option<Vec<Tool>>> {
                         "dropping tool strict flag: Anthropic Messages has no equivalent"
                     );
                 }
+                let input_schema = match parameters {
+                    None | Some(Value::Null) => json!({"type": "object", "properties": {}}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        return Err(not_convertible(format!(
+                            "function tool '{name}' parameters must be a JSON schema object"
+                        )));
+                    }
+                };
                 out.push(Tool {
                     name: name.clone(),
                     description: description.clone(),
                     kind: None,
-                    input_schema: parameters
-                        .clone()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    input_schema,
                     extra: HashMap::new(),
                 });
             }
@@ -475,35 +503,58 @@ fn convert_tools(req: &ResponsesRequest) -> Result<Option<Vec<Tool>>> {
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-fn convert_tool_choice(req: &ResponsesRequest, has_tools: bool) -> Option<ToolChoice> {
+fn convert_tool_choice(req: &ResponsesRequest, has_tools: bool) -> Result<Option<ToolChoice>> {
     if !has_tools {
-        return None;
+        return Ok(None);
     }
     let disable_parallel = (req.parallel_tool_calls == Some(false)).then_some(true);
-    let choice = req.tool_choice.as_ref()?;
-    match choice {
-        Value::String(choice) => match choice.as_str() {
-            "auto" => Some(ToolChoice::Auto),
-            "none" => Some(ToolChoice::None),
-            "required" => Some(ToolChoice::Any),
-            other => {
-                tracing::debug!(choice = other, "dropping unknown Responses tool_choice");
-                None
+    let default_auto = || {
+        disable_parallel.map(|disable_parallel_tool_use| {
+            ToolChoice::Auto {
+                disable_parallel_tool_use: Some(disable_parallel_tool_use),
             }
+        })
+    };
+    let Some(choice) = req.tool_choice.as_ref() else {
+        return Ok(default_auto());
+    };
+    match choice {
+        Value::Null => Ok(default_auto()),
+        Value::String(choice) => match choice.as_str() {
+            "auto" => Ok(Some(ToolChoice::Auto {
+                disable_parallel_tool_use: disable_parallel,
+            })),
+            "none" => Ok(Some(ToolChoice::None)),
+            "required" => Ok(Some(ToolChoice::Any {
+                disable_parallel_tool_use: disable_parallel,
+            })),
+            other => Err(not_convertible(format!(
+                "unsupported Responses tool_choice '{other}'"
+            ))),
         },
         Value::Object(obj) => {
             let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
             let name = match kind {
-                "function" => obj.get("name").and_then(Value::as_str),
                 "web_search" | "web_search_preview" => Some("web_search"),
-                _ => obj.get("name").and_then(Value::as_str),
-            }?;
-            Some(ToolChoice::Tool {
+                _ => obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        obj.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    }),
+            };
+            let name = name
+                .ok_or_else(|| not_convertible("tool_choice object without a function name"))?;
+            Ok(Some(ToolChoice::Tool {
                 name: name.to_string(),
                 disable_parallel_tool_use: disable_parallel,
-            })
+            }))
         }
-        _ => None,
+        _ => Err(not_convertible("tool_choice must be a string or an object")),
     }
 }
 
@@ -517,15 +568,327 @@ fn responses_format_to_anthropic(format: &Value) -> Result<Option<Value>> {
                 .ok_or_else(|| not_convertible("json_schema text format without a schema"))?;
             Ok(Some(json!({"type": "json_schema", "schema": schema})))
         }
-        Some("json_object") => {
-            tracing::debug!(
-                "dropping text.format json_object: Anthropic requires a JSON schema"
-            );
-            Ok(None)
-        }
+        Some("json_object") => Ok(Some(json!({"type": "json_object"}))),
         Some("text") | None => Ok(None),
         Some(other) => Err(not_convertible(format!(
             "text.format type '{other}' has no Anthropic Messages representation"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anthropic::MessageContent;
+
+    fn convert(raw: Value) -> Result<MessagesRequest> {
+        let req: ResponsesRequest = serde_json::from_value(raw).expect("valid Responses request");
+        responses_to_anthropic_request(&req)
+    }
+
+    #[test]
+    fn defaults_max_tokens_when_max_output_tokens_is_omitted() {
+        let req = convert(json!({"model": "m", "input": "hi"})).unwrap();
+        assert_eq!(req.max_tokens, 4096);
+        assert!(req.max_tokens_defaulted);
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "max_output_tokens": 128
+        }))
+        .unwrap();
+        assert_eq!(req.max_tokens, 128);
+        assert!(!req.max_tokens_defaulted);
+    }
+
+    #[test]
+    fn empty_function_call_arguments_map_to_empty_object() {
+        let req = convert(json!({
+            "model": "m",
+            "input": [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": ""}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            &req.messages[0].content,
+            MessageContent::Blocks(blocks)
+                if matches!(&blocks[0], ContentBlock::ToolUse { input, .. } if *input == json!({}))
+        ));
+    }
+
+    #[test]
+    fn maps_responses_tool_choice_objects() {
+        let function_tool = json!({
+            "type": "function",
+            "name": "f",
+            "parameters": {"type": "object"}
+        });
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [function_tool],
+            "tool_choice": {"type": "function", "function": {"name": "f"}}
+        }))
+        .unwrap();
+        assert!(matches!(
+            req.tool_choice,
+            Some(ToolChoice::Tool { ref name, .. }) if name == "f"
+        ));
+
+        let function_tool = json!({
+            "type": "function",
+            "name": "f",
+            "parameters": {"type": "object"}
+        });
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [function_tool],
+            "tool_choice": {"type": "function", "name": "f"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            req.tool_choice,
+            Some(ToolChoice::Tool { ref name, .. }) if name == "f"
+        ));
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": {"type": "web_search"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            req.tool_choice,
+            Some(ToolChoice::Tool { ref name, .. }) if name == "web_search"
+        ));
+
+        for choice in [json!("bogus"), json!({"type": "function"}), json!(42)] {
+            let err = convert(json!({
+                "model": "m",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+                "tool_choice": choice.clone()
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err, ProxyError::RequestNotConvertible { .. }),
+                "unexpected error for {choice}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_null_or_empty_stateful_fields_and_rejects_real_ones() {
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "previous_response_id": null,
+            "conversation": null
+        }))
+        .unwrap();
+        assert_eq!(req.model, "m");
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "previous_response_id": ""
+        }))
+        .unwrap();
+        assert_eq!(req.model, "m");
+
+        let err = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "previous_response_id": "resp_1"
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+
+        let err = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "conversation": {"id": "conv_1"}
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+    }
+
+    #[test]
+    fn function_tool_parameters_must_be_schema_object() {
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{"type": "function", "name": "f", "parameters": null}]
+        }))
+        .unwrap();
+        assert_eq!(
+            req.tools.as_ref().unwrap()[0].input_schema,
+            json!({"type": "object", "properties": {}})
+        );
+
+        let err = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{"type": "function", "name": "f", "parameters": "bad"}]
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+    }
+
+    #[test]
+    fn maps_json_object_text_format() {
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "text": {"format": {"type": "json_object"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.format.as_ref()),
+            Some(&json!({"type": "json_object"}))
+        );
+    }
+
+    #[test]
+    fn preserves_parallel_tool_calls_false_across_tool_choice_shapes() {
+        for (tool_choice, expected_type) in [
+            (None, "auto"),
+            (Some(json!("auto")), "auto"),
+            (Some(json!("required")), "any"),
+            (Some(json!({"type": "function", "name": "f"})), "tool"),
+        ] {
+            let mut raw = json!({
+                "model": "m",
+                "input": "hi",
+                "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+                "parallel_tool_calls": false
+            });
+            if let Some(choice) = tool_choice {
+                raw["tool_choice"] = choice;
+            }
+            let req = convert(raw).unwrap();
+            let choice = req.tool_choice.as_ref().expect("tool_choice preserved");
+            assert_eq!(choice.disable_parallel_tool_use(), Some(true));
+            assert_eq!(serde_json::to_value(choice).unwrap()["type"], expected_type);
+
+            let responses =
+                crate::conversion::anthropic_to_responses_request(&req, &Default::default())
+                    .unwrap();
+            assert_eq!(responses.parallel_tool_calls, Some(false));
+            let chat = crate::conversion::anthropic_to_openai_request(
+                &req,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(chat.parallel_tool_calls, Some(false));
+        }
+
+        // Without parallel_tool_calls=false the field stays off the wire.
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        assert_eq!(req.tool_choice.as_ref().unwrap().disable_parallel_tool_use(), None);
+        assert_eq!(
+            serde_json::to_value(req.tool_choice.as_ref().unwrap()).unwrap(),
+            json!({"type": "auto"})
+        );
+    }
+
+    #[test]
+    fn maps_input_file_in_function_call_output() {
+        for part_type in ["input_file", "file"] {
+            let req = convert(json!({
+                "model": "m",
+                "input": [
+                    {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": [
+                        {"type": part_type, "file": {
+                            "filename": "a.pdf",
+                            "file_data": "data:application/pdf;base64,PDF"
+                        }}
+                    ]}
+                ]
+            }))
+            .unwrap();
+            let MessageContent::Blocks(blocks) = &req.messages[1].content else {
+                panic!("expected blocks");
+            };
+            let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+                panic!("expected tool_result block");
+            };
+            let ToolResultContent::Blocks(inner) = content else {
+                panic!("expected block content");
+            };
+            assert_eq!(inner[0]["type"], "document", "{part_type}");
+            assert_eq!(
+                inner[0]["source"],
+                json!({"type": "base64", "media_type": "application/pdf", "data": "PDF"}),
+                "{part_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_temperature_and_maps_reasoning_effort() {
+        let err = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "temperature": 1.5
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "temperature": 0.7,
+            "reasoning": {"effort": "minimal"}
+        }))
+        .unwrap();
+        assert_eq!(req.temperature, Some(0.7));
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.effort.as_deref()),
+            Some("low")
+        );
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .unwrap();
+        assert!(req.output_config.is_none());
+        assert!(req.reasoning_disabled);
+        let responses =
+            crate::conversion::anthropic_to_responses_request(&req, &Default::default()).unwrap();
+        let reasoning = responses.reasoning.expect("reasoning config");
+        assert_eq!(reasoning.effort.as_deref(), Some("none"));
+        assert!(reasoning.summary.is_none());
+
+        let req = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "reasoning": {"effort": "xhigh"}
+        }))
+        .unwrap();
+        assert_eq!(
+            req.output_config.as_ref().and_then(|c| c.effort.as_deref()),
+            Some("xhigh")
+        );
+
+        let err = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "reasoning": {"effort": "turbo"}
+        }))
+        .unwrap_err();
+        assert!(matches!(err, ProxyError::RequestNotConvertible { .. }));
     }
 }

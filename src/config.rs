@@ -1379,7 +1379,7 @@ fn validate_gateway_anthropic_endpoint(
     }
     if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': anthropic endpoint has no credential; set anthropic_api_key"
+            "provider '{name}': anthropic endpoint has no credential; set anthropic_api_key or the provider-level api_key"
         )));
     }
     Ok(())
@@ -1399,7 +1399,7 @@ fn validate_gateway_openai_endpoint(
     }
     if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': {field} endpoint has no credential; set {field}_api_key"
+            "provider '{name}': {field} endpoint has no credential; set {field}_api_key or the provider-level api_key"
         )));
     }
     if has_provider_routing && field == "openai_responses" {
@@ -1426,7 +1426,7 @@ fn validate_gateway_systemone_endpoint(
     }
     if key.is_none() {
         return Err(ProxyError::Config(format!(
-            "provider '{name}': systemone endpoint has no credential; set systemone_api_key"
+            "provider '{name}': systemone endpoint has no credential; set systemone_api_key or the provider-level api_key"
         )));
     }
     Ok(())
@@ -4182,9 +4182,33 @@ models:
     primary: gw
 "#;
         let err = Config::parse(raw).unwrap_err();
+        let text = err.to_string();
         assert!(
-            err.to_string().contains("anthropic endpoint has no credential"),
-            "got: {err}"
+            text.contains("anthropic endpoint has no credential"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("set anthropic_api_key or the provider-level api_key"),
+            "got: {text}"
+        );
+
+        let raw = r#"
+providers:
+  - name: gw
+    type: gateway
+    openai_chat: "https://example.test/v1"
+models:
+  - name: m
+    primary: gw
+"#;
+        let text = Config::parse(raw).unwrap_err().to_string();
+        assert!(
+            text.contains("openai_chat endpoint has no credential"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("set openai_chat_api_key or the provider-level api_key"),
+            "got: {text}"
         );
 
         let raw = r#"
@@ -6141,6 +6165,10 @@ models:
 "#;
         let err = Config::parse(no_key).unwrap_err().to_string();
         assert!(err.contains("systemone endpoint has no credential"), "{err}");
+        assert!(
+            err.contains("set systemone_api_key or the provider-level api_key"),
+            "{err}"
+        );
     }
 
     #[test]

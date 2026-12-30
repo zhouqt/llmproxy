@@ -976,7 +976,7 @@ impl Provider for AnthropicProvider {
         };
         Ok(ResponsesOutput::Stream(Box::new(AnthropicSseDriver::new(
             stream,
-            AnthropicToClientPipeline::responses(),
+            AnthropicToClientPipeline::responses(req.model.clone()),
         ))))
     }
 
@@ -999,7 +999,8 @@ impl Provider for AnthropicProvider {
         };
         let resp: MessagesResponse = serde_json::from_value(value)
             .map_err(|e| malformed_upstream("Anthropic Messages response", e))?;
-        let chat = anthropic_to_chat_response(&resp);
+        let mut chat = anthropic_to_chat_response(&resp);
+        chat.model = body.model.clone();
         Ok(ChatOutput::Json(chat_response_to_value(&chat)))
     }
 
@@ -1021,7 +1022,7 @@ impl Provider for AnthropicProvider {
         };
         Ok(ChatOutput::Stream(Box::new(AnthropicSseDriver::new(
             stream,
-            AnthropicToClientPipeline::chat(),
+            AnthropicToClientPipeline::chat(body.model.clone()),
         ))))
     }
 }
@@ -1175,6 +1176,13 @@ fn build_body(
     merged_rewrite: &HashMap<String, String>,
     stream: bool,
 ) -> Result<Value> {
+    if let Some(t) = req.temperature {
+        if !(0.0..=1.0).contains(&t) {
+            return Err(ProxyError::RequestNotConvertible {
+                detail: format!("temperature {t} is outside Anthropic Messages' 0..=1 range"),
+            });
+        }
+    }
     let mut body = serde_json::to_value(req)?;
     let model = merged_rewrite
         .get(&req.model)
@@ -1521,12 +1529,76 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], "hello");
     }
 
+    #[tokio::test]
+    async fn chat_complete_echoes_requested_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "hi"}],
+                "model": "upstream-model",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicProvider::new(
+            "router".to_string(),
+            secret_string("router-key"),
+            format!("{}/", server.uri()),
+            HashMap::new(),
+            None,
+            ThinkingWhenAbsent::Omit,
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let raw = json!({
+            "model": "requested-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let req = ChatInbound::from_raw(&raw, None).unwrap();
+        let out = provider.chat_complete(&req, &HashMap::new()).await.unwrap();
+        expect_variant!(out, ChatOutput::Json(v) => {
+            assert_eq!(v["model"], "requested-model");
+        });
+    }
+
     #[test]
     fn build_body_falls_back_to_original_model_when_unmapped() {
         let body = build_body(&request(false), &empty_rewrite(), false).unwrap();
 
         assert_eq!(body["model"], "claude-model");
         assert_eq!(body["stream"], false);
+    }
+
+    #[test]
+    fn build_body_rejects_temperature_outside_anthropic_range() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-model",
+            "max_tokens": 32,
+            "temperature": 1.5,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let err = build_body(&req, &empty_rewrite(), false).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProxyError::RequestNotConvertible { detail }
+                    if detail.contains("temperature 1.5 is outside Anthropic Messages' 0..=1 range")
+            ),
+            "unexpected error: {err}"
+        );
+
+        for temperature in [0.0, 1.0] {
+            let mut req = req.clone();
+            req.temperature = Some(temperature);
+            assert!(build_body(&req, &empty_rewrite(), false).is_ok());
+        }
     }
 
     fn provider_with_rewrite(rewrite: HashMap<String, String>) -> AnthropicProvider {

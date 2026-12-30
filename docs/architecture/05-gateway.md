@@ -17,21 +17,20 @@ A gateway is one upstream account with flat endpoint URLs:
 
 Every LLM route is served by every configured LLM dialect:
 
-| Route | Preference order |
-|---|---|
-| `POST /v1/messages` | `anthropic` → `openai_responses` → `openai_chat` |
-| `POST /v1/responses` | `openai_responses` → `openai_chat` → `anthropic` |
-| `POST /v1/chat/completions` | `openai_chat` → `openai_responses` → `anthropic` |
-| `POST /v1/systemone` | `systemone` only — never translated |
+- `POST /v1/messages`: `anthropic` → `openai_responses` → `openai_chat`
+- `POST /v1/responses`: `openai_responses` → `openai_chat` → `anthropic`
+- `POST /v1/chat/completions`: `openai_chat` → `openai_responses` → `anthropic`
+- `POST /v1/systemone`: `systemone` only — never translated
 
-Selection is **encode-first**: the request is converted for a candidate
-before any HTTP call or rate ticket. A structurally unrepresentable request
-(`RequestNotConvertible`) records a `not_convertible` skip, refunds the rate
-ticket, spends no retry budget and cools nothing, then the next endpoint is
-tried. A missing dialect is **never** a protocol skip. Once bytes have been
-sent there is no cross-endpoint failover (Copilot's documented 400/404
-endpoint negotiation is the one exception, and it happens inside the Copilot
-transport).
+Selection is **encode-first**: the router acquires the rate ticket before
+dispatching to a provider, and the provider converts the request to the
+candidate endpoint's dialect before sending any HTTP. A structurally
+unrepresentable request (`RequestNotConvertible`) records a
+`not_convertible` skip, refunds the rate ticket, spends no retry budget
+and cools nothing, then the next endpoint is tried. A missing dialect is
+**never** a protocol skip. Once bytes have been sent there is no
+cross-endpoint failover (Copilot's documented 400/404 endpoint negotiation
+is the one exception, and it happens inside the Copilot transport).
 
 The `systemone:` side is **strictly additive** — it does not satisfy the
 "at least one LLM endpoint" rule; a systemone-only gateway is a startup

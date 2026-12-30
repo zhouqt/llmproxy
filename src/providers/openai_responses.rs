@@ -397,7 +397,7 @@ impl Provider for OpenaiResponsesProvider {
         };
         Ok(ChatOutput::Stream(Box::new(AnthropicSseDriver::new(
             stream,
-            ResponsesToChatPipeline::new(),
+            ResponsesToChatPipeline::new(body.model.clone()),
         ))))
     }
 }

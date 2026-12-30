@@ -217,6 +217,46 @@ fn usage_to_chat(usage: &Usage) -> ChatUsage {
     }
 }
 
+/// Merge streaming usage across Anthropic events: `message_start` carries
+/// the prompt side, while `message_delta` carries the completion side and
+/// may only name a subset of fields. A non-zero delta input count
+/// overrides the start count; a non-zero delta output count overrides the
+/// start count. Because serde defaults an omitted `output_tokens` to 0, a
+/// delta that leaves the field out does not wipe the accumulated
+/// `message_start` value; optional fields are taken from the delta when
+/// present.
+fn merge_usage(start: Option<&Usage>, delta: &Usage) -> Usage {
+    let mut merged = start.cloned().unwrap_or_default();
+    if delta.input_tokens > 0 {
+        merged.input_tokens = delta.input_tokens;
+    }
+    if delta.output_tokens > 0 {
+        merged.output_tokens = delta.output_tokens;
+    }
+    if delta.cache_creation_input_tokens.is_some() {
+        merged.cache_creation_input_tokens = delta.cache_creation_input_tokens;
+    }
+    if delta.cache_read_input_tokens.is_some() {
+        merged.cache_read_input_tokens = delta.cache_read_input_tokens;
+    }
+    if delta.cache_creation.is_some() {
+        merged.cache_creation = delta.cache_creation.clone();
+    }
+    if delta.server_tool_use.is_some() {
+        merged.server_tool_use = delta.server_tool_use.clone();
+    }
+    if delta.output_tokens_details.is_some() {
+        merged.output_tokens_details = delta.output_tokens_details.clone();
+    }
+    if delta.service_tier.is_some() {
+        merged.service_tier = delta.service_tier.clone();
+    }
+    if delta.inference_geo.is_some() {
+        merged.inference_geo = delta.inference_geo.clone();
+    }
+    merged
+}
+
 /// Streaming Anthropic Messages → Chat Completions chunks.
 #[derive(Debug, Default)]
 pub struct AnthropicToChatTranslator {
@@ -227,13 +267,22 @@ pub struct AnthropicToChatTranslator {
     next_tool_index: u32,
     tool_indexes: HashMap<u32, u32>,
     finish_reason: Option<String>,
-    usage: Option<ChatUsage>,
+    usage: Option<Usage>,
     saw_tool_call: bool,
 }
 
 impl AnthropicToChatTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Build a translator that echoes `model` on every chunk regardless of
+    /// the model an Anthropic upstream reports in `message_start`.
+    pub fn with_model(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Self::default()
+        }
     }
 
     /// Feed one Anthropic SSE event; returns zero or more Chat chunks.
@@ -244,7 +293,10 @@ impl AnthropicToChatTranslator {
         match event {
             StreamEvent::MessageStart { message } => {
                 self.id = message.id.clone();
-                self.model = message.model.clone();
+                if self.model.is_empty() {
+                    self.model = message.model.clone();
+                }
+                self.usage = Some(message.usage.clone());
                 self.started = true;
                 vec![self.chunk(
                     ChunkDelta {
@@ -258,13 +310,14 @@ impl AnthropicToChatTranslator {
                 index,
                 content_block,
             } => match content_block {
-                ResponseBlock::ToolUse {
-                    id, name, input, ..
-                } => {
+                ResponseBlock::ToolUse { id, name, .. } => {
                     let tool_index = self.next_tool_index;
                     self.next_tool_index += 1;
                     self.tool_indexes.insert(*index, tool_index);
                     self.saw_tool_call = true;
+                    // Streamed tool arguments arrive as `input_json_delta`
+                    // fragments; the start block's `input` is an empty
+                    // placeholder, so open the arguments string empty.
                     vec![self.chunk(
                         ChunkDelta {
                             tool_calls: Some(vec![ChunkToolCall {
@@ -273,11 +326,7 @@ impl AnthropicToChatTranslator {
                                 r#type: Some("function".to_string()),
                                 function: Some(ChunkFunctionCall {
                                     name: Some(name.clone()),
-                                    arguments: Some(if input.is_null() {
-                                        String::new()
-                                    } else {
-                                        input.to_string()
-                                    }),
+                                    arguments: Some(String::new()),
                                 }),
                             }]),
                             ..Default::default()
@@ -363,8 +412,9 @@ impl AnthropicToChatTranslator {
             StreamEvent::MessageDelta { delta, usage } => {
                 self.finish_reason =
                     map_stop_reason(delta.stop_reason.as_deref(), self.saw_tool_call);
-                if let Some(usage) = usage {
-                    self.usage = Some(usage_to_chat(usage));
+                if let Some(delta_usage) = usage {
+                    let merged = merge_usage(self.usage.as_ref(), delta_usage);
+                    self.usage = Some(merged);
                 }
                 Vec::new()
             }
@@ -395,7 +445,7 @@ impl AnthropicToChatTranslator {
                 delta: ChunkDelta::default(),
                 finish_reason: Some(finish_reason),
             }],
-            usage: self.usage.take(),
+            usage: self.usage.take().map(|u| usage_to_chat(&u)),
             extra: Value::Object(Map::new()),
         }]
     }
@@ -670,26 +720,176 @@ mod tests {
     fn stream_maps_tool_argument_deltas_to_one_tool_index() {
         let start: StreamEvent = serde_json::from_value(json!({
             "type": "content_block_start", "index": 2,
-            "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+            "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {"ignored": true}}
         }))
         .unwrap();
-        let delta: StreamEvent = serde_json::from_value(json!({
+        let first_delta: StreamEvent = serde_json::from_value(json!({
             "type": "content_block_delta", "index": 2,
             "delta": {"type": "input_json_delta", "partial_json": "{\"x\":"}
         }))
         .unwrap();
+        let second_delta: StreamEvent = serde_json::from_value(json!({
+            "type": "content_block_delta", "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"y\":1}}"}
+        }))
+        .unwrap();
         let mut translator = AnthropicToChatTranslator::new();
-        let first = translator.push_event(&start);
-        let second = translator.push_event(&delta);
-        assert_eq!(first[0].choices[0].delta.tool_calls.as_ref().unwrap()[0].index, 0);
+        let mut chunks = Vec::new();
+        for event in [&start, &first_delta, &second_delta] {
+            chunks.extend(translator.push_event(event));
+        }
         assert_eq!(
-            second[0].choices[0].delta.tool_calls.as_ref().unwrap()[0]
+            chunks[0].choices[0].delta.tool_calls.as_ref().unwrap()[0]
                 .function
                 .as_ref()
                 .unwrap()
                 .arguments
                 .as_deref(),
-            Some("{\"x\":")
+            Some("")
         );
+        let arguments: String = chunks
+            .iter()
+            .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref().and_then(|f| f.arguments.as_deref()))
+            .collect();
+        assert_eq!(arguments, "{\"x\":{\"y\":1}}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"x": {"y": 1}})
+        );
+        for chunk in &chunks {
+            for call in chunk.choices[0].delta.tool_calls.iter().flatten() {
+                assert_eq!(call.index, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_delta_usage_without_input_tokens_parses_and_merges() {
+        let start: StreamEvent = serde_json::from_value(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                "content": [],
+                "usage": {
+                    "input_tokens": 5,
+                    "cache_read_input_tokens": 2,
+                    "output_tokens": 1,
+                    "service_tier": "standard"
+                }
+            }
+        }))
+        .unwrap();
+        let delta: StreamEvent = serde_json::from_value(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 7}
+        }))
+        .unwrap();
+        let mut translator = AnthropicToChatTranslator::new();
+        let _ = translator.push_event(&start);
+        let _ = translator.push_event(&delta);
+        let terminal = translator.finalize();
+        let usage = terminal[0].usage.as_ref().expect("terminal usage");
+        assert_eq!(usage.prompt_tokens, 7);
+        assert_eq!(usage.completion_tokens, 7);
+        assert_eq!(usage.total_tokens, 14);
+        assert_eq!(
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens),
+            Some(2)
+        );
+        assert_eq!(usage.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[test]
+    fn stream_delta_usage_without_output_tokens_keeps_start_output_tokens() {
+        let start: StreamEvent = serde_json::from_value(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                "content": [],
+                "usage": {"input_tokens": 5, "output_tokens": 11}
+            }
+        }))
+        .unwrap();
+        let delta: StreamEvent = serde_json::from_value(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 5}
+        }))
+        .unwrap();
+        let mut translator = AnthropicToChatTranslator::new();
+        let _ = translator.push_event(&start);
+        let _ = translator.push_event(&delta);
+        let terminal = translator.finalize();
+        let usage = terminal[0].usage.as_ref().expect("terminal usage");
+        assert_eq!(usage.completion_tokens, 11);
+        assert_eq!(usage.prompt_tokens, 5);
+    }
+
+    #[test]
+    fn with_model_echoes_requested_model_even_when_upstream_differs() {
+        let start: StreamEvent = serde_json::from_value(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "upstream-model",
+                "content": [],
+                "usage": {"input_tokens": 1, "output_tokens": 0}
+            }
+        }))
+        .unwrap();
+        let mut translator = AnthropicToChatTranslator::with_model("requested-model");
+        let chunks = translator.push_event(&start);
+        assert_eq!(chunks[0].model.as_deref(), Some("requested-model"));
+        let terminal = translator.finalize();
+        assert_eq!(terminal[0].model.as_deref(), Some("requested-model"));
+    }
+
+    #[test]
+    fn stream_delta_usage_overrides_start_counts() {
+        let start: StreamEvent = serde_json::from_value(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 0}
+            }
+        }))
+        .unwrap();
+        let delta: StreamEvent = serde_json::from_value(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {
+                "input_tokens": 9,
+                "output_tokens": 4,
+                "cache_creation_input_tokens": 1,
+                "cache_read_input_tokens": 2,
+                "cache_creation": {"ephemeral_5m_input_tokens": 1},
+                "server_tool_use": {"web_search_requests": 0},
+                "output_tokens_details": {"thinking_tokens": 3},
+                "service_tier": "priority",
+                "inference_geo": "us"
+            }
+        }))
+        .unwrap();
+        let mut translator = AnthropicToChatTranslator::new();
+        let _ = translator.push_event(&start);
+        let _ = translator.push_event(&delta);
+        let terminal = translator.finalize();
+        let usage = terminal[0].usage.as_ref().expect("terminal usage");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.completion_tokens, 4);
+        assert_eq!(usage.total_tokens, 16);
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens),
+            Some(3)
+        );
+        assert_eq!(usage.service_tier.as_deref(), Some("priority"));
     }
 }

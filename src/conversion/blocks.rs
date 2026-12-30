@@ -104,6 +104,7 @@ mod tests {
                 kind: "base64".into(),
                 media_type: "image/png".into(),
                 data: "AAAA".into(),
+                url: None,
             },
             cache_control: None,
         }

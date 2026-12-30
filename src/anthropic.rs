@@ -53,6 +53,14 @@ pub struct MessagesRequest {
     /// User profile id (sent as `anthropic-user-profile-id` header).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_profile_id: Option<String>,
+    /// Proxy-side marker: `max_tokens` was filled with the default because
+    /// the inbound request named no output limit. Never serialized.
+    #[serde(skip)]
+    pub max_tokens_defaulted: bool,
+    /// Proxy-side marker: the inbound request explicitly disabled reasoning
+    /// (`reasoning_effort: "none"`). Never serialized.
+    #[serde(skip)]
+    pub reasoning_disabled: bool,
     /// The client's own conversation id, captured by the extractor from
     /// the inbound request headers (see `extractor::AppMessages`).
     ///
@@ -69,8 +77,10 @@ pub struct MessagesRequest {
 }
 
 /// The Messages `max_tokens` default, also used when a non-Anthropic
-/// inbound request names no output limit.
-pub const DEFAULT_MAX_TOKENS: u32 = 1024;
+/// inbound request names no output limit. 4096 gives converted Chat and
+/// Responses requests enough room for normal replies while staying below
+/// every current model's output ceiling.
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 pub fn default_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
@@ -413,9 +423,13 @@ impl From<ContentBlock> for ContentBlockWire {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ImageSource {
     #[serde(rename = "type")]
-    pub kind: String, // "base64"
+    pub kind: String, // "base64" | "url"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -452,8 +466,19 @@ pub struct Tool {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolChoice {
-    Auto,
-    Any,
+    Auto {
+        /// When set, the model is disallowed from calling tools in
+        /// parallel. Maps to OpenAI `parallel_tool_calls: false`;
+        /// absent/unset → None (OpenAI's wire default is true, so leaving
+        /// it absent is correct).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disable_parallel_tool_use: Option<bool>,
+    },
+    Any {
+        /// See [`ToolChoice::Auto`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disable_parallel_tool_use: Option<bool>,
+    },
     Tool {
         name: String,
         /// When set, the model is disallowed from calling the
@@ -465,6 +490,26 @@ pub enum ToolChoice {
     },
     #[serde(other)]
     None,
+}
+
+impl ToolChoice {
+    /// `disable_parallel_tool_use` when the variant carries it (`Auto`,
+    /// `Any` and `Tool`); `None` for the unit fallback variant.
+    pub fn disable_parallel_tool_use(&self) -> Option<bool> {
+        match self {
+            ToolChoice::Auto {
+                disable_parallel_tool_use,
+            }
+            | ToolChoice::Any {
+                disable_parallel_tool_use,
+            }
+            | ToolChoice::Tool {
+                disable_parallel_tool_use,
+                ..
+            } => *disable_parallel_tool_use,
+            ToolChoice::None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -732,7 +777,13 @@ impl From<ResponseBlock> for ResponseBlockWire {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
+    /// Absent in Anthropic `message_delta` usage (only `output_tokens` is
+    /// sent there), so a missing count parses as 0 instead of failing the
+    /// whole SSE event.
+    #[serde(default)]
     pub input_tokens: u32,
+    /// Absent in some `message_start` usage snapshots; likewise defaults to 0.
+    #[serde(default)]
     pub output_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u32>,
@@ -974,10 +1025,38 @@ mod schema_tests {
             json!({"type": "any"}),
             json!({"type": "tool", "name": "f"}),
             json!({"type": "none"}),
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+            json!({"type": "tool", "name": "f", "disable_parallel_tool_use": true}),
         ] {
             let v = roundtrip::<ToolChoice>("tool_choice", raw.clone());
             assert_subset(&v, &raw);
         }
+
+        // Absent `disable_parallel_tool_use` stays off the wire.
+        let auto: ToolChoice = serde_json::from_value(json!({"type": "auto"})).unwrap();
+        assert_eq!(auto.disable_parallel_tool_use(), None);
+        let v = serde_json::to_value(&auto).unwrap();
+        assert_eq!(v, json!({"type": "auto"}));
+    }
+
+    #[test]
+    fn proxy_only_request_flags_are_never_serialized() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(req.max_tokens, 4096);
+        assert!(!req.max_tokens_defaulted);
+        assert!(!req.reasoning_disabled);
+        let mut req = req;
+        req.max_tokens_defaulted = true;
+        req.reasoning_disabled = true;
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["max_tokens"], 4096);
+        assert!(v.get("max_tokens_defaulted").is_none(), "{v}");
+        assert!(v.get("reasoning_disabled").is_none(), "{v}");
     }
 
     #[test]
