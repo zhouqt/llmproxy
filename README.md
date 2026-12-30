@@ -187,13 +187,13 @@ data: {"type":"error","error":{"type":"upstream_error","message":"..."}}
 ### `POST /v1/chat/completions`
 
 OpenAI Chat Completions API, for generic OpenAI SDK and chat-completions
-clients. The route is a **protocol-native passthrough**: providers that
-speak Chat receive the client's body as-is, and providers that do not are
-skipped (never converted, never cooled down).
+clients. Every LLM provider dialect can serve it: Chat-speaking upstreams get
+the client's body as-is, the other dialects receive a translated request and
+their answer is translated back.
 
 Request body: standard Chat Completions shape. `model` (must match a
 `name` in the `models:` config block) and `messages` are required;
-everything else is forwarded untouched.
+everything else is forwarded untouched on the native path.
 
 ```json
 {
@@ -203,7 +203,7 @@ everything else is forwarded untouched.
 }
 ```
 
-What the proxy patches in a passthrough body:
+What the proxy patches in a native passthrough body:
 
 - `model` through the provider's `model_rewrite` table;
 - `stream` to match the entry point;
@@ -214,14 +214,17 @@ What the proxy patches in a passthrough body:
   `tpm` window. Pass `stream_options: {"include_usage": false}`
   explicitly to opt out and keep the stream byte-identical.
 
-**Non-streaming response**: the upstream's own JSON with `model` echoed
-back as the client-facing name; unmodelled upstream fields survive
-verbatim. `x-llmproxy-failed-providers` is set when a fallback happened.
+**Non-streaming response**: on the native path, the upstream's own JSON with
+`model` echoed back as the client-facing name; unmodelled upstream fields
+survive verbatim. On a converted path, a Chat-shaped body built from the
+upstream response. `x-llmproxy-failed-providers` is set when a fallback
+happened.
 
-**Streaming response**: the upstream's SSE chunks forwarded verbatim
-(including `data: [DONE]`). If the transport fails mid-stream, one
-`data: {"error":{...}}` chunk is appended and no `[DONE]` follows, so an
-OpenAI SDK raises instead of seeing a truncated success.
+**Streaming response**: on the native path, the upstream's SSE chunks
+forwarded verbatim (including `data: [DONE]`); converted paths emit Chat SSE
+chunks. If the transport fails mid-stream, one `data: {"error":{...}}` chunk
+is appended and no `[DONE]` follows, so an OpenAI SDK raises instead of
+seeing a truncated success.
 
 Which providers serve this route:
 
@@ -229,15 +232,17 @@ Which providers serve this route:
 |---|---|
 | `openai_compat` | native passthrough to `/chat/completions` |
 | `github_copilot` | native passthrough to `/chat/completions` (never endpoint-negotiated) |
-| `gateway` with `openai: { api: chat }` | native passthrough through that side |
-| `gateway` with `openai: { api: responses }` | protocol skip |
-| `openai_responses` | protocol skip (no Chat↔Responses converter yet) |
-| `anthropic` | protocol skip |
+| `gateway` | encode-first across its endpoints: `openai_chat` → `openai_responses` → `anthropic` |
+| `openai_responses` | converts Chat→Responses and Responses→Chat |
+| `anthropic` | converts Chat→Messages and Messages→Chat |
+| `systemone` | protocol skip |
 
 A chain in which every provider is skipped returns HTTP 400 naming each
-provider and its reason (`protocol_skip`). Skips never trigger a cooldown
-or consume retry budget. Provider-side outbound fixes still apply to a
-passthrough body (e.g. Copilot's high-risk field strip).
+provider and its reason (`protocol_skip` for a provider that does not speak
+LLM messages at all, `not_convertible` for a structurally unrepresentable
+request). Skips never trigger a cooldown or consume retry budget. Provider-side
+outbound fixes still apply to a passthrough body (e.g. Copilot's high-risk
+field strip).
 
 ### `POST /v1/systemone`
 
@@ -283,7 +288,7 @@ Which providers serve this route:
 | Provider type | Behaviour |
 |---|---|
 | `systemone` | native passthrough to `/systemone` |
-| `gateway` with a `systemone:` side | native passthrough through that side |
+| `gateway` with a `systemone:` endpoint | native passthrough through that endpoint |
 | every other provider | protocol skip |
 
 A chain in which every provider is skipped returns HTTP 400 naming each
@@ -597,41 +602,38 @@ No streaming, no conversion.
 
 ### `gateway`
 
-One upstream account that exposes **both** an Anthropic-Messages endpoint
-and an OpenAI endpoint. Requests are served by the endpoint that speaks
-the client's protocol natively — conversion only happens when the
-matching endpoint is absent:
+One upstream account that exposes up to four endpoints. Every LLM route is
+served by every configured LLM dialect: the gateway picks an endpoint
+encode-first and translates the request (and the response) for it. A
+structurally unrepresentable request is `not_convertible` and advances to
+the next endpoint; a missing dialect is never a protocol skip.
 
-| Inbound             | `anthropic:` configured   | otherwise                       |
-|---------------------|---------------------------|---------------------------------|
-| `POST /v1/messages` | native passthrough        | the OpenAI side's converter     |
-| `POST /v1/responses`| not served by this block  | `openai:` side, else protocol skip |
-| `POST /v1/chat/completions` | not served by this block | `openai: { api: chat }`, else protocol skip |
-| `POST /v1/systemone` | not served by this block | `systemone:` side, else protocol skip |
+| Inbound | Preference order |
+|---------|------------------|
+| `POST /v1/messages` | `anthropic` → `openai_responses` → `openai_chat` |
+| `POST /v1/responses` | `openai_responses` → `openai_chat` → `anthropic` |
+| `POST /v1/chat/completions` | `openai_chat` → `openai_responses` → `anthropic` |
+| `POST /v1/systemone` | `systemone` only (never translated) |
 
-The optional `systemone:` side is **strictly additive**: it does not satisfy
-the "at least one of `anthropic:` / `openai:`" requirement, because
-`/v1/messages` has no protocol-skip path and a systemone-only gateway would
-answer it with an internal 500. Use the standalone `type: systemone` for a
-one-endpoint backend. All three sides share one cooldown entry, one
-`rate_limit` window and one `model_rewrite` table.
+The optional `systemone:` endpoint is **strictly additive**: it does not
+satisfy the "at least one LLM endpoint" requirement; a systemone-only
+gateway is a startup error. Use the standalone `type: systemone` for a
+one-endpoint backend.
 
-Because the provider name is what the router keys on, all three sides
-share a single cooldown entry, a single `rate_limit` window and a single
-`model_rewrite` table: a 429 from `/v1/messages` also skips
-`/v1/responses` and `/v1/systemone` for that gateway, which is the point —
-same account, same budget. The gateway never fails over between its own
-endpoints; fallback across providers is the chain's job.
+Because the provider name is what the router keys on, all endpoints share a
+single cooldown entry, a single `rate_limit` window, a single
+`model_rewrite` table and one outbound identity: a 429 from
+`/v1/messages` also skips `/v1/responses` and `/v1/systemone` for that
+gateway, which is the point — same account, same budget. Once a request has
+been sent to an endpoint there is no cross-endpoint failover; fallback
+across providers is the chain's job.
 
 ```yaml
 - name: deepseek_dual
   type: gateway
   api_key: "${DEEPSEEK_API_KEY}"        # default for every endpoint
-  anthropic:
-    api_base: "https://api.deepseek.com/anthropic"
-  openai:
-    api_base: "https://api.deepseek.com/v1"
-    api: chat                           # chat | responses (required)
+  anthropic: "https://api.deepseek.com/anthropic"
+  openai_chat: "https://api.deepseek.com/v1"
   model_rewrite:
     "claude-sonnet-4.6": "deepseek-v4-flash"
 ```
@@ -640,14 +642,22 @@ endpoints; fallback across providers is the chain's job.
 |-------------------|-----------|------------------------------------------------------|
 | `name`            | (required)| Internal key                                         |
 | `api_key`         | (required unless every endpoint sets its own) | Default credential for every endpoint |
-| `anthropic`       | —         | Optional `{ api_base, api_key?, thinking_when_absent? }` |
-| `openai`          | —         | Optional `{ api_base, api_key?, api, reasoning_echo? }`; `api` is required and picks the wrapper |
-| `systemone`       | —         | Optional `{ api_base, api_key? }`; strictly additive (see above) |
+| `anthropic`       | —         | URL of the Anthropic Messages endpoint               |
+| `anthropic_api_key` | —       | Overrides `api_key` for this endpoint                 |
+| `anthropic_thinking_when_absent` | `disabled` | `disabled` / `omit` / `effort_low` |
+| `openai_chat`     | —         | URL of the Chat Completions endpoint                  |
+| `openai_chat_api_key` | —     | Overrides `api_key` for this endpoint                 |
+| `openai_chat_reasoning_echo` | `false` | Chat-only reasoning echo                  |
+| `openai_responses`| —         | URL of the Responses endpoint                        |
+| `openai_responses_api_key` | — | Overrides `api_key` for this endpoint                 |
+| `systemone`       | —         | URL of the System One endpoint; strictly additive     |
+| `systemone_api_key` | —       | Overrides `api_key` for this endpoint                 |
 | `model_rewrite`   | `{}`      | Shared map of `incoming-model-name → upstream-model-name` |
-| `provider_routing`| —         | OpenRouter routing block; ignored with a warning on an `api: responses` endpoint |
-| `use_proxy`       | `false`   |                                                      |
+| `provider_routing`| —         | OpenRouter routing block; ignored with a warning on `openai_responses` |
+| `use_proxy`       | `false`   | Shared by every endpoint                              |
 
-At least one of `anthropic:` / `openai:` must be present.
+At least one of `anthropic:` / `openai_chat:` / `openai_responses:` must be
+present.
 
 #### `model_rewrite` and `can_serve_model`
 

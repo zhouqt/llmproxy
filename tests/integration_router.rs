@@ -2797,12 +2797,12 @@ fn responses_chain_router(
 server:
   listen: "127.0.0.1:0"
 providers:
-  - name: ant
-    type: anthropic
+  - name: sys
+    type: systemone
     api_key: k
     api_base: "http://127.0.0.1:1"
-  - name: ant2
-    type: anthropic
+  - name: sys2
+    type: systemone
     api_key: k
     api_base: "http://127.0.0.1:1"
   - name: compat
@@ -2849,13 +2849,11 @@ models:
             providers.insert(
                 name.to_string(),
                 Arc::new(
-                    llmproxy::providers::anthropic::AnthropicProvider::new(
+                    llmproxy::providers::systemone::SystemOneProvider::new(
                         name.to_string(),
-                        secret_string("k"),
                         "http://127.0.0.1:1".to_string(),
+                        secret_string("k"),
                         HashMap::new(),
-                        None,
-                        llmproxy::config::ThinkingWhenAbsent::default(),
                         http.clone(),
                     )
                     .unwrap(),
@@ -2882,7 +2880,7 @@ fn chat_completion_body() -> Value {
 }
 
 #[tokio::test]
-async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
+async fn responses_chain_skips_a_systemone_provider_and_converts_on_compat() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -2891,7 +2889,7 @@ async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
         .mount(&server)
         .await;
 
-    let router = responses_chain_router(&["ant", "compat"], &server, CooldownCache::new());
+    let router = responses_chain_router(&["sys", "compat"], &server, CooldownCache::new());
     let model_cfg = router.find_model("claude-test").unwrap();
     let (req, raw) = responses_req("claude-test");
 
@@ -2904,8 +2902,8 @@ async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
     // The skip is recorded as a local skip with the protocol reason, in
     // front of the provider that served.
     assert_eq!(attempts.len(), 1, "got {attempts:?}");
-    assert_eq!(attempts[0].provider(), "ant");
-    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+    assert_eq!(attempts[0].provider(), "sys");
+    assert_eq!(attempts[0].render(), "sys:protocol_skip");
     assert!(
         !attempts[0].is_upstream_failure(),
         "a protocol skip is not an upstream failure"
@@ -2922,7 +2920,7 @@ async fn responses_chain_skips_an_anthropic_provider_and_converts_on_compat() {
 async fn responses_chain_with_every_provider_on_another_protocol_is_a_400() {
     let server = MockServer::start().await;
     // The compat provider must never be reached on this chain.
-    let router = responses_chain_router(&["ant", "ant2"], &server, CooldownCache::new());
+    let router = responses_chain_router(&["sys", "sys2"], &server, CooldownCache::new());
     let model_cfg = router.find_model("claude-test").unwrap();
     let (req, raw) = responses_req("claude-test");
 
@@ -2933,8 +2931,8 @@ async fn responses_chain_with_every_provider_on_another_protocol_is_a_400() {
     let ProxyError::RouterBadRequest { message, attempts } = &err else {
         panic!("expected RouterBadRequest, got {err:?}");
     };
-    assert!(message.contains("ant:protocol_skip"), "got {message}");
-    assert!(message.contains("ant2:protocol_skip"), "got {message}");
+    assert!(message.contains("sys:protocol_skip"), "got {message}");
+    assert!(message.contains("sys2:protocol_skip"), "got {message}");
     assert_eq!(attempts.len(), 2);
     assert!(attempts.iter().all(|s| !s.is_upstream_failure()));
 }
@@ -2946,7 +2944,7 @@ async fn responses_chain_records_cooldown_and_protocol_skip_side_by_side() {
     cooldown
         .mark_cooldown("compat", Duration::from_secs(60), 429, "rate limited")
         .await;
-    let router = responses_chain_router(&["ant", "compat"], &server, cooldown);
+    let router = responses_chain_router(&["sys", "compat"], &server, cooldown);
     let model_cfg = router.find_model("claude-test").unwrap();
     let (req, raw) = responses_req("claude-test");
 
@@ -2958,7 +2956,7 @@ async fn responses_chain_records_cooldown_and_protocol_skip_side_by_side() {
         panic!("expected AllProvidersCoolingDown, got {err:?}");
     };
     assert_eq!(attempts.len(), 2, "got {attempts:?}");
-    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+    assert_eq!(attempts[0].render(), "sys:protocol_skip");
     assert_eq!(attempts[1].render(), "compat:cooldown");
 }
 
@@ -2986,7 +2984,7 @@ async fn responses_stream_falls_back_across_protocols() {
         .mount(&server)
         .await;
 
-    let router = responses_chain_router(&["ant", "compat"], &server, CooldownCache::new());
+    let router = responses_chain_router(&["sys", "compat"], &server, CooldownCache::new());
     let model_cfg = router.find_model("claude-test").unwrap();
     let (mut req, raw) = responses_req("claude-test");
     req.stream = true;
@@ -2997,7 +2995,7 @@ async fn responses_stream_falls_back_across_protocols() {
         .expect("the compat provider must serve the stream");
     assert_eq!(served_by.name(), "compat");
     assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].render(), "ant:protocol_skip");
+    assert_eq!(attempts[0].render(), "sys:protocol_skip");
 
     let llmproxy::providers::ResponsesOutput::Stream(stream) = out else {
         panic!("expected a Responses stream");
@@ -3092,9 +3090,9 @@ models:
 }
 
 #[tokio::test]
-async fn gateway_chain_skips_a_protocol_and_serves_on_the_next_gateway() {
-    // First gateway is Anthropic-only (protocol skip on /v1/responses);
-    // the second serves the route through its Chat converter. The skip
+async fn chain_skips_a_protocol_and_serves_on_the_next_provider() {
+    // First provider is System One-only (protocol skip on /v1/responses);
+    // the gateway serves the route through its Chat converter. The skip
     // must not cool anything down.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3107,20 +3105,17 @@ async fn gateway_chain_skips_a_protocol_and_serves_on_the_next_gateway() {
     let yaml = format!(
         r#"
 providers:
-  - name: gw-ant
-    type: gateway
+  - name: sys
+    type: systemone
     api_key: k
-    anthropic:
-      api_base: "{uri}"
+    api_base: "http://127.0.0.1:1"
   - name: gw-chat
     type: gateway
     api_key: k
-    openai:
-      api_base: "{uri}"
-      api: chat
+    openai_chat: "{uri}"
 models:
   - name: claude-test
-    primary: gw-ant
+    primary: sys
     fallback_chain: [gw-chat]
     max_retries_per_provider: 1
     max_retries_total: 1
@@ -3138,10 +3133,10 @@ models:
         .expect("the chat gateway must serve the request");
     assert_eq!(served_by.as_deref(), Some("gw-chat"));
     assert_eq!(attempts.len(), 1, "got {attempts:?}");
-    assert_eq!(attempts[0].render(), "gw-ant:protocol_skip");
+    assert_eq!(attempts[0].render(), "sys:protocol_skip");
     assert!(!attempts[0].is_upstream_failure());
     assert!(
-        !cooldown.is_cooling_down("gw-ant").await,
+        !cooldown.is_cooling_down("sys").await,
         "a protocol skip must not cool the provider down"
     );
 
@@ -3153,16 +3148,21 @@ models:
 }
 
 #[tokio::test]
-async fn gateway_with_only_an_anthropic_endpoint_is_a_protocol_skip_on_responses() {
+async fn gateway_with_only_an_anthropic_endpoint_serves_responses_by_conversion() {
     let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_ok("hi", "m")))
+        .expect(1)
+        .mount(&server)
+        .await;
     let yaml = format!(
         r#"
 providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: "{}"
+    anthropic: "{}"
 models:
   - name: claude-test
     primary: gw
@@ -3174,17 +3174,19 @@ models:
     let model = router.find_model("claude-test").unwrap();
     let (req, raw) = responses_req("claude-test");
 
-    let err = router
+    let (out, attempts, served_by, _ticket) = router
         .responses_complete(model, &req, &raw)
         .await
-        .err()
-        .expect("nothing can serve the Responses protocol");
-    let ProxyError::RouterBadRequest { message, attempts } = &err else {
-        panic!("expected RouterBadRequest, got {err:?}");
-    };
-    assert!(message.contains("gw:protocol_skip"), "got {message}");
-    assert_eq!(attempts.len(), 1);
+        .expect("the anthropic side converts the Responses request");
+    assert_eq!(served_by.as_deref(), Some("gw"));
+    assert!(attempts.is_empty(), "got {attempts:?}");
     assert!(!cooldown.is_cooling_down("gw").await);
+
+    let llmproxy::providers::ResponsesOutput::Json(body) = out else {
+        panic!("expected a JSON Responses body");
+    };
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["output"][0]["content"][0]["text"], "hi");
 }
 
 #[tokio::test]
@@ -3207,11 +3209,8 @@ providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: "{uri}"
-    openai:
-      api_base: "{uri}"
-      api: chat
+    anthropic: "{uri}"
+    openai_chat: "{uri}"
 models:
   - name: claude-test
     primary: gw
@@ -3267,11 +3266,8 @@ providers:
   - name: gw
     type: gateway
     api_key: k
-    anthropic:
-      api_base: "{uri}"
-    openai:
-      api_base: "{uri}"
-      api: chat
+    anthropic: "{uri}"
+    openai_chat: "{uri}"
     rate_limit:
       rpm: 1
       max_wait_ms: 0

@@ -10,33 +10,42 @@ POST /v1/responses (OpenAI Responses shape, raw JSON)
  → responses_handler → responses_inner (src/server.rs)
     → typed ResponsesRequest parse off the SAME Value (conversion path) + raw Value (passthrough path)
     → Router::responses_stream : Router::responses_complete (src/router.rs)
-       → same chain walk as the Messages route, plus three new local-skip reasons
-          (protocol_skip / not_convertible / throttled); none of them cools a provider down
+       → same chain walk as the Messages route, plus local-skip reasons
+          (not_convertible / protocol_skip / throttled); none of them cools a
+          provider down
           → openai_responses → raw passthrough to {api_base}/responses (model patched; identity applied)
-          → github_copilot   → raw passthrough to its /responses only (never endpoint_for_model)
+          → github_copilot   → raw passthrough to its /responses (endpoint negotiation stays inside Copilot)
           → openai_compat    → Responses→Chat request, Chat→Responses response / SSE
-          → gateway          → openai: side (chat or responses) — protocol_skip when absent
-          → anthropic        → trait default → protocol_skip
+          → gateway          → encode-first: openai_responses → openai_chat → anthropic
+          → anthropic        → Responses→Messages request, Messages→Responses response / SSE
+          → systemone        → trait default → protocol_skip
     → JSON (upstream body with `model` echoed back) or Responses SSE
 ```
 
 Errors on this route are rendered as `{"error":{message,type,code,param}}`
 (`OpenAiError` in `src/error.rs`), never in the Anthropic envelope.
 
-### Routes by protocol, not through the hub
+### Every LLM dialect serves the route
 
-Everything above `/v1/messages` is protocol-neutral (auth, body limit, cooldown,
-chain walk, usage records); what differs is what each provider type does with a
-Responses request:
+Everything above `/v1/messages` is protocol-neutral (auth, body limit,
+cooldown, chain walk, usage records). What differs is how each provider
+dialect encodes a Responses request:
 
 - `openai_responses` and `github_copilot` **pass it through raw** (the client
   body is a `serde_json::Value`; only `model` — and `stream` on the streaming
   call — is patched, plus the provider's existing outbound fixes: identity
-  headers, copilot's high-risk field strip and token refresh)
-- `openai_compat` **converts** (Responses→Chat request, Chat→Responses response
-  / SSE)
-- `anthropic` inherits the trait default and is **skipped**
+  headers, Copilot's high-risk field strip and token refresh)
+- `openai_compat` **converts** (Responses→Chat request, Chat→Responses
+  response / SSE)
+- `anthropic` **converts** (Responses→Messages request, Messages→Responses
+  response / SSE)
+- a `gateway` selects encode-first among its configured LLM endpoints:
+  `openai_responses` → `openai_chat` → `anthropic`
+- `systemone` inherits the trait default and is **skipped** (it is not an LLM
+  message dialect)
 
+A structurally unrepresentable request is `not_convertible` and advances to
+the next endpoint; a missing dialect is never reported as a protocol skip.
 "Passthrough" means the request body is not reshaped by conversion — it does
 not mean the provider's outbound layer is bypassed.
 

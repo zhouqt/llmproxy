@@ -37,42 +37,60 @@ use crate::providers::{ChatOutput, Provider, ProviderOutput, ResponsesOutput};
 use crate::responses::ResponsesRequest;
 use crate::systemone::SystemOneInbound;
 
-/// The OpenAI side of a gateway — the wrapper selected by `openai.api`.
-pub enum OpenAiSide {
-    /// `api: chat` — Chat Completions upstream.
-    Chat(OpenAiCompatProvider),
-    /// `api: responses` — Responses-API upstream.
-    Responses(OpenaiResponsesProvider),
-}
-
 pub struct GatewayProvider {
     name: String,
-    /// One table for both endpoints: empty = pass any name through
+    /// One table for every endpoint: empty = pass any name through
     /// verbatim, non-empty = explicit allow-list, exactly as on the
     /// single-protocol provider types.
     model_rewrite: HashMap<String, String>,
     /// The Anthropic-Messages endpoint, when configured.
     anthropic: Option<AnthropicProvider>,
-    /// The OpenAI endpoint, when configured.
-    openai: Option<OpenAiSide>,
+    /// The OpenAI Chat Completions endpoint, when configured.
+    openai_chat: Option<OpenAiCompatProvider>,
+    /// The OpenAI Responses endpoint, when configured.
+    openai_responses: Option<OpenaiResponsesProvider>,
     /// The System One endpoint, when configured. Strictly additive.
     systemone: Option<SystemOneProvider>,
 }
 
+/// Legacy two-way view used by the existing gateway tests. Production code
+/// configures each OpenAI dialect independently through `from_sides`.
+#[cfg(test)]
+pub enum OpenAiSide {
+    Chat(OpenAiCompatProvider),
+    Responses(OpenaiResponsesProvider),
+}
 impl GatewayProvider {
+    pub fn from_sides(
+        name: String,
+        model_rewrite: HashMap<String, String>,
+        anthropic: Option<AnthropicProvider>,
+        openai_chat: Option<OpenAiCompatProvider>,
+        openai_responses: Option<OpenaiResponsesProvider>,
+    ) -> Self {
+        Self {
+            name,
+            model_rewrite,
+            anthropic,
+            openai_chat,
+            openai_responses,
+            systemone: None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn new(
         name: String,
         model_rewrite: HashMap<String, String>,
         anthropic: Option<AnthropicProvider>,
         openai: Option<OpenAiSide>,
     ) -> Self {
-        Self {
-            name,
-            model_rewrite,
-            anthropic,
-            openai,
-            systemone: None,
-        }
+        let (openai_chat, openai_responses) = match openai {
+            Some(OpenAiSide::Chat(p)) => (Some(p), None),
+            Some(OpenAiSide::Responses(p)) => (None, Some(p)),
+            None => (None, None),
+        };
+        Self::from_sides(name, model_rewrite, anthropic, openai_chat, openai_responses)
     }
 
     /// Attach the optional System One side. Kept as a builder so the many
@@ -127,12 +145,13 @@ impl Provider for GatewayProvider {
                 push_deduped(&mut out, &mut seen, models);
             }
         }
-        if let Some(openai) = &self.openai {
-            let models = match openai {
-                OpenAiSide::Chat(p) => p.list_models().await,
-                OpenAiSide::Responses(p) => p.list_models().await,
-            };
-            if let Some(models) = models {
+        if let Some(openai) = &self.openai_chat {
+            if let Some(models) = openai.list_models().await {
+                push_deduped(&mut out, &mut seen, models);
+            }
+        }
+        if let Some(openai) = &self.openai_responses {
+            if let Some(models) = openai.list_models().await {
                 push_deduped(&mut out, &mut seen, models);
             }
         }
@@ -153,17 +172,26 @@ impl Provider for GatewayProvider {
         req: &MessagesRequest,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ProviderOutput> {
-        // Native protocol first: an Anthropic inbound never falls
-        // over to the OpenAI side within one provider — the routing chain
-        // is the failover mechanism.
-        if let Some(anthropic) = &self.anthropic {
-            return anthropic.complete(req, model_rewrite).await;
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.anthropic {
+            match p.complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.complete(req, model_rewrite).await,
-            Some(OpenAiSide::Responses(p)) => p.complete(req, model_rewrite).await,
-            None => Err(self.no_endpoint()),
+        if let Some(p) = &self.openai_responses {
+            match p.complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_chat {
+            match p.complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
     async fn stream(
@@ -171,14 +199,26 @@ impl Provider for GatewayProvider {
         req: &MessagesRequest,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ProviderOutput> {
-        if let Some(anthropic) = &self.anthropic {
-            return anthropic.stream(req, model_rewrite).await;
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.anthropic {
+            match p.stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.stream(req, model_rewrite).await,
-            Some(OpenAiSide::Responses(p)) => p.stream(req, model_rewrite).await,
-            None => Err(self.no_endpoint()),
+        if let Some(p) = &self.openai_responses {
+            match p.stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_chat {
+            match p.stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
     async fn responses_complete(
@@ -187,14 +227,26 @@ impl Provider for GatewayProvider {
         raw: &Value,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ResponsesOutput> {
-        // `/v1/responses` is served by the OpenAI side only. An
-        // anthropic-only gateway is a protocol skip (the same answer the
-        // trait default gives, which is why no cooldown is recorded).
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.responses_complete(req, raw, model_rewrite).await,
-            Some(OpenAiSide::Responses(p)) => p.responses_complete(req, raw, model_rewrite).await,
-            None => Err(ProxyError::ResponsesProtocolUnsupported),
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.openai_responses {
+            match p.responses_complete(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_chat {
+            match p.responses_complete(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        if let Some(p) = &self.anthropic {
+            match p.responses_complete(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
     async fn responses_stream(
@@ -203,40 +255,80 @@ impl Provider for GatewayProvider {
         raw: &Value,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ResponsesOutput> {
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.responses_stream(req, raw, model_rewrite).await,
-            Some(OpenAiSide::Responses(p)) => p.responses_stream(req, raw, model_rewrite).await,
-            None => Err(ProxyError::ResponsesProtocolUnsupported),
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.openai_responses {
+            match p.responses_stream(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_chat {
+            match p.responses_stream(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        if let Some(p) = &self.anthropic {
+            match p.responses_stream(req, raw, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
-    /// `/v1/chat/completions` is served by the OpenAI side only, and only
-    /// when that side speaks Chat natively. An `api: responses` endpoint
-    /// (or an anthropic-only gateway) is a protocol skip — never a
-    /// conversion, which this gateway does not own.
     async fn chat_complete(
         &self,
         req: &crate::chat::ChatInbound<'_>,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ChatOutput> {
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.chat_complete(req, model_rewrite).await,
-            Some(OpenAiSide::Responses(_)) => Err(ProxyError::ChatProtocolUnsupported),
-            None => Err(ProxyError::ChatProtocolUnsupported),
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.openai_chat {
+            match p.chat_complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_responses {
+            match p.chat_complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        if let Some(p) = &self.anthropic {
+            match p.chat_complete(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
-    /// Streaming counterpart of [`Provider::chat_complete`].
     async fn chat_stream(
         &self,
         req: &crate::chat::ChatInbound<'_>,
         model_rewrite: &HashMap<String, String>,
     ) -> Result<ChatOutput> {
-        match &self.openai {
-            Some(OpenAiSide::Chat(p)) => p.chat_stream(req, model_rewrite).await,
-            Some(OpenAiSide::Responses(_)) => Err(ProxyError::ChatProtocolUnsupported),
-            None => Err(ProxyError::ChatProtocolUnsupported),
+        let mut last: Option<ProxyError> = None;
+        if let Some(p) = &self.openai_chat {
+            match p.chat_stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
         }
+        if let Some(p) = &self.openai_responses {
+            match p.chat_stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        if let Some(p) = &self.anthropic {
+            match p.chat_stream(req, model_rewrite).await {
+                Err(e) if should_try_next(&e) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.no_endpoint()))
     }
 
     /// `/v1/systemone` is served by the System One side only. An
@@ -254,6 +346,20 @@ impl Provider for GatewayProvider {
     }
 }
 
+
+/// Errors that mean "this dialect could not encode the request", not "the
+/// upstream failed". Only these advance to the next gateway side. Schema
+/// strictification failures (e.g. an unresolvable `$ref`) are conversion
+/// skips too, not upstream failures.
+fn should_try_next(err: &ProxyError) -> bool {
+    matches!(
+        err,
+        ProxyError::RequestNotConvertible { .. }
+            | ProxyError::Schema(_)
+            | ProxyError::ResponsesProtocolUnsupported
+            | ProxyError::ChatProtocolUnsupported
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,8 +696,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_route_on_an_anthropic_only_gateway_is_a_protocol_skip() {
+    async fn responses_route_on_an_anthropic_only_gateway_converts() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
         let gateway = GatewayProvider::new(
             "gw".to_string(),
             HashMap::new(),
@@ -601,14 +713,14 @@ mod tests {
         let raw = json!({"model": "claude-model", "input": "hello"});
         let typed = typed_responses(&raw);
 
-        assert!(matches!(
-            gateway.responses_complete(&typed, &raw, &HashMap::new()).await,
-            Err(ProxyError::ResponsesProtocolUnsupported)
-        ));
-        assert!(matches!(
-            gateway.responses_stream(&typed, &raw, &HashMap::new()).await,
-            Err(ProxyError::ResponsesProtocolUnsupported)
-        ));
+        let out = gateway
+            .responses_complete(&typed, &raw, &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, ResponsesOutput::Json(v) => {
+            assert_eq!(v["object"], "response");
+            assert_eq!(v["output"][0]["content"][0]["text"], "world");
+        });
     }
 
     // ── Chat Completions route ────────────────────────────────────────
@@ -683,8 +795,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_on_a_responses_only_gateway_is_a_protocol_skip() {
+    async fn chat_on_a_responses_only_gateway_converts() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(responses_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
         let gateway = GatewayProvider::new(
             "gw".to_string(),
             HashMap::new(),
@@ -698,23 +816,25 @@ mod tests {
             "model": "claude-model",
             "messages": [{"role": "user", "content": "hello"}]
         });
-        assert!(matches!(
-            gateway
-                .chat_complete(&chat_inbound(&raw), &HashMap::new())
-                .await,
-            Err(ProxyError::ChatProtocolUnsupported)
-        ));
-        assert!(matches!(
-            gateway
-                .chat_stream(&chat_inbound(&raw), &HashMap::new())
-                .await,
-            Err(ProxyError::ChatProtocolUnsupported)
-        ));
+        let out = gateway
+            .chat_complete(&chat_inbound(&raw), &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, ChatOutput::Json(v) => {
+            assert_eq!(v["object"], "chat.completion");
+            assert!(v["choices"].is_array());
+        });
     }
 
     #[tokio::test]
-    async fn chat_on_an_anthropic_only_gateway_is_a_protocol_skip() {
+    async fn chat_on_an_anthropic_only_gateway_converts() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
         let gateway = GatewayProvider::new(
             "gw".to_string(),
             HashMap::new(),
@@ -725,12 +845,13 @@ mod tests {
             "model": "claude-model",
             "messages": [{"role": "user", "content": "hello"}]
         });
-        assert!(matches!(
-            gateway
-                .chat_complete(&chat_inbound(&raw), &HashMap::new())
-                .await,
-            Err(ProxyError::ChatProtocolUnsupported)
-        ));
+        let out = gateway
+            .chat_complete(&chat_inbound(&raw), &HashMap::new())
+            .await
+            .unwrap();
+        expect_variant!(out, ChatOutput::Json(v) => {
+            assert_eq!(v["choices"][0]["message"]["content"], "world");
+        });
     }
 
     #[tokio::test]
@@ -939,18 +1060,16 @@ mod tests {
         build(&cfg.providers[0], reqwest::Client::new(), true).expect("gateway builds")
     }
 
-    fn gateway_yaml(server: &MockServer, openai_block: &str, extra: &str) -> String {
+    fn gateway_yaml(server: &MockServer, openai_field: &str, extra: &str) -> String {
         format!(
             r#"
 providers:
   - name: gw
     type: gateway
     api_key: provider-key
-    anthropic:
-      api_base: "{}"
-    openai:
-      api_base: "{}"
-{openai_block}{extra}models:
+    anthropic: "{}"
+    {openai_field}: "{}"
+{extra}models:
   - name: claude-model
     primary: gw
 "#,
@@ -998,7 +1117,7 @@ providers:
 
         let yaml = gateway_yaml(
             &server,
-            "      api: responses\n",
+            "openai_responses",
             "    user_agent: \"ua-test/1.0\"\n    referer: \"https://ref.test/\"\n    headers:\n      x-session: auto\n      x-title: custom\n",
         );
         let gateway = built_gateway(&yaml);
@@ -1043,12 +1162,9 @@ providers:
   - name: gw
     type: gateway
     api_key: provider-key
-    anthropic:
-      api_base: "{}"
-      api_key: anthropic-key
-    openai:
-      api_base: "{}"
-      api: chat
+    anthropic: "{}"
+    anthropic_api_key: anthropic-key
+    openai_chat: "{}"
 models:
   - name: claude-model
     primary: gw
@@ -1087,7 +1203,7 @@ models:
             .mount(&server)
             .await;
 
-        let yaml = gateway_yaml(&server, "      api: chat\n", "");
+        let yaml = gateway_yaml(&server, "openai_chat", "");
         let gateway = built_gateway(&yaml);
 
         gateway.complete(&request(false), &HashMap::new()).await.unwrap();
@@ -1115,7 +1231,7 @@ models:
             .mount(&server)
             .await;
 
-        let yaml = gateway_yaml(&server, "      api: chat\n", "");
+        let yaml = gateway_yaml(&server, "openai_chat", "");
         let gateway = built_gateway(&yaml);
         let raw = json!({"model": "claude-model", "input": "hello"});
         gateway
@@ -1245,10 +1361,8 @@ providers:
   - name: gw
     type: gateway
     api_key: provider-key
-    anthropic:
-      api_base: "{}"
-    systemone:
-      api_base: "{}"
+    anthropic: "{}"
+    systemone: "{}"
     model_rewrite:
       "judge": "jev-1.14"
     headers:
@@ -1286,5 +1400,18 @@ models:
             seen[0], seen[1],
             "one provider must carry one stable id on every side"
         );
+    }
+
+    #[test]
+    fn schema_errors_are_conversion_skips() {
+        let err = ProxyError::Schema(crate::conversion::util::SchemaError {
+            message: "strictify_schema: external $ref not supported".into(),
+        });
+        assert!(should_try_next(&err));
+        assert!(!should_try_next(&ProxyError::Upstream {
+            status: 500,
+            body: "x".into(),
+            recovery: None,
+        }));
     }
 }

@@ -3,57 +3,65 @@
 Part of the [architecture index](../architecture.md).
 
 
-**Composition, not a new protocol.** One provider name owns an optional
-`AnthropicProvider`, an optional OpenAI side (`OpenAiCompatProvider` for
-`api: chat`, `OpenaiResponsesProvider` for `api: responses`) and an optional
-`SystemOneProvider`, and every method delegates to the wrapper that already
-speaks that protocol.
+**Composition, not a new protocol.** One provider name owns up to four
+endpoint wrappers: an optional `AnthropicProvider`, an optional
+`OpenAiCompatProvider` (`openai_chat`), an optional `OpenaiResponsesProvider`
+(`openai_responses`) and an optional `SystemOneProvider`. Every method
+delegates to the wrapper that already speaks the target dialect.
 
-### Native protocol first, conversion only when the endpoint is absent
+### Universal LLM routes, encode-first endpoint selection
 
-A gateway is one upstream account with up to three endpoints:
-`anthropic: {api_base, api_key?, thinking_when_absent?}`,
-`openai: {api_base, api_key?, api (required: chat | responses), reasoning_echo?}`
-and `systemone: {api_base, api_key?}`.
+A gateway is one upstream account with flat endpoint URLs:
+`anthropic: <url>`, `openai_chat: <url>`, `openai_responses: <url>` and
+`systemone: <url>`, each with an optional `<endpoint>_api_key` override.
 
-- `/v1/messages` — served by the `anthropic:` side when it exists; otherwise the
-  OpenAI side's converter
-- `/v1/responses` — served by the `openai:` side only — a protocol skip without
-  one
-- `/v1/chat/completions` — served by an `api: chat` side only — a skip otherwise
-- `/v1/systemone` — served by the `systemone:` side only — a skip otherwise
+Every LLM route is served by every configured LLM dialect:
 
-The `systemone:` side is **strictly additive** — it does not satisfy the "at
-least one of `anthropic:` / `openai:`" rule, because `/v1/messages` has no
-protocol-skip path and a systemone-only gateway would answer it with an internal
-500.
+- `POST /v1/messages`: `anthropic` → `openai_responses` → `openai_chat`
+- `POST /v1/responses`: `openai_responses` → `openai_chat` → `anthropic`
+- `POST /v1/chat/completions`: `openai_chat` → `openai_responses` → `anthropic`
+- `POST /v1/systemone`: `systemone` only — never translated
 
-There is **no provider-internal cross-endpoint failover** — one inbound request
-has exactly one candidate endpoint per gateway, and failover happens across
-chain entries as usual.
+Selection is **encode-first**: the router acquires the rate ticket before
+dispatching to a provider, and the provider converts the request to the
+candidate endpoint's dialect before sending any HTTP. A structurally
+unrepresentable request (`RequestNotConvertible`) records a
+`not_convertible` skip, refunds the rate ticket, spends no retry budget
+and cools nothing, then the next endpoint is tried. A missing dialect is
+**never** a protocol skip. Once bytes have been sent there is no
+cross-endpoint failover (Copilot's documented 400/404 endpoint negotiation
+is the one exception, and it happens inside the Copilot transport).
+
+The `systemone:` side is **strictly additive** — it does not satisfy the
+"at least one LLM endpoint" rule; a systemone-only gateway is a startup
+error, and `POST /v1/systemone` is served only by it.
 
 The gateway's own code contains no conversion and no HTTP: it composes the
 existing wrappers, which also means every provider-specific outbound fix
-(thinking injection, high-risk field strip, endpoint quirks of that wrapper) applies
-unchanged on its side.
+(thinking injection, high-risk field strip, endpoint quirks of that wrapper)
+applies unchanged on its side.
 
 ### One name, one budget
 
-Because the name is the unit the router keys on, **all sides share one cooldown
-entry, one rate-limit window and one `model_rewrite` table** — a 429 from
-`/v1/messages` also skips `/v1/responses` and `/v1/systemone` for that gateway,
-which is intended: they are the same account's budget.
+Because the name is the unit the router keys on, **all endpoints share one
+cooldown entry, one rate-limit window and one `model_rewrite` table** — a 429
+from `/v1/messages` also skips the Chat and System One endpoints for that
+gateway, which is intended: they are the same account's budget.
 
-`can_serve_model`/`merged_rewrite` read the shared table (never a side's),
-`list_models` is the deduplicated union, and a single `OutboundIdentity` is built
-once and cloned to every side so `"auto"` headers are stable per name.
+`can_serve_model`/`merged_rewrite` read the shared table (never an endpoint's),
+`list_models` is the deduplicated union, and a single `OutboundIdentity` is
+built once and cloned to every endpoint so `"auto"` headers are stable per
+name.
 
 ### Startup validation
 
-- at least one of the two LLM endpoints (`anthropic:` / `openai:`)
-- a non-empty `api_base` per endpoint
-- a credential per endpoint (endpoint `api_key`, else the provider-level `api_key`)
-- `reasoning_echo` is never combined with `api: responses`
-- a `provider_routing` block on an `api: responses` endpoint is **ignored with a
+- at least one LLM endpoint (`anthropic:`, `openai_chat:` or
+  `openai_responses:`)
+- a non-empty URL per configured endpoint
+- a credential per endpoint (endpoint `api_key`, else the provider-level
+  `api_key`)
+- a `provider_routing` block on `openai_responses` is **ignored with a
   startup warning** (that passthrough never injects the OpenRouter `provider`
-  object), while on the `api: chat` and `anthropic` sides it applies as usual
+  object), while on `openai_chat` and `anthropic` it applies as usual
+- the old nested `anthropic:` / `openai:` / `systemone:` block schema is
+  rejected by a pre-parse pass with migration guidance

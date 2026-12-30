@@ -5295,11 +5295,11 @@ async fn responses_route_falls_back_and_reports_the_failed_provider_in_the_heade
 
 #[tokio::test]
 async fn gateway_serves_both_routes_through_their_native_endpoints() {
-    // One `gateway` provider, both endpoint blocks: /v1/messages must
-    // reach the Anthropic endpoint natively and /v1/responses the
-    // Responses endpoint natively — the whole point of the composite.
+    // One `gateway` provider, both endpoints: /v1/messages must reach the
+    // Anthropic endpoint natively and /v1/responses the Responses endpoint
+    // natively — the whole point of the composite.
     use llmproxy::providers::anthropic::AnthropicProvider;
-    use llmproxy::providers::gateway::{GatewayProvider, OpenAiSide};
+    use llmproxy::providers::gateway::GatewayProvider;
     use llmproxy::providers::openai_responses::OpenaiResponsesProvider;
     use llmproxy::secrets::secret_string;
     use wiremock::matchers::{method, path};
@@ -5346,11 +5346,12 @@ async fn gateway_serves_both_routes_through_their_native_endpoints() {
         reqwest::Client::new(),
     )
     .unwrap();
-    let gateway = Arc::new(GatewayProvider::new(
+    let gateway = Arc::new(GatewayProvider::from_sides(
         "primary".to_string(),
         HashMap::new(),
         Some(anthropic),
-        Some(OpenAiSide::Responses(responses)),
+        None,
+        Some(responses),
     ));
 
     let app = build_app_with_usage(None, gateway, None, UsageStats::new(8));

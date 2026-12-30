@@ -194,7 +194,14 @@ pub fn anthropic_to_responses_request(
         model,
         input: ResponseInput::Items(input.into_iter().map(ResponseInputItem::Known).collect()),
         instructions,
-        max_output_tokens: Some(req.max_tokens.max(MIN_MAX_OUTPUT_TOKENS)),
+        max_output_tokens: if req.max_tokens_defaulted {
+            // The hub filled 4096 because the inbound Chat/Responses request
+            // named no limit; let a Responses upstream apply its own default
+            // instead of truncating at the hub value.
+            None
+        } else {
+            Some(req.max_tokens.max(MIN_MAX_OUTPUT_TOKENS))
+        },
         temperature: req.temperature,
         top_p: req.top_p,
         stream: req.stream,
@@ -216,13 +223,11 @@ pub fn anthropic_to_responses_request(
         },
         parallel_tool_calls: match req.tool_choice.as_ref() {
             // Anthropic `tool_choice.disable_parallel_tool_use=true`
-            // → Responses `parallel_tool_calls=false`. Absent/false →
-            // None (OpenAI wire default is true; emitting the field as
-            // explicit `true` would be noisier than necessary).
-            Some(crate::anthropic::ToolChoice::Tool {
-                disable_parallel_tool_use,
-                ..
-            }) if *disable_parallel_tool_use == Some(true) => Some(false),
+            // → Responses `parallel_tool_calls=false` for every tool_choice
+            // variant that carries it. Absent/false → None (OpenAI wire
+            // default is true; emitting the field as explicit `true` would
+            // be noisier than necessary).
+            Some(choice) if choice.disable_parallel_tool_use() == Some(true) => Some(false),
             _ => None,
         },
         user: req
@@ -232,15 +237,21 @@ pub fn anthropic_to_responses_request(
             .map(|u| truncate_user(u)),
         prompt_cache_key: hints.prompt_cache_key,
         prompt_cache_retention,
-        reasoning: req
-            .output_config
-            .as_ref()
-            .and_then(|oc| oc.effort.clone())
-            .map(|e| ReasoningConfig {
-                effort: Some(e),
-                summary: Some(ReasoningSummary::Auto),
+        reasoning: if req.reasoning_disabled {
+            Some(ReasoningConfig {
+                effort: Some("none".to_string()),
+                summary: None,
             })
-            .or_else(|| req.thinking.as_ref().and_then(convert_thinking)),
+        } else {
+            req.output_config
+                .as_ref()
+                .and_then(|oc| oc.effort.clone())
+                .map(|e| ReasoningConfig {
+                    effort: Some(e),
+                    summary: Some(ReasoningSummary::Auto),
+                })
+                .or_else(|| req.thinking.as_ref().and_then(convert_thinking))
+        },
         // Keep OpenAI's default (Responses `store: true`) — do not
         // send the field. See `ResponsesRequest.store` doc.
         store: None,
@@ -250,7 +261,7 @@ pub fn anthropic_to_responses_request(
             "auto" => Some("auto".to_string()),
             _ => None,
         }),
-        client_session: None,
+        client_session: req.client_session.clone(),
         extra: {
             let mut e = Value::Object(Map::new());
             // Responses API carries verbosity under
@@ -330,7 +341,9 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<KnownInputItem> {
                         );
                     }
                     UserBlock::Image(source) => {
-                        let url = format!("data:{};base64,{}", source.media_type, source.data);
+                        let url = source.url.clone().unwrap_or_else(|| {
+                            format!("data:{};base64,{}", source.media_type, source.data)
+                        });
                         parts.push(
                             KnownInputPart::InputImage {
                                 image_url: url,
@@ -486,12 +499,21 @@ fn tool_result_to_responses_output(
                         "image_url": format!("data:{media_type};base64,{data}"),
                     }));
                 }
-                None => placeholder_part(
-                    &mut parts,
-                    &mut dropped,
-                    &mut has_non_text,
-                    "image",
-                ),
+                None => match url_image_source(b) {
+                    Some(url) => {
+                        has_non_text = true;
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": url,
+                        }));
+                    }
+                    None => placeholder_part(
+                        &mut parts,
+                        &mut dropped,
+                        &mut has_non_text,
+                        "image",
+                    ),
+                },
             },
             Some("document") => match document_part(b) {
                 Some(part) => {
@@ -559,6 +581,15 @@ fn base64_source(block: &Value) -> Option<(&str, &str)> {
     Some((media_type, data))
 }
 
+/// The URL from an Anthropic URL `source` object.
+fn url_image_source(block: &Value) -> Option<&str> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("url") {
+        return None;
+    }
+    source.get("url").and_then(Value::as_str)
+}
+
 /// One `input_file` (or `input_text`, for a text-source document) part
 /// from an Anthropic Document block, when its source is representable.
 fn document_part(block: &Value) -> Option<Value> {
@@ -591,8 +622,8 @@ fn document_part(block: &Value) -> Option<Value> {
 
 fn convert_tool_choice(c: &ToolChoice) -> Option<Value> {
     match c {
-        ToolChoice::Auto => Some(json!("auto")),
-        ToolChoice::Any => Some(json!("required")),
+        ToolChoice::Auto { .. } => Some(json!("auto")),
+        ToolChoice::Any { .. } => Some(json!("required")),
         ToolChoice::Tool { name, .. } => Some(json!({
             "type": "function",
             "name": name
@@ -1583,6 +1614,35 @@ mod tests {
     }
 
     #[test]
+    fn request_maps_url_image_source_to_input_image_url() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-5",
+            "max_tokens": 256,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+                ]
+            }]
+        }))
+        .unwrap();
+        let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
+        let value = serde_json::to_value(&out).unwrap();
+        assert_eq!(
+            value["input"][0]["content"][0]["image_url"],
+            "https://example.com/a.png"
+        );
+    }
+
+    #[test]
+    fn request_carries_client_session() {
+        let mut req = req_with_text();
+        req.client_session = Some("client-sess".into());
+        let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
+        assert_eq!(out.client_session.as_deref(), Some("client-sess"));
+    }
+
+    #[test]
     fn request_maps_system_blocks_to_instructions() {
         // System prompt as `Blocks` (not just `Text`) — Anthropic
         // supports per-block cache_control; we join their text with
@@ -2039,6 +2099,7 @@ mod tests {
                     kind: "base64".into(),
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    url: None,
                 },
                 cache_control: None,
             }]),
@@ -2108,6 +2169,7 @@ mod tests {
                         kind: "base64".into(),
                         media_type: "image/png".into(),
                         data: "AAAA".into(),
+                        url: None,
                     },
                     cache_control: None,
                 },
@@ -2209,6 +2271,30 @@ mod tests {
                 assert_eq!(parts[0]["text"], "look");
                 assert_eq!(parts[1]["type"], "input_image");
                 assert_eq!(parts[1]["image_url"], "data:image/png;base64,AAAA");
+            });
+        });
+    }
+
+    #[test]
+    fn tool_result_with_a_url_image_is_forwarded_as_input_image() {
+        let msg = Message {
+            role: "user".into(),
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: crate::anthropic::ToolResultContent::Blocks(vec![json!({
+                    "type": "image",
+                    "source": {"type": "url", "url": "https://example.com/a.png"}
+                })]),
+                cache_control: None,
+                is_error: None,
+            }]),
+        };
+        let out = convert_message(&msg);
+        expect_variant!(&out[0], KnownInputItem::FunctionCallOutput { output, .. } => {
+            expect_variant!(output, crate::responses::ToolOutputContent::Parts(parts) => {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0]["type"], "input_image");
+                assert_eq!(parts[0]["image_url"], "https://example.com/a.png");
             });
         });
     }
@@ -2760,16 +2846,40 @@ mod tests {
     /// path; conversion injects the field.
     #[test]
     fn responses_request_disable_parallel_tool_use_maps_to_parallel_tool_calls_false() {
-        let req: MessagesRequest = serde_json::from_value(json!({
+        for tool_choice in [
+            json!({"type": "auto", "disable_parallel_tool_use": true}),
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+            json!({"type": "tool", "name": "f", "disable_parallel_tool_use": true}),
+        ] {
+            let req: MessagesRequest = serde_json::from_value(json!({
+                "model": "gpt-5",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                "tool_choice": tool_choice
+            }))
+            .unwrap();
+            let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
+            assert_eq!(out.parallel_tool_calls, Some(false));
+        }
+    }
+
+    #[test]
+    fn reasoning_disabled_maps_to_responses_effort_none() {
+        let mut req: MessagesRequest = serde_json::from_value(json!({
             "model": "gpt-5",
             "max_tokens": 64,
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
-            "tool_choice": {"type": "tool", "name": "f", "disable_parallel_tool_use": true}
+            "messages": [{"role": "user", "content": "hi"}]
         }))
         .unwrap();
+        req.reasoning_disabled = true;
         let out = anthropic_to_responses_request(&req, &Default::default()).unwrap();
-        assert_eq!(out.parallel_tool_calls, Some(false));
+        expect_variant!(out.reasoning.as_ref(), Some(ReasoningConfig {
+            effort: Some(effort),
+            summary: None,
+        }) => {
+            assert_eq!(effort.as_str(), "none");
+        });
     }
 
     /// Responses `text.verbosity` is injected when

@@ -706,14 +706,14 @@ impl WalkPolicy {
         Self {
             attempts_per_provider: model.max_retries_per_provider,
             failure_budget: Some(retry_budget(model)),
-            classify_protocol_errors: false,
+            classify_protocol_errors: true,
             cooldown_placement: CooldownPlacement::DeferredUntilProviderExit,
             extra_cooldownable_statuses: &[],
             throttled: ThrottleReporting::PushLocalSkipStep,
             abort_outcome: AbortAction::ReturnError,
             deadline: None,
             terminal: TerminalPolicy::ClientErrors {
-                protocol_api_name: None,
+                protocol_api_name: Some("Anthropic Messages API"),
             },
             report_fallbacks: true,
         }
@@ -723,14 +723,14 @@ impl WalkPolicy {
         Self {
             attempts_per_provider: 1,
             failure_budget: None,
-            classify_protocol_errors: false,
+            classify_protocol_errors: true,
             cooldown_placement: CooldownPlacement::ApplyBeforeNextAttempt,
             extra_cooldownable_statuses: &[],
             throttled: ThrottleReporting::PushLocalSkipStep,
             abort_outcome: AbortAction::ReturnError,
             deadline: None,
             terminal: TerminalPolicy::ClientErrors {
-                protocol_api_name: None,
+                protocol_api_name: Some("Anthropic Messages API"),
             },
             report_fallbacks: true,
         }

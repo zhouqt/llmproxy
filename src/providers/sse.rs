@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_util::Stream;
 
 use crate::anthropic::StreamEvent;
-use crate::error::{ProxyError, Result};
+use crate::error::ProxyError;
 
 /// What a pipeline wants the driver to do after handling one `data:` payload.
 pub(crate) enum SseStep {
@@ -92,12 +92,14 @@ where
     }
 }
 
-impl<S, P> Stream for AnthropicSseDriver<S, P>
+impl<S, P, E> Stream for AnthropicSseDriver<S, P>
 where
-    S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
+    S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
     P: AnthropicSsePipeline + Unpin,
+    E: Into<ProxyError>,
 {
-    type Item = Result<Bytes>;
+    type Item = std::result::Result<Bytes, ProxyError>;
+
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
@@ -123,7 +125,7 @@ where
                 }
                 Poll::Ready(Some(Err(e))) => {
                     this.finished = true;
-                    return Poll::Ready(Some(Err(ProxyError::Http(e))));
+                    return Poll::Ready(Some(Err(e.into())));
                 }
                 Poll::Ready(None) => {
                     this.pipeline.on_eof(&mut this.output_buffer);
@@ -207,7 +209,7 @@ mod tests {
         }
     }
 
-    fn poll_driver<S, P>(driver: &mut AnthropicSseDriver<S, P>) -> Poll<Option<Result<Bytes>>>
+    fn poll_driver<S, P>(driver: &mut AnthropicSseDriver<S, P>) -> Poll<Option<std::result::Result<Bytes, ProxyError>>>
     where
         S: Stream<Item = reqwest::Result<Bytes>> + Unpin,
         P: AnthropicSsePipeline + Unpin,
@@ -307,7 +309,7 @@ mod tests {
         let (pipeline, log) = RecordingPipeline::new();
         let mut driver = AnthropicSseDriver::new(stream::iter(chunks), pipeline);
 
-        let items: Vec<Result<Bytes>> = (&mut driver).collect().await;
+        let items: Vec<std::result::Result<Bytes, ProxyError>> = (&mut driver).collect().await;
         let rendered: Vec<String> = items
             .into_iter()
             .map(|item| {
@@ -379,7 +381,7 @@ mod tests {
         let (pipeline, log) = RecordingPipeline::new();
         let mut driver = AnthropicSseDriver::new(stream::iter(chunks), pipeline);
 
-        let items: Vec<Result<Bytes>> = (&mut driver).collect().await;
+        let items: Vec<std::result::Result<Bytes, ProxyError>> = (&mut driver).collect().await;
         let rendered: Vec<String> = items
             .into_iter()
             .map(|item| {
@@ -402,7 +404,7 @@ mod tests {
         let (pipeline, log) = RecordingPipeline::new();
         let mut driver = AnthropicSseDriver::new(stream::iter(chunks), pipeline);
 
-        let items: Vec<Result<Bytes>> = (&mut driver).collect().await;
+        let items: Vec<std::result::Result<Bytes, ProxyError>> = (&mut driver).collect().await;
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].as_ref().unwrap().as_ref(), b"out:before");
         assert!(matches!(

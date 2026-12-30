@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod openai_compat;
 pub mod openai_responses;
 pub(crate) mod sse;
+pub(crate) mod translation;
 pub mod systemone;
 
 use async_trait::async_trait;
@@ -670,8 +671,15 @@ pub fn build(
             name,
             api_key,
             anthropic,
-            openai,
+            anthropic_api_key,
+            anthropic_thinking_when_absent,
+            openai_chat,
+            openai_chat_api_key,
+            openai_chat_reasoning_echo,
+            openai_responses,
+            openai_responses_api_key,
             systemone,
+            systemone_api_key,
             model_rewrite,
             provider_routing,
             user_agent,
@@ -679,39 +687,27 @@ pub fn build(
             headers,
             ..
         } => {
-            // Materialise the shared identity ONCE and clone it onto both
-            // sides: `OutboundIdentity::from_parts` mints a fresh session
+            // Materialise the shared identity ONCE and clone it onto every
+            // side: `OutboundIdentity::from_parts` mints a fresh session
             // id on every call, and the documented `"auto"` sentinel
-            // promises one stable id per provider — two calls would hand
-            // one provider two session ids.
+            // promises one stable id per provider.
             let identity =
                 OutboundIdentity::from_parts(name, user_agent.as_deref(), referer.as_deref(), headers);
-
-            // The endpoint key override wins over the provider-level key;
-            // config validation guarantees at least one is present for
-            // every configured endpoint (checked again here so a
-            // programmatically built config cannot bypass it).
-            let resolve_key = |endpoint_key: &Option<secrecy::SecretString>| {
-                endpoint_key
-                    .clone()
-                    .or_else(|| api_key.clone())
-                    .ok_or_else(|| {
-                        ProxyError::Config(format!(
-                            "provider '{name}': endpoint has no api_key and the provider-level \
-                             api_key is unset"
-                        ))
-                    })
+            let require_key = |field: &str, key: &Option<secrecy::SecretString>| {
+                key.clone().or_else(|| api_key.clone()).ok_or_else(|| {
+                    ProxyError::Config(format!("provider '{name}': {field} is unset"))
+                })
             };
 
             let anthropic_side = match anthropic {
-                Some(endpoint) => {
+                Some(url) => {
                     let mut inner = anthropic::AnthropicProvider::new(
                         name.clone(),
-                        resolve_key(&endpoint.api_key)?,
-                        endpoint.api_base.clone(),
+                        require_key("anthropic_api_key", anthropic_api_key)?,
+                        url.clone(),
                         model_rewrite.clone(),
                         provider_routing.clone(),
-                        endpoint.thinking_when_absent,
+                        *anthropic_thinking_when_absent,
                         http.clone(),
                     )?;
                     inner.set_outbound_identity(identity.clone());
@@ -721,51 +717,49 @@ pub fn build(
                 None => None,
             };
 
-            let openai_side = match openai {
-                Some(endpoint) => {
-                    let key = resolve_key(&endpoint.api_key)?;
-                    match endpoint.api {
-                        crate::config::OpenAiApi::Chat => {
-                            let mut inner = openai_compat::OpenAiCompatProvider::new(
-                                name.clone(),
-                                endpoint.api_base.clone(),
-                                key,
-                                model_rewrite.clone(),
-                                provider_routing.clone(),
-                                endpoint.reasoning_echo,
-                                http.clone(),
-                            )?;
-                            inner.set_expose_upstream_details(expose_upstream_details);
-                            inner.set_outbound_identity(identity.clone());
-                            Some(gateway::OpenAiSide::Chat(inner))
-                        }
-                        crate::config::OpenAiApi::Responses => {
-                            // The Responses passthrough has no OpenRouter
-                            // `provider` injection: the routing block is
-                            // not passed, and config validation emits the
-                            // one-shot warning.
-                            let mut inner = openai_responses::OpenaiResponsesProvider::new(
-                                name.clone(),
-                                endpoint.api_base.clone(),
-                                key,
-                                model_rewrite.clone(),
-                                http.clone(),
-                            )?;
-                            inner.set_expose_upstream_details(expose_upstream_details);
-                            inner.set_outbound_identity(identity.clone());
-                            Some(gateway::OpenAiSide::Responses(inner))
-                        }
-                    }
+            let chat_side = match openai_chat {
+                Some(url) => {
+                    let mut inner = openai_compat::OpenAiCompatProvider::new(
+                        name.clone(),
+                        url.clone(),
+                        require_key("openai_chat_api_key", openai_chat_api_key)?,
+                        model_rewrite.clone(),
+                        provider_routing.clone(),
+                        *openai_chat_reasoning_echo,
+                        http.clone(),
+                    )?;
+                    inner.set_expose_upstream_details(expose_upstream_details);
+                    inner.set_outbound_identity(identity.clone());
+                    Some(inner)
+                }
+                None => None,
+            };
+
+            let responses_side = match openai_responses {
+                Some(url) => {
+                    // The Responses passthrough has no OpenRouter
+                    // `provider` injection: the routing block is not
+                    // passed, and config validation emits the warning.
+                    let mut inner = openai_responses::OpenaiResponsesProvider::new(
+                        name.clone(),
+                        url.clone(),
+                        require_key("openai_responses_api_key", openai_responses_api_key)?,
+                        model_rewrite.clone(),
+                        http.clone(),
+                    )?;
+                    inner.set_expose_upstream_details(expose_upstream_details);
+                    inner.set_outbound_identity(identity.clone());
+                    Some(inner)
                 }
                 None => None,
             };
 
             let systemone_side = match systemone {
-                Some(endpoint) => {
+                Some(url) => {
                     let mut inner = systemone::SystemOneProvider::new(
                         name.clone(),
-                        endpoint.api_base.clone(),
-                        resolve_key(&endpoint.api_key)?,
+                        url.clone(),
+                        require_key("systemone_api_key", systemone_api_key)?,
                         model_rewrite.clone(),
                         http.clone(),
                     )?;
@@ -776,11 +770,12 @@ pub fn build(
             };
 
             Ok(Arc::new(
-                gateway::GatewayProvider::new(
+                gateway::GatewayProvider::from_sides(
                     name.clone(),
                     model_rewrite.clone(),
                     anthropic_side,
-                    openai_side,
+                    chat_side,
+                    responses_side,
                 )
                 .with_systemone(systemone_side),
             ))

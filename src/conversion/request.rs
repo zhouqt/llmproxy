@@ -198,16 +198,13 @@ pub fn anthropic_to_openai_request(
             _ => None,
         }),
         // Anthropic `tool_choice.disable_parallel_tool_use=true`
-        // → OpenAI `parallel_tool_calls=false`. Anthropic's
-        // ToolChoice::Tool carries the field; absent/false → None
+        // → OpenAI `parallel_tool_calls=false`, for every tool_choice
+        // variant that carries the field. Absent/false → None
         // (OpenAI's wire default is true, so leaving the field absent
         // is correct — emitting `parallel_tool_calls: true` explicitly
         // would also work but is noisier).
         parallel_tool_calls: match req.tool_choice.as_ref() {
-            Some(crate::anthropic::ToolChoice::Tool {
-                disable_parallel_tool_use,
-                ..
-            }) if *disable_parallel_tool_use == Some(true) => Some(false),
+            Some(choice) if choice.disable_parallel_tool_use() == Some(true) => Some(false),
             _ => None,
         },
         // `safety_identifier` — string passthrough from
@@ -367,7 +364,9 @@ fn convert_blocks(role: &str, blocks: &[ContentBlock]) -> Vec<ChatMessage> {
                         text_parts.push(ContentPart::Text { text: text.to_string() });
                     }
                     UserBlock::Image(source) => {
-                        let url = format!("data:{};base64,{}", source.media_type, source.data);
+                        let url = source.url.clone().unwrap_or_else(|| {
+                            format!("data:{};base64,{}", source.media_type, source.data)
+                        });
                         text_parts.push(ContentPart::ImageUrl {
                             image_url: crate::openai::ImageUrl { url, detail: None },
                         });
@@ -509,8 +508,8 @@ fn tool_result_to_text(c: &crate::anthropic::ToolResultContent) -> String {
 
 fn convert_tool_choice(c: &ToolChoice) -> Value {
     match c {
-        ToolChoice::Auto => json!("auto"),
-        ToolChoice::Any => json!("required"),
+        ToolChoice::Auto { .. } => json!("auto"),
+        ToolChoice::Any { .. } => json!("required"),
         ToolChoice::Tool { name, .. } => json!({
             "type": "function",
             "function": { "name": name }
@@ -668,6 +667,27 @@ mod tests {
         let out = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
         expect_variant!(&out.messages[0], ChatMessage::User { content: UserContent::Parts(parts), .. } => {
             assert_eq!(parts.len(), 2);
+        });
+    }
+
+    #[test]
+    fn request_with_url_image_source_keeps_url_verbatim() {
+        let raw = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what's this?"},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+            ]}]
+        });
+        let req: MessagesRequest = serde_json::from_value(raw).unwrap();
+        let out = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
+        expect_variant!(&out.messages[0], ChatMessage::User { content: UserContent::Parts(parts), .. } => {
+            assert_eq!(parts.len(), 2);
+            assert!(matches!(
+                &parts[1],
+                ContentPart::ImageUrl { image_url } if image_url.url == "https://example.com/a.png"
+            ));
         });
     }
 
@@ -1295,20 +1315,26 @@ mod tests {
     /// would be noisier).
     #[test]
     fn chat_request_disable_parallel_tool_use_maps_to_parallel_tool_calls_false() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "gpt-4o",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
-            "tool_choice": {"type": "tool", "name": "f", "disable_parallel_tool_use": true}
-        }))
-        .unwrap();
-        let out = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
-        assert_eq!(
-            out.parallel_tool_calls,
-            Some(false),
-            "disable_parallel_tool_use=true must map to parallel_tool_calls=false"
-        );
+        for tool_choice in [
+            serde_json::json!({"type": "auto", "disable_parallel_tool_use": true}),
+            serde_json::json!({"type": "any", "disable_parallel_tool_use": true}),
+            serde_json::json!({"type": "tool", "name": "f", "disable_parallel_tool_use": true}),
+        ] {
+            let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "gpt-4o",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                "tool_choice": tool_choice
+            }))
+            .unwrap();
+            let out = anthropic_to_openai_request(&req, &Default::default(), false).unwrap();
+            assert_eq!(
+                out.parallel_tool_calls,
+                Some(false),
+                "disable_parallel_tool_use=true must map to parallel_tool_calls=false"
+            );
+        }
     }
 
     /// Disable_parallel_tool_use=false (or absent) → None on the

@@ -12,7 +12,8 @@
 //! through our types would silently drop unmodelled/vendor fields, which is
 //! exactly what passthrough must not do.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::error::{ProxyError, Result};
 
@@ -97,8 +98,121 @@ impl<'a> ChatInbound<'a> {
             client_session,
         })
     }
+    /// Decode the raw body into the tolerant inbound view used by
+    /// protocol converters. Unknown top-level and per-message fields are
+    /// kept in `extra`; message content stays a raw [`Value`] so every
+    /// part variant survives without being modelled twice.
+    pub fn decode(&self) -> Result<ChatInboundBody> {
+        serde_json::from_value(self.raw.clone()).map_err(|e| {
+            ProxyError::BadRequest(format!("invalid Chat Completions request: {e}"))
+        })
+    }
 }
 
+/// Tolerant decoded Chat Completions request.
+///
+/// This is deliberately not the outbound [`crate::openai::ChatRequest`]:
+/// it preserves unknown fields and raw content parts so a converter can
+/// decide what a target dialect can represent instead of silently losing
+/// data at decode time.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatInboundBody {
+    pub model: String,
+    pub messages: Vec<ChatInboundMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub stop: Option<Value>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub stream_options: Option<Value>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
+    pub web_search_options: Option<Value>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    pub n: Option<u32>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    #[serde(default)]
+    pub top_logprobs: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub prediction: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ChatInboundBody {
+    /// One neutral output limit.
+    ///
+    /// `max_completion_tokens` is the modern name and wins when only it is
+    /// present. Two *different* simultaneous values cannot be reconciled
+    /// without guessing which one the client meant, so that is a
+    /// conversion error rather than a silent choice.
+    pub fn output_limit(&self) -> Result<Option<u32>> {
+        match (self.max_tokens, self.max_completion_tokens) {
+            (Some(a), Some(b)) if a != b => Err(ProxyError::RequestNotConvertible {
+                detail: format!(
+                    "conflicting output limits: max_tokens={a} and max_completion_tokens={b}"
+                ),
+            }),
+            (_, Some(b)) => Ok(Some(b)),
+            (Some(a), None) => Ok(Some(a)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// One inbound Chat message, tolerant of every content shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatInboundMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub function_call: Option<Value>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
 #[cfg(test)]
 mod tests {
     use super::*;

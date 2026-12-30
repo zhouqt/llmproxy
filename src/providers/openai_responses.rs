@@ -21,6 +21,8 @@ use futures_util::Stream;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::anthropic::MessagesRequest;
+use crate::chat::ChatInbound;
+use crate::conversion::{anthropic_to_chat_response, chat_response_to_value, chat_to_anthropic_request};
 use crate::conversion::responses::{
     anthropic_to_responses_request, make_message_id, responses_to_anthropic_response,
 };
@@ -30,7 +32,10 @@ use crate::identity::OutboundIdentity;
 use crate::providers::sse::{
     encode_anthropic_event, AnthropicSseDriver, AnthropicSsePipeline, SseStep,
 };
-use crate::providers::{PassthroughErrorScrub, Provider, ProviderOutput, ResponsesOutput};
+use crate::providers::translation::ResponsesToChatPipeline;
+use crate::providers::{
+    ChatOutput, PassthroughErrorScrub, Provider, ProviderOutput, ResponsesOutput,
+};
 use crate::responses::{ResponsesRequest, ResponsesResponse};
 
 pub struct OpenaiResponsesProvider {
@@ -336,6 +341,72 @@ impl Provider for OpenaiResponsesProvider {
             self.expose_upstream_details,
         );
         Ok(ResponsesOutput::Stream(Box::new(stream)))
+    }
+
+    async fn chat_complete(
+        &self,
+        req: &ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        let body = req.decode()?;
+        let messages_req = chat_to_anthropic_request(&body, req.client_session.clone())?;
+        let mut responses_req = anthropic_to_responses_request(&messages_req, model_rewrite)?;
+        responses_req.stream = false;
+        let raw = serde_json::to_value(&responses_req)?;
+        let out = self
+            .responses_complete(&responses_req, &raw, model_rewrite)
+            .await?;
+        let value = match out {
+            ResponsesOutput::Json(value) => value,
+            ResponsesOutput::Stream(_) => {
+                return Err(malformed_upstream(
+                    "Chat completion",
+                    "provider returned a stream",
+                ));
+            }
+        };
+        let parsed: ResponsesResponse = serde_json::from_value(value)
+            .map_err(|e| malformed_upstream("Responses response", e))?;
+        let anthropic_resp =
+            responses_to_anthropic_response(&parsed, &body.model, &make_message_id())?;
+        let chat = anthropic_to_chat_response(&anthropic_resp);
+        Ok(ChatOutput::Json(chat_response_to_value(&chat)))
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatInbound<'_>,
+        model_rewrite: &HashMap<String, String>,
+    ) -> Result<ChatOutput> {
+        let body = req.decode()?;
+        let messages_req = chat_to_anthropic_request(&body, req.client_session.clone())?;
+        let mut responses_req = anthropic_to_responses_request(&messages_req, model_rewrite)?;
+        responses_req.stream = true;
+        let raw = serde_json::to_value(&responses_req)?;
+        let stream = match self
+            .responses_stream(&responses_req, &raw, model_rewrite)
+            .await?
+        {
+            ResponsesOutput::Stream(stream) => stream,
+            ResponsesOutput::Json(_) => {
+                return Err(malformed_upstream(
+                    "Chat stream",
+                    "provider returned JSON on a streaming call",
+                ));
+            }
+        };
+        Ok(ChatOutput::Stream(Box::new(AnthropicSseDriver::new(
+            stream,
+            ResponsesToChatPipeline::new(body.model.clone()),
+        ))))
+    }
+}
+
+fn malformed_upstream(what: &str, detail: impl std::fmt::Display) -> crate::error::ProxyError {
+    crate::error::ProxyError::Upstream {
+        status: 502,
+        body: format!("malformed {what} from upstream: {detail}"),
+        recovery: None,
     }
 }
 

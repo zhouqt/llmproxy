@@ -713,6 +713,8 @@ fn build_classifier_request<T: AsRef<str>>(
             content: MessageContent::Blocks(blocks),
         }],
         max_tokens,
+        max_tokens_defaulted: false,
+        reasoning_disabled: false,
         system: Some(SystemPrompt::Blocks(system)),
         temperature: None,
         top_p: None,
